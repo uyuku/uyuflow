@@ -12,6 +12,10 @@
 
 **uyuflow** is a self-contained native macOS application for pressurized water distribution and gravity sewer/stormwater network modeling. Both **OWA-EPANET 2.3** and **OWA-SWMM 5.2.4** are compiled directly into the app in C with zero external runtime dependencies — no terminal, no localhost server, no Wine, and no Python setup required.
 
+<div align="center">
+  <img src="Resources/screenshot.jpg" alt="uyuflow screenshot" width="900" />
+</div>
+
 ---
 
 ## Highlights
