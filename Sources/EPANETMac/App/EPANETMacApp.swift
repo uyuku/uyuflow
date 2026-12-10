@@ -206,7 +206,7 @@ struct EPANETMacApp: App {
             // 7. HELP MENU
             CommandGroup(replacing: .help) {
                 Button("EPANET Help Topics & Shortcuts") { state.activeSheet = .helpReference }
-                Button("About EPANET for macOS") { state.activeSheet = .about }
+                Button("About uyuflow") { state.activeSheet = .about }
             }
         }
     }

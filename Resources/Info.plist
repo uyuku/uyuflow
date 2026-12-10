@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>EPANET</string>
+    <string>uyuflow</string>
     <key>CFBundleDisplayName</key>
-    <string>EPANET</string>
+    <string>uyuflow</string>
     <key>CFBundleIdentifier</key>
-    <string>org.epanetmac.EPANET</string>
+    <string>com.uyuku.uyuflow</string>
     <key>CFBundleVersion</key>
-    <string>2.3.0</string>
+    <string>1.0.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.3.0</string>
+    <string>1.0.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

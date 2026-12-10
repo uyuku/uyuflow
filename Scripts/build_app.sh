@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-APP_NAME="EPANET.app"
+APP_NAME="uyuflow.app"
 APP_DIR="$DIST_DIR/$APP_NAME"
 
 echo "==> Building EPANETMac (release)..."
@@ -36,7 +36,7 @@ echo "==> Ad-hoc code signing $APP_NAME..."
 codesign --force --deep --sign - "$APP_DIR"
 
 echo "==> Installing to /Applications/$APP_NAME..."
-rm -rf "/Applications/$APP_NAME"
+rm -rf "/Applications/EPANET.app" "/Applications/$APP_NAME"
 cp -R "$APP_DIR" "/Applications/$APP_NAME"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/$APP_NAME" >/dev/null 2>&1 || true
 

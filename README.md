@@ -27,9 +27,9 @@
 
 ## Install (Pre-Built Release)
 
-1. Download **`EPANET-Mac.dmg`** from [Releases](../../releases).
-2. Open the `.dmg` and drag **`EPANET.app`** into **Applications**.
-3. If macOS Gatekeeper warns on first launch (ad-hoc signed), right-click **`EPANET.app`** → **Open** (or run `xattr -cr /Applications/EPANET.app`).
+1. Download **`uyuflow.dmg`** from [Releases](../../releases).
+2. Open the `.dmg` and drag **`uyuflow.app`** into **Applications**.
+3. If macOS Gatekeeper warns on first launch (ad-hoc signed), right-click **`uyuflow.app`** → **Open** (or run `xattr -cr /Applications/uyuflow.app`).
 
 ---
 
@@ -41,10 +41,10 @@ Requires macOS 14+ with Command Line Tools (`Swift 6+`). Full Xcode is not requi
 # Run the 65-check verification suite (EPANET 2.3, SWMM 5.2.4, CRS, KML/KMZ)
 swift run -c release EPANETSelfTest
 
-# Build and install /Applications/EPANET.app (and dist/EPANET.app)
+# Build and install /Applications/uyuflow.app (and dist/uyuflow.app)
 ./Scripts/build_app.sh
 
-# Package installer image at dist/EPANET-Mac.dmg
+# Package installer image at dist/uyuflow.dmg
 ./Scripts/build_dmg.sh
 ```
 

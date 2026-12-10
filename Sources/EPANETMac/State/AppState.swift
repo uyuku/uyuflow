@@ -260,7 +260,7 @@ public final class AppState: ObservableObject {
     public var windowTitle: String {
         let prefix = engineMode == .epanet ? "EPANET 2.3" : "SWMM 5.2"
         let name = currentFileURL?.lastPathComponent ?? "Untitled.inp"
-        return "\(prefix) — \(name)\(isDirty ? " •" : "")"
+        return "uyuflow • \(prefix) — \(name)\(isDirty ? " •" : "")"
     }
 
     // MARK: - Sample Loading
