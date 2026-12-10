@@ -1365,8 +1365,8 @@ private struct LegendCardView: View {
     let maxVal: Double
 
     var body: some View {
-        let breaks = (0...4).map { i in
-            minVal + (maxVal - minVal) * Double(i) / 4.0
+        let breaks = (0...5).map { i in
+            minVal + (maxVal - minVal) * Double(i) / 5.0
         }
         VStack(alignment: .leading, spacing: 4) {
             Text(unit.isEmpty ? title : "\(title) (\(unit))")
@@ -1389,8 +1389,8 @@ private struct LegendCardView: View {
 
     private func bandLabel(index: Int, breaks: [Double]) -> String {
         if index == 0 { return String(format: "< %.2f", breaks[1]) }
-        if index == 4 { return String(format: "> %.2f", breaks[3]) }
-        return String(format: "%.2f – %.2f", breaks[index], breaks[min(4, index + 1)])
+        if index == 4 { return String(format: "> %.2f", breaks[4]) }
+        return String(format: "%.2f – %.2f", breaks[index], breaks[index + 1])
     }
 }
 
