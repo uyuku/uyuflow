@@ -1,0 +1,1053 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import EPANETCore
+
+public enum MapTool: String, CaseIterable, Identifiable {
+    case selectObject = "Select Object"
+    case selectVertex = "Select Vertex"
+    case selectRegion = "Select Region"
+    case pan = "Pan"
+    case zoomIn = "Zoom In"
+    case zoomOut = "Zoom Out"
+    case addJunction = "Add Junction"
+    case addReservoir = "Add Reservoir"
+    case addTank = "Add Tank"
+    case addPipe = "Add Pipe"
+    case addPump = "Add Pump"
+    case addValve = "Add Valve"
+    case addLabel = "Add Label"
+
+    public var id: String { rawValue }
+
+    public var systemImage: String {
+        switch self {
+        case .selectObject: return "cursorarrow"
+        case .selectVertex: return "point.topleft.down.to.point.bottomright.curvepath"
+        case .selectRegion: return "rectangle.dashed"
+        case .pan: return "hand.raised"
+        case .zoomIn: return "plus.magnifyingglass"
+        case .zoomOut: return "minus.magnifyingglass"
+        case .addJunction: return "circle.fill"
+        case .addReservoir: return "water.waves"
+        case .addTank: return "cylinder.fill"
+        case .addPipe: return "line.diagonal"
+        case .addPump: return "fan.fill"
+        case .addValve: return "arrowtriangle.left.and.line.vertical.and.arrowtriangle.right"
+        case .addLabel: return "textformat"
+        }
+    }
+}
+
+public enum DataBrowserCategory: String, CaseIterable, Identifiable {
+    case junctions = "Junctions"
+    case reservoirs = "Reservoirs"
+    case tanks = "Tanks"
+    case pipes = "Pipes"
+    case pumps = "Pumps"
+    case valves = "Valves"
+    case labels = "Labels"
+    case patterns = "Patterns"
+    case curves = "Curves"
+    case controls = "Controls"
+    case options = "Options"
+
+    public var id: String { rawValue }
+}
+
+public enum BrowserTab: String, CaseIterable, Identifiable {
+    case data = "Data"
+    case map = "Map"
+
+    public var id: String { rawValue }
+}
+
+public enum MapUnderlayMode: String, CaseIterable, Identifiable {
+    case none = "Schematic Only"
+    case standard = "Apple Maps (Standard)"
+    case hybrid = "Apple Maps (Hybrid)"
+    case satellite = "Apple Maps (Satellite)"
+
+    public var id: String { rawValue }
+}
+
+public enum ArrowStyle: String, CaseIterable, Identifiable {
+    case none = "None"
+    case open = "Open"
+    case filled = "Filled"
+    case fancy = "Fancy"
+
+    public var id: String { rawValue }
+}
+
+public struct MapDisplayOptions: Equatable {
+    public var nodeSize: Double = 5.5
+    public var nodeSizeByValue: Bool = false
+    public var nodeBorder: Bool = true
+    public var linkWidth: Double = 2.4
+    public var linkWidthByValue: Bool = false
+    public var showNodeIDs: Bool = true
+    public var showNodeValues: Bool = false
+    public var showLinkIDs: Bool = false
+    public var showLinkValues: Bool = false
+    public var showMapLabels: Bool = true
+    public var flowArrowStyle: ArrowStyle = .filled
+    public var flowArrowSize: Double = 7.5
+    public var showTankSymbols: Bool = true
+    public var showPumpSymbols: Bool = true
+    public var showValveSymbols: Bool = true
+    public var darkCanvasBackground: Bool = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
+    public var fontSize: Double = 10.5
+}
+
+public enum QueryOperator: String, CaseIterable, Identifiable {
+    case below = "Below"
+    case equalTo = "Equal To"
+    case above = "Above"
+
+    public var id: String { rawValue }
+}
+
+public struct MapQuery: Equatable {
+    public var targetIsNodes: Bool = true
+    public var nodeParam: NodeParameter = .pressure
+    public var linkParam: LinkParameter = .velocity
+    public var op: QueryOperator = .below
+    public var threshold: Double = 20.0
+    public var isActive: Bool = false
+}
+
+public enum ActiveSheet: Identifiable {
+    case newProjectChooser
+    case analysisOptions(initialTab: Int)
+    case projectDefaults
+    case projectSummary
+    case mapDimensions
+    case mapDisplayOptions
+    case find
+    case query
+    case groupEdit
+    case patternEditor(patternID: String?)
+    case curveEditor(curveID: String?)
+    case controlsEditor(isRules: Bool)
+    case statusReport
+    case energyReport
+    case graphDialog
+    case tableDialog
+    case kmlImport
+    case kmlExport
+    case resilienceAnalyzer
+    case helpReference
+    case about
+
+    public var id: String {
+        switch self {
+        case .newProjectChooser: return "new-chooser"
+        case .analysisOptions(let t): return "options-\(t)"
+        case .projectDefaults: return "defaults"
+        case .projectSummary: return "summary"
+        case .mapDimensions: return "dimensions"
+        case .mapDisplayOptions: return "mapopts"
+        case .find: return "find"
+        case .query: return "query"
+        case .groupEdit: return "groupedit"
+        case .patternEditor(let id): return "pattern-\(id ?? "new")"
+        case .curveEditor(let id): return "curve-\(id ?? "new")"
+        case .controlsEditor(let r): return "controls-\(r)"
+        case .statusReport: return "status"
+        case .energyReport: return "energy"
+        case .graphDialog: return "graph"
+        case .tableDialog: return "table"
+        case .kmlImport: return "kml-import"
+        case .kmlExport: return "kml"
+        case .resilienceAnalyzer: return "resilience"
+        case .helpReference: return "help"
+        case .about: return "about"
+        }
+    }
+}
+
+@MainActor
+public final class AppState: ObservableObject {
+    // Engine Mode (EPANET vs SWMM)
+    @Published public var engineMode: ProjectEngineMode = .epanet
+
+    // Document & Model (EPANET)
+    @Published public var model: NetworkModel = NetworkModel()
+    @Published public var currentFileURL: URL? = nil
+    @Published public var isDirty: Bool = false
+
+    // Document & Model (SWMM)
+    @Published public var swmmModel: SWMMModel = SWMMModel.sampleGravitySewer()
+    @Published public var swmmResults: SWMMSimulationResults? = nil
+    @Published public var swmmSelection: SWMMSelection? = nil
+    @Published public var swmmNodeParam: SWMMNodeParameter = .depth
+    @Published public var swmmLinkParam: SWMMLinkParameter = .capacity
+    @Published public var swmmUndoStack: [SWMMModel] = []
+    @Published public var swmmRedoStack: [SWMMModel] = []
+
+    // Undo / Redo
+    @Published public var undoStack: [NetworkModel] = []
+    @Published public var redoStack: [NetworkModel] = []
+
+    // Simulation
+    @Published public var results: SimulationResults? = nil
+    @Published public var isRunningSimulation: Bool = false
+    @Published public var currentPeriod: Int = 0
+    @Published public var isPlaying: Bool = false
+    @Published public var playbackInterval: Double = 0.6
+    @Published public var lastRunMessage: String = "Not Run"
+
+    // Selection & Editing
+    @Published public var activeTool: MapTool = .selectObject
+    @Published public var selectedElement: ElementSelection? = nil
+    @Published public var regionSelectedNodes: Set<String> = []
+    @Published public var regionSelectedLinks: Set<String> = []
+    @Published public var pendingLinkStartNode: String? = nil
+    @Published public var pendingLinkVertices: [Point2D] = []
+
+    // Browser & Map Styling
+    @Published public var browserTab: BrowserTab = .data
+    @Published public var dataCategory: DataBrowserCategory = .junctions
+    @Published public var nodeMapParameter: NodeParameter = .pressure
+    @Published public var linkMapParameter: LinkParameter = .velocity
+    @Published public var mapOptions: MapDisplayOptions = MapDisplayOptions()
+    @Published public var mapQuery: MapQuery = MapQuery()
+
+    // View Chrome Toggles (exact EPANET View menu)
+    @Published public var showStandardToolbar: Bool = true
+    @Published public var showMapToolbar: Bool = true
+    @Published public var showStatusBar: Bool = true
+    @Published public var showBrowser: Bool = true
+    @Published public var showPropertyEditor: Bool = true
+    @Published public var showNodeLegend: Bool = true
+    @Published public var showLinkLegend: Bool = true
+    @Published public var showTimeLegend: Bool = true
+    @Published public var showOverviewMap: Bool = false
+
+    // Canvas Viewport Transform
+    @Published public var zoomScale: Double = 1.0
+    @Published public var panOffset: CGSize = .zero
+    @Published public var fitRequestToken: Int = 0
+    @Published public var mapZoomRequest: (token: Int, factor: Double) = (0, 1.0)
+    @Published public var cursorWorldCoord: Point2D = Point2D(x: 0, y: 0)
+    @Published public var centerOnWorldPoint: Point2D? = nil
+
+    // Backdrop Image & MapKit Underlay
+    @Published public var backdropImage: NSImage? = nil
+    @Published public var showBackdropImage: Bool = true
+    @Published public var mapUnderlayMode: MapUnderlayMode = .none
+    @Published public var projectCRS: CRSDefinition = .wgs84
+    @Published public var autoFetchElevationOnMap: Bool = true
+    @Published public var isFetchingElevations: Bool = false
+
+    // Active Sheet & Alerts
+    @Published public var activeSheet: ActiveSheet? = nil
+    @Published public var alertTitle: String = ""
+    @Published public var alertMessage: String = ""
+    @Published public var showingAlert: Bool = false
+
+    // Snapshot export callback
+    public var captureCanvasPNG: (() -> Data?)?
+
+    private var playTimer: Timer?
+
+    public init() {
+        loadInitialSampleIfAvailable()
+        activeSheet = .newProjectChooser
+    }
+
+    public var windowTitle: String {
+        let prefix = engineMode == .epanet ? "EPANET 2.3" : "SWMM 5.2"
+        let name = currentFileURL?.lastPathComponent ?? "Untitled.inp"
+        return "\(prefix) — \(name)\(isDirty ? " •" : "")"
+    }
+
+    // MARK: - Sample Loading
+
+    public func sampleURLs() -> [URL] {
+        var urls: [URL] = []
+        if let bundleSamples = Bundle.main.resourceURL?.appendingPathComponent("Samples"),
+           let items = try? FileManager.default.contentsOfDirectory(at: bundleSamples, includingPropertiesForKeys: nil) {
+            urls.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "inp" })
+        }
+        if urls.isEmpty {
+            // Development fallback relative to repo root
+            let cwdSamples = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Resources/Samples")
+            if let items = try? FileManager.default.contentsOfDirectory(at: cwdSamples, includingPropertiesForKeys: nil) {
+                urls.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "inp" })
+            }
+        }
+        return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func loadInitialSampleIfAvailable() {
+        if let net1 = sampleURLs().first(where: { $0.lastPathComponent == "Net1.inp" }) {
+            openFile(url: net1, autoRun: true)
+        } else {
+            newProject()
+        }
+    }
+
+    // MARK: - Undo / Redo & Mutation
+
+    public func mutateModel(_ mutation: (inout NetworkModel) -> Void) {
+        undoStack.append(model)
+        if undoStack.count > 60 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        mutation(&model)
+        isDirty = true
+    }
+
+    public func mutateSWMM(_ mutation: (inout SWMMModel) -> Void) {
+        swmmUndoStack.append(swmmModel)
+        if swmmUndoStack.count > 60 { swmmUndoStack.removeFirst() }
+        swmmRedoStack.removeAll()
+        mutation(&swmmModel)
+        isDirty = true
+    }
+
+    public func undo() {
+        if engineMode == .swmm {
+            guard let prev = swmmUndoStack.popLast() else { return }
+            swmmRedoStack.append(swmmModel)
+            swmmModel = prev
+            isDirty = true
+            return
+        }
+        guard let prev = undoStack.popLast() else { return }
+        redoStack.append(model)
+        model = prev
+        isDirty = true
+    }
+
+    public func redo() {
+        if engineMode == .swmm {
+            guard let next = swmmRedoStack.popLast() else { return }
+            swmmUndoStack.append(swmmModel)
+            swmmModel = next
+            isDirty = true
+            return
+        }
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(model)
+        model = next
+        isDirty = true
+    }
+
+    // MARK: - File Menu Actions
+
+    public func newProject(mode: ProjectEngineMode = .epanet) {
+        stopPlayback()
+        engineMode = mode
+        undoStack.removeAll()
+        redoStack.removeAll()
+        swmmUndoStack.removeAll()
+        swmmRedoStack.removeAll()
+        currentFileURL = nil
+        results = nil
+        swmmResults = nil
+        selectedElement = nil
+        swmmSelection = nil
+        regionSelectedNodes.removeAll()
+        regionSelectedLinks.removeAll()
+        pendingLinkStartNode = nil
+        pendingLinkVertices.removeAll()
+        currentPeriod = 0
+        isDirty = false
+        if mode == .swmm {
+            swmmModel = SWMMModel()
+            lastRunMessage = "New Sewer & Drainage Project (SWMM 5.2)"
+        } else {
+            backdropImage = nil
+            model = NetworkModel.emptyProject(defaults: model.defaults)
+            lastRunMessage = "New Water Supply Project (EPANET 2.3)"
+            projectCRS = CoordinateTransform.guessCRS(for: model)
+        }
+        requestFullExtent()
+    }
+
+    public func openSampleSWMM() {
+        stopPlayback()
+        engineMode = .swmm
+        swmmModel = SWMMModel.sampleGravitySewer()
+        swmmResults = nil
+        swmmSelection = nil
+        currentFileURL = nil
+        currentPeriod = 0
+        isDirty = false
+        requestFullExtent()
+        runAnalysis(showPopup: false)
+    }
+
+    public func openPanelAndLoad() {
+        let panel = NSOpenPanel()
+        panel.title = "Open EPANET Network (.inp)"
+        panel.allowedContentTypes = [UTType(filenameExtension: "inp") ?? .plainText, .plainText]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            openFile(url: url, autoRun: false)
+        }
+    }
+
+    public func openFile(url: URL, autoRun: Bool = false) {
+        stopPlayback()
+        if case .newProjectChooser = activeSheet {
+            activeSheet = nil
+        }
+        do {
+            if SWMMINPCodec.isSWMMINP(url: url) {
+                let parsed = try SWMMINPCodec().parse(url: url)
+                engineMode = .swmm
+                swmmUndoStack.removeAll()
+                swmmRedoStack.removeAll()
+                swmmModel = parsed
+                currentFileURL = url
+                swmmResults = nil
+                swmmSelection = nil
+                pendingLinkStartNode = nil
+                pendingLinkVertices.removeAll()
+                currentPeriod = 0
+                isDirty = false
+                lastRunMessage = "Loaded SWMM \(url.lastPathComponent) — Ready to Run"
+                requestFullExtent()
+                if autoRun { runAnalysis(showPopup: false) }
+                return
+            }
+
+            let parsed = try INPParser().parse(url: url)
+            engineMode = .epanet
+            backdropImage = nil
+            undoStack.removeAll()
+            redoStack.removeAll()
+            model = parsed
+            currentFileURL = url
+            results = nil
+            selectedElement = nil
+            regionSelectedNodes.removeAll()
+            regionSelectedLinks.removeAll()
+            pendingLinkStartNode = nil
+            pendingLinkVertices.removeAll()
+            currentPeriod = 0
+            isDirty = false
+            lastRunMessage = "Loaded \(url.lastPathComponent) — Ready to Run"
+            projectCRS = CoordinateTransform.guessCRS(for: parsed)
+            requestFullExtent()
+            if autoRun {
+                runAnalysis(showPopup: false)
+            }
+        } catch {
+            presentAlert(title: "Failed to Open Network", message: error.localizedDescription)
+        }
+    }
+
+    public func saveProject() {
+        if let url = currentFileURL {
+            do {
+                if engineMode == .swmm {
+                    try SWMMINPCodec().write(swmmModel, to: url)
+                } else {
+                    try INPWriter().write(model, to: url)
+                }
+                isDirty = false
+                lastRunMessage = "Saved \(url.lastPathComponent)"
+            } catch {
+                presentAlert(title: "Save Failed", message: error.localizedDescription)
+            }
+        } else {
+            saveProjectAs()
+        }
+    }
+
+    public func saveProjectAs() {
+        let panel = NSSavePanel()
+        panel.title = engineMode == .swmm ? "Save SWMM Network As" : "Save EPANET Network As"
+        panel.nameFieldStringValue = currentFileURL?.lastPathComponent ?? (engineMode == .swmm ? "SewerNetwork.inp" : "Network.inp")
+        panel.allowedContentTypes = [UTType(filenameExtension: "inp") ?? .plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                if engineMode == .swmm {
+                    try SWMMINPCodec().write(swmmModel, to: url)
+                } else {
+                    try INPWriter().write(model, to: url)
+                }
+                currentFileURL = url
+                isDirty = false
+                lastRunMessage = "Saved \(url.lastPathComponent)"
+            } catch {
+                presentAlert(title: "Save Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    public func loadBackdropImagePanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Load Backdrop Map Image"
+        panel.allowedContentTypes = [.image]
+        if panel.runModal() == .OK, let url = panel.url, let img = NSImage(contentsOf: url) {
+            backdropImage = img
+            showBackdropImage = true
+            mutateModel { $0.backdrop.file = url.path }
+        }
+    }
+
+    public func exportMapPNG() {
+        guard let data = captureCanvasPNG?() else {
+            presentAlert(title: "Export Map", message: "Could not render map image.")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Map Image"
+        panel.nameFieldStringValue = (currentFileURL?.deletingPathExtension().lastPathComponent ?? "Network") + ".png"
+        panel.allowedContentTypes = [.png]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try data.write(to: url)
+            } catch {
+                presentAlert(title: "Export Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    public func printMap() {
+        guard let data = captureCanvasPNG?(), let image = NSImage(data: data) else {
+            presentAlert(title: "Print Map", message: "Could not render map for printing.")
+            return
+        }
+        let imgView = NSImageView(frame: NSRect(origin: .zero, size: image.size))
+        imgView.image = image
+        imgView.imageScaling = .scaleProportionallyDown
+
+        let printInfo = NSPrintInfo.shared.copy() as! NSPrintInfo
+        printInfo.orientation = image.size.width >= image.size.height ? .landscape : .portrait
+        printInfo.isHorizontallyCentered = true
+        printInfo.isVerticallyCentered = true
+        printInfo.scalingFactor = 1.0
+
+        let op = NSPrintOperation(view: imgView, printInfo: printInfo)
+        op.showsPrintPanel = true
+        op.showsProgressPanel = true
+        if let win = NSApp.keyWindow ?? NSApp.mainWindow {
+            op.runModal(for: win, delegate: nil, didRun: nil, contextInfo: nil)
+        } else {
+            op.run()
+        }
+    }
+
+    public func copyMapToClipboard() {
+        guard let data = captureCanvasPNG?(), let img = NSImage(data: data) else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([img])
+        lastRunMessage = "Map copied to clipboard"
+    }
+
+    public func exportGeoJSONPanel() {
+        let panel = NSSavePanel()
+        panel.title = "Export GeoJSON"
+        panel.nameFieldStringValue = (currentFileURL?.deletingPathExtension().lastPathComponent ?? "Network") + ".geojson"
+        panel.allowedContentTypes = [UTType(filenameExtension: "geojson") ?? .json]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let data = try GeoJSONExporter().generateGeoJSON(
+                    model: model,
+                    results: results,
+                    crs: projectCRS,
+                    period: currentPeriod
+                )
+                try data.write(to: url)
+                lastRunMessage = "Exported \(url.lastPathComponent)"
+            } catch {
+                presentAlert(title: "GeoJSON Export Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    public func exportWNTRScriptPanel() {
+        let panel = NSSavePanel()
+        panel.title = "Export WNTR Python Script"
+        let baseName = currentFileURL?.deletingPathExtension().lastPathComponent ?? "Network"
+        panel.nameFieldStringValue = "\(baseName)_wntr.py"
+        panel.allowedContentTypes = [.pythonScript, .plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            let inpName = currentFileURL?.lastPathComponent ?? "\(baseName).inp"
+            let script = WNTRScriptExporter().generateScript(inpFilename: inpName, model: model)
+            do {
+                try script.write(to: url, atomically: true, encoding: .utf8)
+                lastRunMessage = "Exported \(url.lastPathComponent)"
+            } catch {
+                presentAlert(title: "Export Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    public func exportResultsCSVPanel() {
+        if engineMode == .swmm {
+            guard let sres = swmmResults, sres.succeeded else {
+                presentAlert(title: "No Results", message: "Run SWMM analysis first before exporting results CSV.")
+                return
+            }
+            let panel = NSSavePanel()
+            panel.title = "Export SWMM Results Table (CSV)"
+            panel.nameFieldStringValue = "SWMM_results_\(sres.formattedTime(at: currentPeriod).replacingOccurrences(of: ":", with: "h")).csv"
+            panel.allowedContentTypes = [.commaSeparatedText]
+            if panel.runModal() == .OK, let url = panel.url {
+                var lines = ["Type,ID,Depth,Head,Inflow,Flooding,Flow,Velocity,Fullness"]
+                for id in sres.nodeIDs {
+                    let d = sres.nodeValue(id: id, parameter: .depth, period: currentPeriod) ?? 0
+                    let h = sres.nodeValue(id: id, parameter: .head, period: currentPeriod) ?? 0
+                    let inf = sres.nodeValue(id: id, parameter: .inflow, period: currentPeriod) ?? 0
+                    let fl = sres.nodeValue(id: id, parameter: .flooding, period: currentPeriod) ?? 0
+                    lines.append(String(format: "Node,%@,%.4f,%.4f,%.4f,%.4f,,,", id, d, h, inf, fl))
+                }
+                for id in sres.linkIDs {
+                    let fl = sres.linkValue(id: id, parameter: .flow, period: currentPeriod) ?? 0
+                    let v = sres.linkValue(id: id, parameter: .velocity, period: currentPeriod) ?? 0
+                    let cap = sres.linkValue(id: id, parameter: .capacity, period: currentPeriod) ?? 0
+                    lines.append(String(format: "Link,%@,,,,,%.4f,%.4f,%.4f", id, fl, v, cap))
+                }
+                do {
+                    try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+                    lastRunMessage = "Exported \(url.lastPathComponent)"
+                } catch {
+                    presentAlert(title: "CSV Export Failed", message: error.localizedDescription)
+                }
+            }
+            return
+        }
+        guard let res = results, res.succeeded else {
+            presentAlert(title: "No Results", message: "Run hydraulic analysis first before exporting results CSV.")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Export Results Table (CSV)"
+        let baseName = currentFileURL?.deletingPathExtension().lastPathComponent ?? "Network"
+        panel.nameFieldStringValue = "\(baseName)_results_\(res.formattedTime(at: currentPeriod).replacingOccurrences(of: ":", with: "h")).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        if panel.runModal() == .OK, let url = panel.url {
+            var lines: [String] = ["Type,ID,Demand,Head,Pressure,Quality,Flow,Velocity,UnitHeadloss,FrictionFactor"]
+            for id in res.nodeIDs {
+                let d = res.nodeValue(id: id, parameter: .demand, period: currentPeriod, model: model) ?? 0
+                let h = res.nodeValue(id: id, parameter: .head, period: currentPeriod, model: model) ?? 0
+                let p = res.nodeValue(id: id, parameter: .pressure, period: currentPeriod, model: model) ?? 0
+                let q = res.nodeValue(id: id, parameter: .quality, period: currentPeriod, model: model) ?? 0
+                lines.append(String(format: "Node,%@,%.4f,%.4f,%.4f,%.4f,,,,", id, d, h, p, q))
+            }
+            for id in res.linkIDs {
+                let fl = res.linkValue(id: id, parameter: .flow, period: currentPeriod, model: model) ?? 0
+                let vel = res.linkValue(id: id, parameter: .velocity, period: currentPeriod, model: model) ?? 0
+                let hl = res.linkValue(id: id, parameter: .unitHeadloss, period: currentPeriod, model: model) ?? 0
+                let ff = res.linkValue(id: id, parameter: .frictionFactor, period: currentPeriod, model: model) ?? 0
+                lines.append(String(format: "Link,%@,,,,,%.4f,%.4f,%.4f,%.4f", id, fl, vel, hl, ff))
+            }
+            do {
+                try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+                lastRunMessage = "Exported \(url.lastPathComponent)"
+            } catch {
+                presentAlert(title: "CSV Export Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Simulation (Project -> Run Analysis)
+
+    public func runAnalysis(showPopup: Bool = true) {
+        guard !isRunningSimulation else { return }
+        stopPlayback()
+        isRunningSimulation = true
+
+        if engineMode == .swmm {
+            lastRunMessage = "Running SWMM 5.2 simulation..."
+            let snapshot = swmmModel
+            Task.detached(priority: .userInitiated) {
+                let res = SWMMEngine().run(model: snapshot)
+                await MainActor.run {
+                    self.isRunningSimulation = false
+                    self.swmmResults = res
+                    self.currentPeriod = 0
+                    if res.succeeded {
+                        self.lastRunMessage = String(format: "SWMM Run OK (%d periods, mass err %.2f%%)", res.periodCount, res.flowRoutingErrorPct)
+                        if showPopup {
+                            self.presentAlert(
+                                title: "SWMM 5.2 Run Status",
+                                message: String(format: "Simulation completed successfully.\n\nNodes: %d  •  Links: %d  •  Periods: %d\nFlow Routing Error: %.3f%%", res.nodeIDs.count, res.linkIDs.count, res.periodCount, res.flowRoutingErrorPct)
+                            )
+                        }
+                    } else {
+                        self.lastRunMessage = "SWMM Run Failed"
+                        self.presentAlert(title: "SWMM Run Was Unsuccessful", message: res.errorMessage ?? "Check Report → Status for details.")
+                    }
+                }
+            }
+            return
+        }
+
+        lastRunMessage = "Running EPANET 2.3 simulation..."
+        let snapshot = model
+
+        Task.detached(priority: .userInitiated) {
+            let engine = EpanetEngine()
+            let simResults = engine.run(model: snapshot)
+            await MainActor.run {
+                self.isRunningSimulation = false
+                self.results = simResults
+                self.currentPeriod = 0
+                if simResults.succeeded {
+                    if simResults.warnings.isEmpty {
+                        self.lastRunMessage = "Run was successful (\(simResults.periodCount) periods)"
+                        if showPopup {
+                            self.presentAlert(
+                                title: "Run Status",
+                                message: "Run was successful.\n\nNodes: \(simResults.nodeIDs.count)  •  Links: \(simResults.linkIDs.count)  •  Periods: \(simResults.periodCount)"
+                            )
+                        }
+                    } else {
+                        self.lastRunMessage = "Run succeeded with \(simResults.warnings.count) warning(s)"
+                        if showPopup {
+                            self.presentAlert(
+                                title: "Run Status — Warnings Generated",
+                                message: "Run was successful with warning messages:\n\n" + simResults.warnings.prefix(5).joined(separator: "\n")
+                            )
+                        }
+                    }
+                } else {
+                    self.lastRunMessage = "Run Failed"
+                    self.presentAlert(
+                        title: "Run Was Unsuccessful",
+                        message: simResults.errorMessage ?? "Check Report → Status for details."
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Playback Controls (Browser -> Map -> Time)
+
+    public func togglePlayback() {
+        if isPlaying {
+            stopPlayback()
+        } else {
+            startPlayback()
+        }
+    }
+
+    public func startPlayback() {
+        let count = engineMode == .swmm ? (swmmResults?.periodCount ?? 0) : (results?.periodCount ?? 0)
+        guard count > 1 else { return }
+        isPlaying = true
+        playTimer?.invalidate()
+        playTimer = Timer.scheduledTimer(withTimeInterval: playbackInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let total = self.engineMode == .swmm ? (self.swmmResults?.periodCount ?? 0) : (self.results?.periodCount ?? 0)
+                guard total > 0 else { return }
+                self.currentPeriod = (self.currentPeriod + 1) % total
+            }
+        }
+    }
+
+    public func stopPlayback() {
+        isPlaying = false
+        playTimer?.invalidate()
+        playTimer = nil
+    }
+
+    public func stepPeriod(_ delta: Int) {
+        let count = engineMode == .swmm ? (swmmResults?.periodCount ?? 0) : (results?.periodCount ?? 0)
+        guard count > 0 else { return }
+        stopPlayback()
+        currentPeriod = max(0, min(count - 1, currentPeriod + delta))
+    }
+
+    // MARK: - View & Selection Helpers
+
+    public func requestFullExtent() {
+        zoomScale = 1.0
+        panOffset = .zero
+        fitRequestToken += 1
+    }
+
+    public func zoomBy(_ factor: Double) {
+        if mapUnderlayMode != .none {
+            mapZoomRequest = (mapZoomRequest.token + 1, factor)
+        } else {
+            zoomScale = max(0.15, min(40.0, zoomScale * factor))
+        }
+    }
+
+    public func selectAll() {
+        regionSelectedNodes = Set(model.allNodeIDs)
+        regionSelectedLinks = Set(model.allLinkIDs)
+    }
+
+    public func deleteSelected() {
+        if engineMode == .swmm {
+            if let sel = swmmSelection {
+                mutateSWMM { $0.deleteElement(sel) }
+                swmmSelection = nil
+            }
+            return
+        }
+        if let sel = selectedElement {
+            mutateModel { $0.deleteElement(sel) }
+            selectedElement = nil
+        } else if !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty {
+            let nodes = regionSelectedNodes
+            let links = regionSelectedLinks
+            mutateModel { m in
+                for nid in nodes {
+                    if let kind = m.nodeKind(nid) { m.deleteElement(ElementSelection(kind: kind, id: nid)) }
+                }
+                for lid in links {
+                    if let kind = m.linkKind(lid) { m.deleteElement(ElementSelection(kind: kind, id: lid)) }
+                }
+            }
+            regionSelectedNodes.removeAll()
+            regionSelectedLinks.removeAll()
+        }
+    }
+
+    public func focusOnElement(kind: ElementKind, id: String) {
+        selectedElement = ElementSelection(kind: kind, id: id)
+        if kind.isNode, let pt = model.nodeCoordinate(id) {
+            centerOnWorldPoint = pt
+        } else if kind.isLink {
+            let pts = model.polyline(for: id)
+            if pts.count >= 2 {
+                let mid = Point2D(
+                    x: (pts.first!.x + pts.last!.x) / 2,
+                    y: (pts.first!.y + pts.last!.y) / 2
+                )
+                centerOnWorldPoint = mid
+            }
+        }
+    }
+
+    public func queryMatchingIDs() -> (nodes: Set<String>, links: Set<String>) {
+        guard mapQuery.isActive else { return ([], []) }
+        var matchedNodes: Set<String> = []
+        var matchedLinks: Set<String> = []
+
+        func matches(_ val: Double) -> Bool {
+            switch mapQuery.op {
+            case .below: return val < mapQuery.threshold
+            case .equalTo: return abs(val - mapQuery.threshold) <= max(0.01, abs(mapQuery.threshold) * 0.01)
+            case .above: return val > mapQuery.threshold
+            }
+        }
+
+        if mapQuery.targetIsNodes {
+            for id in model.allNodeIDs {
+                let val: Double?
+                if let res = results, res.succeeded {
+                    val = res.nodeValue(id: id, parameter: mapQuery.nodeParam, period: currentPeriod, model: model)
+                } else {
+                    val = staticNodeValue(id: id, param: mapQuery.nodeParam)
+                }
+                if let v = val, matches(v) { matchedNodes.insert(id) }
+            }
+        } else {
+            for id in model.allLinkIDs {
+                let val: Double?
+                if let res = results, res.succeeded {
+                    val = res.linkValue(id: id, parameter: mapQuery.linkParam, period: currentPeriod, model: model)
+                } else {
+                    val = staticLinkValue(id: id, param: mapQuery.linkParam)
+                }
+                if let v = val, matches(mapQuery.linkParam == .flow ? abs(v) : v) { matchedLinks.insert(id) }
+            }
+        }
+        return (matchedNodes, matchedLinks)
+    }
+
+    public func staticNodeValue(id: String, param: NodeParameter) -> Double? {
+        switch param {
+        case .elevation:
+            if let j = model.junctions.first(where: { $0.id == id }) { return j.elevation }
+            if let r = model.reservoirs.first(where: { $0.id == id }) { return r.totalHead }
+            if let t = model.tanks.first(where: { $0.id == id }) { return t.elevation }
+            return nil
+        case .baseDemand:
+            return model.junctions.first(where: { $0.id == id })?.baseDemand
+        case .initialQuality:
+            if let j = model.junctions.first(where: { $0.id == id }) { return j.initialQuality }
+            if let r = model.reservoirs.first(where: { $0.id == id }) { return r.initialQuality }
+            if let t = model.tanks.first(where: { $0.id == id }) { return t.initialQuality }
+            return nil
+        default: return nil
+        }
+    }
+
+    public func staticLinkValue(id: String, param: LinkParameter) -> Double? {
+        switch param {
+        case .length: return model.pipes.first(where: { $0.id == id })?.length
+        case .diameter:
+            return model.pipes.first(where: { $0.id == id })?.diameter
+                ?? model.valves.first(where: { $0.id == id })?.diameter
+        case .roughness: return model.pipes.first(where: { $0.id == id })?.roughness
+        case .bulkCoeff: return model.pipes.first(where: { $0.id == id })?.bulkCoeff ?? model.reactions.globalBulk
+        case .wallCoeff: return model.pipes.first(where: { $0.id == id })?.wallCoeff ?? model.reactions.globalWall
+        default: return nil
+        }
+    }
+
+    public func currentNodeValue(id: String) -> Double? {
+        guard nodeMapParameter != .none else { return nil }
+        if nodeMapParameter.isComputed {
+            return results?.nodeValue(id: id, parameter: nodeMapParameter, period: currentPeriod, model: model)
+        }
+        return staticNodeValue(id: id, param: nodeMapParameter)
+    }
+
+    public func currentLinkValue(id: String) -> Double? {
+        guard linkMapParameter != .none else { return nil }
+        if linkMapParameter.isComputed {
+            return results?.linkValue(id: id, parameter: linkMapParameter, period: currentPeriod, model: model)
+        }
+        return staticLinkValue(id: id, param: linkMapParameter)
+    }
+
+    public func currentNodeRange() -> (min: Double, max: Double) {
+        guard nodeMapParameter != .none else { return (0, 100) }
+        if let res = results, res.succeeded, nodeMapParameter.isComputed {
+            return res.nodeRange(parameter: nodeMapParameter, period: currentPeriod, model: model)
+        }
+        let vals = model.allNodeIDs.compactMap { staticNodeValue(id: $0, param: nodeMapParameter) }
+        guard let lo = vals.min(), let hi = vals.max() else { return (0, 100) }
+        return lo == hi ? (lo - 1, hi + 1) : (lo, hi)
+    }
+
+    public func currentLinkRange() -> (min: Double, max: Double) {
+        guard linkMapParameter != .none else { return (0, 10) }
+        if let res = results, res.succeeded, linkMapParameter.isComputed {
+            return res.linkRange(parameter: linkMapParameter, period: currentPeriod, model: model)
+        }
+        let vals = model.allLinkIDs.compactMap { staticLinkValue(id: $0, param: linkMapParameter) }
+        guard let lo = vals.min(), let hi = vals.max() else { return (0, 10) }
+        return lo == hi ? (lo - 1, hi + 1) : (lo, hi)
+    }
+
+    public func presentAlert(title: String, message: String) {
+        alertTitle = title
+        alertMessage = message
+        showingAlert = true
+    }
+
+    // MARK: - Global Esc Key Navigation
+
+    public func handleEscapeKey() {
+        if activeSheet != nil {
+            activeSheet = nil
+            return
+        }
+        if pendingLinkStartNode != nil {
+            pendingLinkStartNode = nil
+            pendingLinkVertices.removeAll()
+            lastRunMessage = "Cancelled link drawing"
+            return
+        }
+        if activeTool != .selectObject {
+            activeTool = .selectObject
+            lastRunMessage = "Select Object"
+            return
+        }
+        if selectedElement != nil || !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty {
+            selectedElement = nil
+            regionSelectedNodes.removeAll()
+            regionSelectedLinks.removeAll()
+        }
+    }
+
+    // MARK: - Terrain Elevation (Open-Meteo Copernicus DEM)
+
+    public func fetchElevationForNode(kind: ElementKind, id: String, geo: GeoCoordinate) {
+        guard autoFetchElevationOnMap else { return }
+        let isSI = model.hydraulics.flowUnits.isSI
+        let scale = isSI ? 1.0 : 3.280839895
+        Task {
+            do {
+                let meters = try await ElevationService().fetchElevationMeters(for: geo)
+                let elev = (meters * scale * 100).rounded() / 100.0
+                await MainActor.run {
+                    switch kind {
+                    case .junction:
+                        if let i = self.model.junctions.firstIndex(where: { $0.id == id }) {
+                            self.model.junctions[i].elevation = elev
+                        }
+                    case .tank:
+                        if let i = self.model.tanks.firstIndex(where: { $0.id == id }) {
+                            self.model.tanks[i].elevation = elev
+                        }
+                    case .reservoir:
+                        if let i = self.model.reservoirs.firstIndex(where: { $0.id == id }) {
+                            self.model.reservoirs[i].totalHead = elev + (isSI ? 30.0 : 30.0 * 3.280839895)
+                        }
+                    default:
+                        break
+                    }
+                    self.isDirty = true
+                    self.lastRunMessage = String(format: "Set %@ elevation to %.1f %@", id, elev, isSI ? "m" : "ft")
+                }
+            } catch {
+                // Silent fallback if offline; user keeps default elevation
+            }
+        }
+    }
+
+    public func fetchAllElevationsFromMap() {
+        guard !isFetchingElevations else { return }
+        guard !model.allNodeIDs.isEmpty else {
+            presentAlert(title: "No Nodes", message: "Place or import nodes first before fetching terrain elevations.")
+            return
+        }
+        if mapUnderlayMode == .none,
+           case let .localAnchor(_, _, lat, lon, _, _) = projectCRS,
+           abs(lat - 39.9208) < 1e-4 && abs(lon - 32.8541) < 1e-4 {
+            let alert = NSAlert()
+            alert.messageText = "Network Is Not Georeferenced"
+            alert.informativeText = "This project is in Schematic Only mode with the default fallback anchor. Fetching terrain elevations will overwrite your current node elevations. Set a real CRS or switch to an Apple Maps backdrop first, or continue anyway."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Overwrite Elevations")
+            if alert.runModal() == .alertFirstButtonReturn {
+                return
+            }
+        }
+        isFetchingElevations = true
+        lastRunMessage = "Fetching terrain elevations..."
+        let snapshot = model
+        let crs = projectCRS
+        Task.detached {
+            do {
+                let updated = try await ElevationService().populateNodeElevations(model: snapshot, crs: crs)
+                await MainActor.run {
+                    // Apply only the fetched elevations to the live model so edits made during the
+                    // (slow) network request are not overwritten by the stale snapshot.
+                    let junctionElev = Dictionary(updated.junctions.map { ($0.id, $0.elevation) }, uniquingKeysWith: { first, _ in first })
+                    let tankElev = Dictionary(updated.tanks.map { ($0.id, $0.elevation) }, uniquingKeysWith: { first, _ in first })
+                    let reservoirHead = Dictionary(updated.reservoirs.map { ($0.id, $0.totalHead) }, uniquingKeysWith: { first, _ in first })
+                    self.mutateModel { m in
+                        for i in m.junctions.indices {
+                            if let e = junctionElev[m.junctions[i].id] { m.junctions[i].elevation = e }
+                        }
+                        for i in m.tanks.indices {
+                            if let e = tankElev[m.tanks[i].id] { m.tanks[i].elevation = e }
+                        }
+                        for i in m.reservoirs.indices {
+                            if let h = reservoirHead[m.reservoirs[i].id] { m.reservoirs[i].totalHead = h }
+                        }
+                    }
+                    self.isFetchingElevations = false
+                    self.lastRunMessage = "Updated elevations for \(updated.allNodeIDs.count) nodes"
+                }
+            } catch {
+                await MainActor.run {
+                    self.isFetchingElevations = false
+                    self.lastRunMessage = "Elevation fetch failed"
+                    self.presentAlert(title: "Elevation Fetch Failed", message: error.localizedDescription)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+module CEPANET {
+    header "epanet2_2.h"
+    export *
+}

@@ -1,0 +1,315 @@
+import SwiftUI
+import AppKit
+import EPANETCore
+
+final class EPANETAppDelegate: NSObject, NSApplicationDelegate {
+    weak var appState: AppState?
+    private var escMonitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        FileManager.default.changeCurrentDirectoryPath(NSTemporaryDirectory())
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { // Esc
+                // Only intercept Esc when no modal sheet is handling it or to dismiss SwiftUI sheet/tool
+                if let state = self?.appState {
+                    Task { @MainActor in
+                        state.handleEscapeKey()
+                    }
+                    return nil
+                }
+            }
+            return event
+        }
+    }
+
+    deinit {
+        if let m = escMonitor { NSEvent.removeMonitor(m) }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        Task { @MainActor in
+            self.appState?.openFile(url: first, autoRun: false)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
+@main
+struct EPANETMacApp: App {
+    @NSApplicationDelegateAdaptor(EPANETAppDelegate.self) private var appDelegate
+    @StateObject private var state = AppState()
+
+    var body: some Scene {
+        WindowGroup {
+            MainWorkspaceView(state: state)
+                .frame(minWidth: 1020, minHeight: 660)
+                .onAppear {
+                    appDelegate.appState = state
+                }
+                .navigationTitle(state.windowTitle)
+        }
+        .defaultSize(width: 1360, height: 860)
+        .commands {
+            // 1. FILE MENU (Exact EPANET 2.2 Order + New Chooser & KML/KMZ Import/Export)
+            CommandGroup(replacing: .newItem) {
+                Button("New...") { state.activeSheet = .newProjectChooser }
+                    .keyboardShortcut("n", modifiers: .command)
+                Button("Open...") { state.openPanelAndLoad() }
+                    .keyboardShortcut("o", modifiers: .command)
+                Menu("Open Sample Network") {
+                    ForEach(state.sampleURLs(), id: \.self) { url in
+                        Button(url.lastPathComponent) {
+                            state.openFile(url: url, autoRun: true)
+                        }
+                    }
+                    Divider()
+                    Button("Sample Gravity Sewer (SWMM 5.2)") {
+                        state.openSampleSWMM()
+                    }
+                }
+                Divider()
+                Button("Save") { state.saveProject() }
+                    .keyboardShortcut("s", modifiers: .command)
+                Button("Save As...") { state.saveProjectAs() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                Divider()
+                Menu("Import") {
+                    Button("Network (.inp)...") { state.openPanelAndLoad() }
+                    Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
+                    Button("Backdrop Image...") { state.loadBackdropImagePanel() }
+                }
+                Menu("Export") {
+                    Button("Network (.inp)...") { state.saveProjectAs() }
+                    Button("Map Image (.png)...") { state.exportMapPNG() }
+                    Divider()
+                    Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
+                    Button("GeoJSON (.geojson)...") { state.exportGeoJSONPanel() }
+                    Button("Results Table (.csv)...") { state.exportResultsCSVPanel() }
+                    Button("WNTR Python Script (.py)...") { state.exportWNTRScriptPanel() }
+                }
+                Divider()
+                Button("Print Map...") { state.printMap() }
+                    .keyboardShortcut("p", modifiers: .command)
+            }
+
+            // 2. EDIT MENU (Exact EPANET 2.2 Order)
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") { state.undo() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(state.undoStack.isEmpty)
+                Button("Redo") { state.redo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(state.redoStack.isEmpty)
+            }
+            CommandGroup(replacing: .pasteboard) {
+                Button("Copy To Clipboard (Map)") { state.copyMapToClipboard() }
+                    .keyboardShortcut("c", modifiers: [.command, .shift])
+                Divider()
+                Button("Select Object") { state.activeTool = .selectObject }
+                Button("Select Vertex") { state.activeTool = .selectVertex }
+                Button("Select Region") { state.activeTool = .selectRegion }
+                Button("Select All") { state.selectAll() }
+                    .keyboardShortcut("a", modifiers: .command)
+                Button("Group Edit...") { state.activeSheet = .groupEdit }
+                Divider()
+                Button("Delete Selected") { state.deleteSelected() }
+                    .keyboardShortcut(.delete, modifiers: .command)
+            }
+
+            // 3. VIEW MENU (Merged into macOS system View menu so View does not appear twice)
+            CommandGroup(replacing: .toolbar) {
+                Button("Dimensions...") { state.activeSheet = .mapDimensions }
+                Menu("Backdrop") {
+                    Button("Load...") { state.loadBackdropImagePanel() }
+                    Button("Unload") {
+                        state.backdropImage = nil
+                        state.mutateModel { $0.backdrop.file = "" }
+                    }
+                    .disabled(state.backdropImage == nil)
+                    Toggle("Show Backdrop Image", isOn: $state.showBackdropImage)
+                    Divider()
+                    Picker("Apple MapKit Underlay", selection: $state.mapUnderlayMode) {
+                        ForEach(MapUnderlayMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                }
+                Divider()
+                Button("Pan") { state.activeTool = .pan }
+                Button("Zoom In") { state.zoomBy(1.3) }
+                    .keyboardShortcut("+", modifiers: .command)
+                Button("Zoom Out") { state.zoomBy(1.0 / 1.3) }
+                    .keyboardShortcut("-", modifiers: .command)
+                Button("Full Extent") { state.requestFullExtent() }
+                    .keyboardShortcut("0", modifiers: .command)
+                Divider()
+                Button("Find...") { state.activeSheet = .find }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("Query...") { state.activeSheet = .query }
+                Toggle("Overview Map", isOn: $state.showOverviewMap)
+                Menu("Legends") {
+                    Toggle("Node Legend", isOn: $state.showNodeLegend)
+                    Toggle("Link Legend", isOn: $state.showLinkLegend)
+                    Toggle("Time Legend", isOn: $state.showTimeLegend)
+                }
+                Menu("Toolbars") {
+                    Toggle("Standard", isOn: $state.showStandardToolbar)
+                    Toggle("Map", isOn: $state.showMapToolbar)
+                }
+                Toggle("Status Bar", isOn: $state.showStatusBar)
+                Divider()
+                Button("Options...") { state.activeSheet = .mapDisplayOptions }
+            }
+
+            // 4. PROJECT MENU (Exact EPANET 2.2 Order)
+            CommandMenu("Project") {
+                Button("Summary...") { state.activeSheet = .projectSummary }
+                Button("Defaults...") { state.activeSheet = .projectDefaults }
+                Button("Analysis Options...") { state.activeSheet = .analysisOptions(initialTab: 0) }
+                Divider()
+                Button("Run Analysis") { state.runAnalysis(showPopup: true) }
+                    .keyboardShortcut("r", modifiers: .command)
+                Divider()
+                Button("Fetch Elevations from Map") { state.fetchAllElevationsFromMap() }
+                Button("Resilience & Pipe Criticality...") { state.activeSheet = .resilienceAnalyzer }
+            }
+
+            // 5. REPORT MENU (Exact EPANET 2.2 Order)
+            CommandMenu("Report") {
+                Button("Status") { state.activeSheet = .statusReport }
+                Button("Energy") { state.activeSheet = .energyReport }
+                Divider()
+                Button("Graph...") { state.activeSheet = .graphDialog }
+                Button("Table...") { state.activeSheet = .tableDialog }
+            }
+
+            // 6. WINDOW EXTRAS
+            CommandGroup(after: .windowArrangement) {
+                Divider()
+                Toggle("Show Browser", isOn: $state.showBrowser)
+                Toggle("Show Property Editor", isOn: $state.showPropertyEditor)
+                Button("Reset Workspace Layout") {
+                    state.showStandardToolbar = true
+                    state.showMapToolbar = true
+                    state.showStatusBar = true
+                    state.showBrowser = true
+                    state.showPropertyEditor = true
+                    state.requestFullExtent()
+                }
+            }
+
+            // 7. HELP MENU
+            CommandGroup(replacing: .help) {
+                Button("EPANET Help Topics & Shortcuts") { state.activeSheet = .helpReference }
+                Button("About EPANET for macOS") { state.activeSheet = .about }
+            }
+        }
+    }
+}
+
+struct MainWorkspaceView: View {
+    @ObservedObject var state: AppState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            EPANETToolbarsView(state: state)
+
+            HSplitView {
+                if state.engineMode == .swmm {
+                    SWMMCanvasView(state: state)
+                        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+                    if state.showBrowser || state.showPropertyEditor {
+                        SWMMBrowserAndInspectorView(state: state)
+                            .frame(minWidth: 270, idealWidth: 300, maxWidth: 360, maxHeight: .infinity)
+                    }
+                } else {
+                    NetworkCanvasView(state: state)
+                        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+                    if state.showBrowser || state.showPropertyEditor {
+                        BrowserAndInspectorView(state: state)
+                            .frame(minWidth: 270, idealWidth: 300, maxWidth: 360, maxHeight: .infinity)
+                    }
+                }
+            }
+
+            if state.showStatusBar {
+                Divider()
+                EPANETStatusBarView(state: state)
+            }
+        }
+        .sheet(item: $state.activeSheet) { sheet in
+            sheetView(for: sheet)
+        }
+        .alert(state.alertTitle, isPresented: $state.showingAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(state.alertMessage)
+        }
+        .onKeyPress(.escape) {
+            if state.pendingLinkStartNode != nil {
+                state.pendingLinkStartNode = nil
+                state.pendingLinkVertices.removeAll()
+                return .handled
+            }
+            state.activeTool = .selectObject
+            return .handled
+        }
+    }
+
+    @ViewBuilder
+    private func sheetView(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .newProjectChooser:
+            NewProjectChooserSheet(state: state)
+        case .analysisOptions(let tab):
+            if state.engineMode == .swmm {
+                SWMMAnalysisOptionsSheet(state: state)
+            } else {
+                AnalysisOptionsSheet(state: state, initialTab: tab)
+            }
+        case .projectDefaults:
+            ProjectDefaultsSheet(state: state)
+        case .projectSummary:
+            ProjectSummarySheet(state: state)
+        case .mapDimensions:
+            MapDimensionsSheet(state: state)
+        case .mapDisplayOptions:
+            MapDisplayOptionsSheet(state: state)
+        case .find:
+            FindDialogSheet(state: state)
+        case .query:
+            QueryDialogSheet(state: state)
+        case .groupEdit:
+            GroupEditSheet(state: state)
+        case .patternEditor(let id):
+            PatternEditorSheet(state: state, initialID: id)
+        case .curveEditor(let id):
+            CurveEditorSheet(state: state, initialID: id)
+        case .controlsEditor(let isRules):
+            ControlsEditorSheet(state: state, isRules: isRules)
+        case .statusReport:
+            StatusReportSheet(state: state)
+        case .energyReport:
+            EnergyReportSheet(state: state)
+        case .graphDialog:
+            GraphDialogSheet(state: state)
+        case .tableDialog:
+            TableDialogSheet(state: state)
+        case .kmlImport:
+            KMLImportSheet(state: state)
+        case .kmlExport:
+            KMLExportSheet(state: state)
+        case .resilienceAnalyzer:
+            ResilienceAnalyzerSheet(state: state)
+        case .helpReference:
+            HelpReferenceSheet()
+        case .about:
+            AboutEPANETSheet()
+        }
+    }
+}

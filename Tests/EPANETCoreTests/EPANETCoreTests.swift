@@ -1,0 +1,369 @@
+import Foundation
+import EPANETCore
+
+@main
+struct EPANETSelfTest {
+    static var failures = 0
+    static var passed = 0
+
+    static func check(_ condition: @autoclosure () -> Bool, _ msg: String, file: String = #file, line: Int = #line) {
+        if condition() {
+            passed += 1
+        } else {
+            failures += 1
+            print("  FAIL [\(URL(fileURLWithPath: file).lastPathComponent):\(line)]: \(msg)")
+        }
+    }
+
+    static func main() async {
+        if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--stress" {
+            await runStress(rootPath: CommandLine.arguments[2])
+            return
+        }
+        let samplesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Samples")
+
+        print("=== EPANETCore Verification Suite ===")
+
+        // 1. Net1 parse, simulate & lossless round-trip
+        print("1. Testing Net1.inp parse, simulation, and round-trip...")
+        do {
+            let net1URL = samplesDir.appendingPathComponent("Net1.inp")
+            let model = try INPParser().parse(url: net1URL)
+            check(model.junctions.count == 9, "Junctions count == 9 (got \(model.junctions.count))")
+            check(model.reservoirs.count == 1, "Reservoirs count == 1")
+            check(model.tanks.count == 1, "Tanks count == 1")
+            check(model.pipes.count == 12, "Pipes count == 12")
+            check(model.pumps.count == 1, "Pumps count == 1")
+            check(model.patterns.count == 1, "Patterns count == 1")
+            check(model.curves.count == 1, "Curves count == 1")
+            check(model.simpleControls.count == 2, "Controls count == 2")
+            check(model.hydraulics.flowUnits == .gpm, "Flow units GPM")
+            check(model.quality.analysisType == .chemical, "Quality Chemical")
+
+            let engine = EpanetEngine()
+            let direct = engine.run(inpURL: net1URL)
+            check(direct.succeeded, "Net1 direct run succeeded: \(direct.errorMessage ?? "")")
+            check(direct.periodCount == 25, "Net1 periods == 25 (got \(direct.periodCount))")
+
+            let fromModel = engine.run(model: model)
+            check(fromModel.succeeded, "Net1 round-trip run succeeded: \(fromModel.errorMessage ?? "")")
+            check(fromModel.periodCount == direct.periodCount, "Net1 round-trip period count matches")
+
+            var maxPerr = 0.0
+            var maxQerr = 0.0
+            for p in 0..<direct.periodCount {
+                for j in model.junctions {
+                    if let p1 = direct.nodeValue(id: j.id, parameter: .pressure, period: p, model: model),
+                       let p2 = fromModel.nodeValue(id: j.id, parameter: .pressure, period: p, model: model) {
+                        maxPerr = max(maxPerr, abs(p1 - p2))
+                    }
+                    if let q1 = direct.nodeValue(id: j.id, parameter: .quality, period: p, model: model),
+                       let q2 = fromModel.nodeValue(id: j.id, parameter: .quality, period: p, model: model) {
+                        maxQerr = max(maxQerr, abs(q1 - q2))
+                    }
+                }
+            }
+            check(maxPerr < 0.05, "Max round-trip pressure error < 0.05 (got \(maxPerr))")
+            check(maxQerr < 0.02, "Max round-trip quality error < 0.02 (got \(maxQerr))")
+            check(!fromModel.energySummaries.isEmpty, "Pump energy summaries computed")
+            check(fromModel.statusReport.contains("E P A N E T") || fromModel.statusReport.contains("EPANET"), "Official EPANET status report present (len=\(fromModel.statusReport.count))")
+            print(String(format: "   -> Net1 OK (25 periods, max ΔP=%.5f, max ΔQ=%.5f, pumps=%d)", maxPerr, maxQerr, fromModel.energySummaries.count))
+        } catch {
+            check(false, "Net1 threw error: \(error)")
+        }
+
+        // 2. Net2 & Net3
+        print("2. Testing Net2.inp and Net3.inp simulations...")
+        for name in ["Net2.inp", "Net3.inp"] {
+            do {
+                let url = samplesDir.appendingPathComponent(name)
+                let model = try INPParser().parse(url: url)
+                let res = EpanetEngine().run(model: model)
+                check(res.succeeded, "\(name) run succeeded: \(res.errorMessage ?? "")")
+                check(res.periodCount > 10, "\(name) EPS periods > 10 (got \(res.periodCount))")
+                check(res.nodeIDs.count == model.allNodeIDs.count, "\(name) node count matches")
+                check(res.linkIDs.count == model.allLinkIDs.count, "\(name) link count matches")
+                print("   -> \(name) OK (nodes=\(res.nodeIDs.count), links=\(res.linkIDs.count), periods=\(res.periodCount))")
+            } catch {
+                check(false, "\(name) threw error: \(error)")
+            }
+        }
+
+        // 3. PDA & concurrent pipe criticality sweep
+        print("3. Testing PDA and concurrent pipe criticality sweep...")
+        do {
+            let url = samplesDir.appendingPathComponent("Net1.inp")
+            var model = try INPParser().parse(url: url)
+            model.hydraulics.demandModel = .pda
+            model.hydraulics.minimumPressure = 0.0
+            model.hydraulics.requiredPressure = 20.0
+            let res = EpanetEngine().run(model: model)
+            check(res.succeeded, "PDA simulation succeeded")
+            let analyzer = ResilienceAnalyzer()
+            let sum = analyzer.summarize(model: model, results: res, period: 0, minPressureThreshold: 20.0)
+            check(sum.waterServiceAvailability > 0.9, "PDA WSA > 0.9 (got \(sum.waterServiceAvailability))")
+            let sweep = await analyzer.runPipeCriticalitySweep(model: model, minPressureThreshold: 20.0)
+            check(sweep.count == model.pipes.count, "Criticality sweep covered all \(model.pipes.count) pipes")
+            print(String(format: "   -> PDA & Criticality OK (Todini=%.3f, WSA=%.3f, top critical pipe=%@)", sum.todiniIndex, sum.waterServiceAvailability, sweep.first?.pipeID ?? "-"))
+        } catch {
+            check(false, "PDA test threw error: \(error)")
+        }
+
+        // 4. Geodetic projections (UTM 36N & ITRF96 TM33)
+        print("4. Testing pure-Swift geodetic projections...")
+        do {
+            let orig = GeoCoordinate(latitude: 39.92077, longitude: 32.85411)
+            let utm36 = CoordinateTransform(crs: .utm(zone: 36, northern: true))
+            let projected = utm36.fromWGS84(orig)
+            check(abs(projected.x - 487_532.9) < 2.0, "UTM36 Easting accurate (\(projected.x))")
+            check(abs(projected.y - 4_418_973.7) < 2.0, "UTM36 Northing accurate (\(projected.y))")
+            let rt = utm36.toWGS84(projected)
+            check(abs(rt.latitude - orig.latitude) < 1e-7, "UTM36 round-trip lat < 1e-7")
+            check(abs(rt.longitude - orig.longitude) < 1e-7, "UTM36 round-trip lon < 1e-7")
+
+            let tm33 = CoordinateTransform(crs: .transverseMercator(
+                name: "TM33", centralMeridian: 33, scaleFactor: 1.0, falseEasting: 500_000, falseNorthing: 0
+            ))
+            let rtTM = tm33.toWGS84(tm33.fromWGS84(orig))
+            check(abs(rtTM.latitude - orig.latitude) < 1e-7, "TM33 round-trip lat < 1e-7")
+            check(abs(rtTM.longitude - orig.longitude) < 1e-7, "TM33 round-trip lon < 1e-7")
+            print("   -> Projections OK (UTM 36N E=\(Int(projected.x)), N=\(Int(projected.y)))")
+        }
+
+        // 5. KML, KMZ (with unzip check), GeoJSON & WNTR script export
+        print("5. Testing KML, KMZ, GeoJSON, and WNTR script export...")
+        do {
+            let url = samplesDir.appendingPathComponent("Net1.inp")
+            let model = try INPParser().parse(url: url)
+            let res = EpanetEngine().run(model: model)
+            let opts = KMLExportOptions(
+                documentName: "Net1 Test",
+                crs: CoordinateTransform.guessCRS(for: model),
+                nodeParameter: .pressure,
+                linkParameter: .velocity,
+                periodIndex: 6,
+                includeTimestamps: true,
+                extrudeHydraulicGrade: true
+            )
+            let exporter = KMLExporter()
+            let kml = exporter.generateKML(model: model, results: res, options: opts)
+            check(kml.contains("<kml xmlns=\"http://www.opengis.net/kml/2.2\">"), "Valid KML 2.2 header")
+            check(kml.contains("Junctions (9)"), "Junctions folder present")
+            check(kml.contains("Pipes (12)"), "Pipes folder present")
+            check(kml.contains("Pressure"), "Simulation popup results included")
+
+            // Validate KML XML well-formedness via system xmllint
+            let tmpKML = FileManager.default.temporaryDirectory.appendingPathComponent("net1_test_\(UUID().uuidString).kml")
+            defer { try? FileManager.default.removeItem(at: tmpKML) }
+            try kml.write(to: tmpKML, atomically: true, encoding: .utf8)
+            let xmlProc = Process()
+            xmlProc.executableURL = URL(fileURLWithPath: "/usr/bin/xmllint")
+            xmlProc.arguments = ["--noout", tmpKML.path]
+            xmlProc.standardOutput = Pipe()
+            xmlProc.standardError = Pipe()
+            try xmlProc.run()
+            xmlProc.waitUntilExit()
+            check(xmlProc.terminationStatus == 0, "xmllint verified KML XML well-formedness")
+
+            let tmpKMZ = FileManager.default.temporaryDirectory.appendingPathComponent("net1_test_\(UUID().uuidString).kmz")
+            defer { try? FileManager.default.removeItem(at: tmpKMZ) }
+            try exporter.exportKMZ(model: model, results: res, options: opts, to: tmpKMZ)
+            let kmzData = try Data(contentsOf: tmpKMZ)
+            check(kmzData.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04]), "KMZ has valid ZIP header")
+
+            // Validate KMZ integrity with system unzip -t
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            proc.arguments = ["-t", tmpKMZ.path]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try proc.run()
+            proc.waitUntilExit()
+            check(proc.terminationStatus == 0, "unzip -t verified KMZ archive integrity")
+
+            let geoJSON = try GeoJSONExporter().generateGeoJSON(model: model, results: res, crs: opts.crs, period: 6)
+            let parsedJSON = try JSONSerialization.jsonObject(with: geoJSON) as? [String: Any]
+            check(parsedJSON?["type"] as? String == "FeatureCollection", "Valid GeoJSON FeatureCollection")
+
+            let pyScript = WNTRScriptExporter().generateScript(inpFilename: "Net1.inp", model: model)
+            check(pyScript.contains("import wntr"), "WNTR script valid")
+            print("   -> KML/KMZ/GeoJSON/WNTR Export OK (KMZ size=\(kmzData.count) bytes, unzip -t passed)")
+        } catch {
+            check(false, "Export test threw error: \(error)")
+        }
+
+        // 6. Regression test: simulate with read-only cwd="/" (macOS Finder .app launch environment)
+        print("6. Testing simulation with cwd='/' (Finder .app launch regression)...")
+        do {
+            let oldCwd = FileManager.default.currentDirectoryPath
+            let url = samplesDir.appendingPathComponent("Net1.inp")
+            let model = try INPParser().parse(url: url)
+            FileManager.default.changeCurrentDirectoryPath("/")
+            defer { FileManager.default.changeCurrentDirectoryPath(oldCwd) }
+            let res = EpanetEngine().run(model: model)
+            check(res.succeeded, "Simulation succeeds even with cwd='/' (no Error 305): \(res.errorMessage ?? "")")
+            check(res.periodCount == 25, "All 25 periods simulated from cwd='/'")
+            print("   -> cwd='/' Regression OK (0 Error 305)")
+        } catch {
+            check(false, "cwd='/' test threw error: \(error)")
+        }
+
+        // 7. KML / KMZ Import test (create KMZ with Point + LineString -> import -> simulate)
+        print("7. Testing KML/KMZ import, endpoint snapping, and simulation...")
+        do {
+            let sampleKML = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <kml xmlns="http://www.opengis.net/kml/2.2">
+              <Document>
+                <Folder><name>Reservoirs</name>
+                  <Placemark><name>Source_R1</name><Point><coordinates>32.850000,39.920000,900</coordinates></Point></Placemark>
+                </Folder>
+                <Folder><name>Pipes</name>
+                  <Placemark><name>Main_1</name><LineString><coordinates>32.850000,39.920000,0 32.852000,39.920500,0 32.854000,39.921000,0</coordinates></LineString></Placemark>
+                  <Placemark><name>Main_2</name><LineString><coordinates>32.854000,39.921000,0 32.856000,39.921000,0</coordinates></LineString></Placemark>
+                </Folder>
+              </Document>
+            </kml>
+            """
+            let tmpKML = FileManager.default.temporaryDirectory.appendingPathComponent("import_test_\(UUID().uuidString).kml")
+            defer { try? FileManager.default.removeItem(at: tmpKML) }
+            try sampleKML.write(to: tmpKML, atomically: true, encoding: .utf8)
+
+            let preview = try KMLImporter().inspect(url: tmpKML)
+            check(preview.pointCount == 1, "KML preview found 1 point")
+            check(preview.lineCount == 2, "KML preview found 2 lines")
+
+            let imported = try KMLImporter().importFile(url: tmpKML, options: KMLImportOptions(flowUnits: .lps, defaultDiameter: 150))
+            check(imported.model.reservoirs.count == 1, "Imported 1 reservoir (snapped to Main_1 start)")
+            check(imported.model.junctions.count == 2, "Imported 2 snapped junctions (shared mid-junction + end)")
+            check(imported.model.pipes.count == 2, "Imported 2 pipes")
+            check(imported.model.pipes.first?.vertices.count == 1, "Preserved intermediate pipe bend vertex")
+            check((imported.model.pipes.first?.length ?? 0) > 200, "Computed true geodesic length > 200 m")
+
+            var simModel = imported.model
+            simModel.junctions[0].elevation = 850
+            simModel.junctions[0].baseDemand = 2.0
+            simModel.junctions[1].elevation = 850
+            simModel.junctions[1].baseDemand = 2.0
+            let simRes = EpanetEngine().run(model: simModel)
+            check(simRes.succeeded, "Imported KML network simulates cleanly in EPANET: \(simRes.errorMessage ?? "")")
+            print("   -> KML Import OK (reservoirs=\(imported.model.reservoirs.count), junctions=\(imported.model.junctions.count), pipes=\(imported.model.pipes.count))")
+        } catch {
+            check(false, "KML import test threw error: \(error)")
+        }
+
+        // 8. SWMM 5 Gravity Sewer simulation, .inp round-trip, and KML-to-SWMM import
+        print("8. Testing SWMM 5.2 gravity sewer engine, .inp round-trip, and KML-to-SWMM...")
+        do {
+            let sewer = SWMMModel.sampleGravitySewer()
+            let res = SWMMEngine().run(model: sewer)
+            check(res.succeeded, "SWMM sample gravity sewer succeeded: \(res.errorMessage ?? "")")
+            check(res.periodCount == 24, "SWMM 6h @ 15min = 24 periods (got \(res.periodCount))")
+            check(abs(res.flowRoutingErrorPct) < 2.0, "SWMM mass balance error < 2% (got \(res.flowRoutingErrorPct)%)")
+            let c3Flow = res.linkValue(id: "C-3", parameter: .flow, period: res.periodCount - 1) ?? 0
+            check(c3Flow > 20.0, "Outfall conduit C-3 conveys combined inflow ~25 L/s (got \(c3Flow))")
+
+            let inpText = SWMMINPCodec().serialize(sewer)
+            check(SWMMINPCodec.isSWMMINP(text: inpText), "Auto-detects SWMM .inp format")
+            let reparsed = SWMMINPCodec().parse(text: inpText)
+            check(reparsed.junctions.count == sewer.junctions.count, "SWMM .inp round-trip junctions match")
+            check(reparsed.conduits.count == sewer.conduits.count, "SWMM .inp round-trip conduits match")
+
+            // KML -> SWMM import
+            let kmlSample = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+              <Placemark><name>C-10</name><LineString><coordinates>32.850,39.920,850 32.852,39.920,845</coordinates></LineString></Placemark>
+              <Placemark><name>C-11</name><LineString><coordinates>32.852,39.920,845 32.854,39.920,840</coordinates></LineString></Placemark>
+            </Document></kml>
+            """
+            let tmpKML = FileManager.default.temporaryDirectory.appendingPathComponent("swmm_kml_\(UUID().uuidString).kml")
+            defer { try? FileManager.default.removeItem(at: tmpKML) }
+            try kmlSample.write(to: tmpKML, atomically: true, encoding: .utf8)
+            var (swmmFromKML, _) = try KMLImporter().importToSWMM(url: tmpKML)
+            check(swmmFromKML.junctions.count == 2, "KML->SWMM created 2 manholes")
+            check(swmmFromKML.outfalls.count == 1, "KML->SWMM auto-assigned 1 outfall")
+            check(swmmFromKML.conduits.count == 2, "KML->SWMM created 2 gravity conduits")
+            swmmFromKML.junctions[0].baseInflow = 10.0
+            let kmlSim = SWMMEngine().run(model: swmmFromKML)
+            check(kmlSim.succeeded, "Imported KML->SWMM network simulates cleanly in SWMM 5.2!")
+            print("   -> SWMM 5.2 OK (C-3 flow=\(String(format: "%.2f", c3Flow)) L/s, massErr=\(String(format: "%.3f", res.flowRoutingErrorPct))%, KML->SWMM simulated)")
+        } catch {
+            check(false, "SWMM test threw error: \(error)")
+        }
+
+        print("\n=== Summary: \(passed) passed, \(failures) failed ===")
+        if failures > 0 { exit(1) }
+    }
+
+    static func collectINPFiles(rootPath: String) -> [URL] {
+        let fm = FileManager.default
+        let rootURL = URL(fileURLWithPath: rootPath)
+        guard let en = fm.enumerator(at: rootURL, includingPropertiesForKeys: nil) else { return [] }
+        var files: [URL] = []
+        for case let u as URL in en where u.pathExtension.lowercased() == "inp" {
+            files.append(u)
+        }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    static func runStress(rootPath: String) async {
+        let files = collectINPFiles(rootPath: rootPath)
+        print("Stress testing \(files.count) real .inp files...")
+        let engine = EpanetEngine()
+        var directOK = 0, roundTripOK = 0, mismatchCount = 0, directFail = 0
+        for url in files {
+            let direct = engine.run(inpURL: url)
+            if !direct.succeeded {
+                directFail += 1
+                print("  [DIRECT FAIL] \(url.lastPathComponent): \(direct.errorMessage ?? "")")
+                continue
+            }
+            directOK += 1
+            do {
+                let model = try INPParser().parse(url: url)
+                let rt = engine.run(model: model)
+                if !rt.succeeded {
+                    mismatchCount += 1
+                    print("  [ROUNDTRIP FAIL] \(url.lastPathComponent): \(rt.errorMessage ?? "")")
+                    continue
+                }
+                if rt.periodCount != direct.periodCount {
+                    mismatchCount += 1
+                    print("  [PERIOD MISMATCH] \(url.lastPathComponent): direct=\(direct.periodCount) rt=\(rt.periodCount)")
+                    continue
+                }
+                var maxDP = 0.0
+                var maxDF = 0.0
+                for p in 0..<direct.periodCount {
+                    for id in direct.nodeIDs {
+                        if let p1 = direct.nodeValue(id: id, parameter: .pressure, period: p, model: model),
+                           let p2 = rt.nodeValue(id: id, parameter: .pressure, period: p, model: model) {
+                            maxDP = max(maxDP, abs(p1 - p2))
+                        }
+                    }
+                    for id in direct.linkIDs {
+                        if let f1 = direct.linkValue(id: id, parameter: .flow, period: p, model: model),
+                           let f2 = rt.linkValue(id: id, parameter: .flow, period: p, model: model) {
+                            maxDF = max(maxDF, abs(f1 - f2))
+                        }
+                    }
+                }
+                if maxDP > 0.05 || maxDF > 0.05 {
+                    mismatchCount += 1
+                    print(String(format: "  [VALUE DIFF] %@: maxΔP=%.4f maxΔFlow=%.4f (periods=%d)", url.lastPathComponent, maxDP, maxDF, direct.periodCount))
+                } else {
+                    roundTripOK += 1
+                }
+            } catch {
+                mismatchCount += 1
+                print("  [PARSE ERROR] \(url.lastPathComponent): \(error)")
+            }
+        }
+        print("Stress summary: total=\(files.count), directOK=\(directOK), directFail=\(directFail), roundTripExact=\(roundTripOK), roundTripIssues=\(mismatchCount)")
+    }
+}

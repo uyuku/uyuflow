@@ -1,0 +1,408 @@
+import Foundation
+
+public struct SWMMINPCodec {
+    public init() {}
+
+    public static func isSWMMINP(url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
+        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        return isSWMMINP(text: text)
+    }
+
+    public static func isSWMMINP(text: String) -> Bool {
+        let upper = text.uppercased()
+        return upper.contains("[CONDUITS]") || upper.contains("[OUTFALLS]") || upper.contains("[XSECTIONS]")
+    }
+
+    public func parse(url: URL) throws -> SWMMModel {
+        let data = try Data(contentsOf: url)
+        let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? String(decoding: data, as: UTF8.self)
+        return parse(text: text)
+    }
+
+    public func parse(text: String) -> SWMMModel {
+        var model = SWMMModel()
+        var section = ""
+        var jIdx: [String: Int] = [:]
+        var oIdx: [String: Int] = [:]
+        var sIdx: [String: Int] = [:]
+        var cIdx: [String: Int] = [:]
+        var orIdx: [String: Int] = [:]
+        var wIdx: [String: Int] = [:]
+        var tsIdx: [String: Int] = [:]
+
+        let cleanedText = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        let lines = cleanedText.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.contains("]") {
+                if let close = trimmed.firstIndex(of: "]") {
+                    section = trimmed[trimmed.index(after: trimmed.startIndex)..<close]
+                        .trimmingCharacters(in: .whitespaces)
+                        .uppercased()
+                }
+                continue
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix(";") { continue }
+            if section == "TITLE" {
+                model.title.append(trimmed)
+                continue
+            }
+
+            let code = rawLine.split(separator: ";", maxSplits: 1).first.map(String.init) ?? rawLine
+            let tokens = code.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            if tokens.isEmpty { continue }
+
+            switch section {
+            case "OPTIONS":
+                let key = tokens[0].uppercased()
+                let val = tokens.dropFirst().joined(separator: " ")
+                switch key {
+                case "FLOW_UNITS": model.options.flowUnits = SWMMFlowUnits(rawValue: val.uppercased()) ?? .lps
+                case "FLOW_ROUTING": model.options.routingModel = SWMMRoutingModel(rawValue: val.uppercased()) ?? .dynwave
+                case "START_DATE": model.options.startDate = val
+                case "START_TIME": model.options.startTime = val
+                case "REPORT_START_DATE": model.options.reportStartDate = val
+                case "REPORT_START_TIME": model.options.reportStartTime = val
+                case "END_DATE": model.options.endDate = val
+                case "END_TIME": model.options.endTime = val
+                case "REPORT_STEP": model.options.reportStep = val
+                case "WET_STEP": model.options.wetStep = val
+                case "DRY_STEP": model.options.dryStep = val
+                case "ROUTING_STEP": model.options.routingStep = val
+                case "MINIMUM_STEP": break
+                case "HEAD_TOLERANCE": model.options.headTolerance = Double(val) ?? 0.0015
+                case "MIN_SLOPE": model.options.minSlope = Double(val) ?? 0.0
+                default: break
+                }
+
+            case "JUNCTIONS":
+                let id = tokens[0]
+                let elev = tokens.count > 1 ? (Double(tokens[1]) ?? 0) : 0
+                let maxD = tokens.count > 2 ? (Double(tokens[2]) ?? 3.0) : 3.0
+                let initD = tokens.count > 3 ? (Double(tokens[3]) ?? 0) : 0
+                let surD = tokens.count > 4 ? (Double(tokens[4]) ?? 0) : 0
+                let pond = tokens.count > 5 ? (Double(tokens[5]) ?? 0) : 0
+                jIdx[id] = model.junctions.count
+                model.junctions.append(SWMMJunction(id: id, invertElev: elev, maxDepth: maxD, initDepth: initD, surchargeDepth: surD, pondedArea: pond))
+
+            case "OUTFALLS":
+                let id = tokens[0]
+                let elev = tokens.count > 1 ? (Double(tokens[1]) ?? 0) : 0
+                let typ = tokens.count > 2 ? (SWMMOutfallType(rawValue: tokens[2].uppercased()) ?? .free) : .free
+                let stage = tokens.count > 3 ? (Double(tokens[3]) ?? 0) : 0
+                let gated = tokens.contains { $0.uppercased() == "YES" }
+                oIdx[id] = model.outfalls.count
+                model.outfalls.append(SWMMOutfall(id: id, invertElev: elev, outfallType: typ, fixedStage: stage, gated: gated))
+
+            case "STORAGE":
+                let id = tokens[0]
+                let elev = tokens.count > 1 ? (Double(tokens[1]) ?? 0) : 0
+                let maxD = tokens.count > 2 ? (Double(tokens[2]) ?? 5.0) : 5.0
+                let initD = tokens.count > 3 ? (Double(tokens[3]) ?? 0) : 0
+                let a = tokens.count > 5 ? (Double(tokens[5]) ?? 100) : 100
+                let b = tokens.count > 6 ? (Double(tokens[6]) ?? 0) : 0
+                let c = tokens.count > 7 ? (Double(tokens[7]) ?? 0) : 0
+                sIdx[id] = model.storages.count
+                model.storages.append(SWMMStorage(id: id, invertElev: elev, maxDepth: maxD, initDepth: initD, coeffA: a, expB: b, constC: c))
+
+            case "CONDUITS":
+                guard tokens.count >= 5 else { continue }
+                let id = tokens[0]
+                let c = SWMMConduit(
+                    id: id,
+                    fromNode: tokens[1],
+                    toNode: tokens[2],
+                    length: Double(tokens[3]) ?? 100,
+                    roughness: Double(tokens[4]) ?? 0.013,
+                    inOffset: tokens.count > 5 ? (Double(tokens[5]) ?? 0) : 0,
+                    outOffset: tokens.count > 6 ? (Double(tokens[6]) ?? 0) : 0,
+                    initFlow: tokens.count > 7 ? (Double(tokens[7]) ?? 0) : 0,
+                    maxFlow: tokens.count > 8 ? (Double(tokens[8]) ?? 0) : 0
+                )
+                cIdx[id] = model.conduits.count
+                model.conduits.append(c)
+
+            case "PUMPS":
+                guard tokens.count >= 4 else { continue }
+                let p = SWMMPump(
+                    id: tokens[0],
+                    fromNode: tokens[1],
+                    toNode: tokens[2],
+                    curveName: tokens[3],
+                    initialStatus: tokens.count > 4 ? tokens[4] : "ON",
+                    startupDepth: tokens.count > 5 ? (Double(tokens[5]) ?? 0) : 0,
+                    shutoffDepth: tokens.count > 6 ? (Double(tokens[6]) ?? 0) : 0
+                )
+                model.pumps.append(p)
+
+            case "ORIFICES":
+                guard tokens.count >= 6 else { continue }
+                let id = tokens[0]
+                orIdx[id] = model.orifices.count
+                model.orifices.append(SWMMOrifice(
+                    id: id,
+                    fromNode: tokens[1],
+                    toNode: tokens[2],
+                    type: tokens[3].uppercased(),
+                    offset: Double(tokens[4]) ?? 0,
+                    dischargeCoeff: Double(tokens[5]) ?? 0.65
+                ))
+
+            case "WEIRS":
+                guard tokens.count >= 6 else { continue }
+                let id = tokens[0]
+                wIdx[id] = model.weirs.count
+                model.weirs.append(SWMMWeir(
+                    id: id,
+                    fromNode: tokens[1],
+                    toNode: tokens[2],
+                    type: tokens[3].uppercased(),
+                    crestHeight: Double(tokens[4]) ?? 0,
+                    dischargeCoeff: Double(tokens[5]) ?? 1.84
+                ))
+
+            case "XSECTIONS":
+                guard tokens.count >= 3 else { continue }
+                let id = tokens[0]
+                let shape = SWMMConduitShape(rawValue: tokens[1].uppercased()) ?? .circular
+                let g1 = Double(tokens[2]) ?? 0.4
+                let g2 = tokens.count > 3 ? (Double(tokens[3]) ?? 0) : 0
+                let g3 = tokens.count > 4 ? (Double(tokens[4]) ?? 0) : 0
+                let g4 = tokens.count > 5 ? (Double(tokens[5]) ?? 0) : 0
+                let barrels = tokens.count > 6 ? (Int(tokens[6]) ?? 1) : 1
+                if let i = cIdx[id] {
+                    model.conduits[i].shape = shape
+                    model.conduits[i].geom1 = g1
+                    model.conduits[i].geom2 = g2
+                    model.conduits[i].geom3 = g3
+                    model.conduits[i].geom4 = g4
+                    model.conduits[i].barrels = max(1, barrels)
+                } else if let i = orIdx[id] {
+                    model.orifices[i].shape = shape
+                    model.orifices[i].geom1 = g1
+                    model.orifices[i].geom2 = g2
+                } else if let i = wIdx[id] {
+                    model.weirs[i].geom1 = g1
+                    model.weirs[i].geom2 = g2
+                }
+
+            case "INFLOWS":
+                guard tokens.count >= 3 else { continue }
+                let id = tokens[0]
+                let param = tokens[1].uppercased()
+                if param == "FLOW", let i = jIdx[id] {
+                    let ts = tokens[2]
+                    if ts != "\"\"" { model.junctions[i].inflowTimeSeries = ts }
+                    if tokens.count >= 7, let base = Double(tokens[6]) {
+                        model.junctions[i].baseInflow = base
+                    } else if let base = Double(tokens[2]) {
+                        model.junctions[i].baseInflow = base
+                        model.junctions[i].inflowTimeSeries = ""
+                    }
+                }
+
+            case "TIMESERIES":
+                guard tokens.count >= 3 else { continue }
+                let id = tokens[0]
+                let timeStr: String
+                let val: Double
+                if tokens.count >= 4, tokens[1].contains("/") || tokens[1].contains("-") {
+                    timeStr = tokens[2]
+                    val = Double(tokens[3]) ?? 0
+                } else {
+                    timeStr = tokens[1]
+                    val = Double(tokens[2]) ?? 0
+                }
+                if let i = tsIdx[id] {
+                    model.timeSeries[i].entries.append((timeStr, val))
+                } else {
+                    tsIdx[id] = model.timeSeries.count
+                    model.timeSeries.append(SWMMTimeSeries(id: id, entries: [(timeStr, val)]))
+                }
+
+            case "COORDINATES":
+                guard tokens.count >= 3, let x = Double(tokens[1]), let y = Double(tokens[2]) else { continue }
+                let id = tokens[0]
+                if let i = jIdx[id] { model.junctions[i].x = x; model.junctions[i].y = y }
+                else if let i = oIdx[id] { model.outfalls[i].x = x; model.outfalls[i].y = y }
+                else if let i = sIdx[id] { model.storages[i].x = x; model.storages[i].y = y }
+
+            case "VERTICES":
+                guard tokens.count >= 3, let x = Double(tokens[1]), let y = Double(tokens[2]) else { continue }
+                if let i = cIdx[tokens[0]] {
+                    model.conduits[i].vertices.append(Point2D(x: x, y: y))
+                }
+
+            default:
+                if !section.isEmpty {
+                    model.extraSections[section, default: []].append(rawLine)
+                }
+            }
+        }
+        return model
+    }
+
+    public func write(_ model: SWMMModel, to url: URL) throws {
+        try serialize(model).write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    public func serialize(_ model: SWMMModel) -> String {
+        var out: [String] = []
+
+        out.append("[TITLE]")
+        for l in model.title { out.append(l) }
+        out.append("")
+
+        out.append("[OPTIONS]")
+        out.append("FLOW_UNITS\t\(model.options.flowUnits.rawValue)")
+        out.append("INFILTRATION\tHORTON")
+        out.append("FLOW_ROUTING\t\(model.options.routingModel.rawValue)")
+        out.append("LINK_OFFSETS\tDEPTH")
+        out.append("MIN_SLOPE\t\(fmt(model.options.minSlope))")
+        out.append("ALLOW_PONDING\tYES")
+        out.append("START_DATE\t\(model.options.startDate)")
+        out.append("START_TIME\t\(model.options.startTime)")
+        out.append("REPORT_START_DATE\t\(model.options.reportStartDate)")
+        out.append("REPORT_START_TIME\t\(model.options.reportStartTime)")
+        out.append("END_DATE\t\(model.options.endDate)")
+        out.append("END_TIME\t\(model.options.endTime)")
+        out.append("WET_STEP\t\(model.options.wetStep)")
+        out.append("DRY_STEP\t\(model.options.dryStep)")
+        out.append("ROUTING_STEP\t\(model.options.routingStep)")
+        out.append("REPORT_STEP\t\(model.options.reportStep)")
+        out.append("HEAD_TOLERANCE\t\(fmt(model.options.headTolerance))")
+        out.append("")
+
+        out.append("[JUNCTIONS]")
+        out.append(";;Name\tElevation\tMaxDepth\tInitDepth\tSurDepth\tAponded")
+        for j in model.junctions {
+            out.append("\(j.id)\t\(fmt(j.invertElev))\t\(fmt(j.maxDepth))\t\(fmt(j.initDepth))\t\(fmt(j.surchargeDepth))\t\(fmt(j.pondedArea))")
+        }
+        out.append("")
+
+        out.append("[OUTFALLS]")
+        out.append(";;Name\tElevation\tType\tStageData\tGated")
+        for o in model.outfalls {
+            let gated = o.gated ? "YES" : "NO"
+            if o.outfallType == .fixed {
+                out.append("\(o.id)\t\(fmt(o.invertElev))\t\(o.outfallType.rawValue)\t\(fmt(o.fixedStage))\t\(gated)")
+            } else {
+                out.append("\(o.id)\t\(fmt(o.invertElev))\t\(o.outfallType.rawValue)\t\t\(gated)")
+            }
+        }
+        out.append("")
+
+        if !model.storages.isEmpty {
+            out.append("[STORAGE]")
+            for s in model.storages {
+                out.append("\(s.id)\t\(fmt(s.invertElev))\t\(fmt(s.maxDepth))\t\(fmt(s.initDepth))\tFUNCTIONAL\t\(fmt(s.coeffA))\t\(fmt(s.expB))\t\(fmt(s.constC))")
+            }
+            out.append("")
+        }
+
+        out.append("[CONDUITS]")
+        out.append(";;Name\tFromNode\tToNode\tLength\tRoughness\tInOffset\tOutOffset\tInitFlow\tMaxFlow")
+        for c in model.conduits {
+            out.append("\(c.id)\t\(c.fromNode)\t\(c.toNode)\t\(fmt(c.length))\t\(fmt(c.roughness))\t\(fmt(c.inOffset))\t\(fmt(c.outOffset))\t\(fmt(c.initFlow))\t\(fmt(c.maxFlow))")
+        }
+        out.append("")
+
+        if !model.pumps.isEmpty {
+            out.append("[PUMPS]")
+            for p in model.pumps {
+                out.append("\(p.id)\t\(p.fromNode)\t\(p.toNode)\t\(p.curveName)\t\(p.initialStatus)\t\(fmt(p.startupDepth))\t\(fmt(p.shutoffDepth))")
+            }
+            out.append("")
+        }
+
+        if !model.orifices.isEmpty {
+            out.append("[ORIFICES]")
+            for o in model.orifices {
+                out.append("\(o.id)\t\(o.fromNode)\t\(o.toNode)\t\(o.type)\t\(fmt(o.offset))\t\(fmt(o.dischargeCoeff))\tNO\t0")
+            }
+            out.append("")
+        }
+
+        if !model.weirs.isEmpty {
+            out.append("[WEIRS]")
+            for w in model.weirs {
+                out.append("\(w.id)\t\(w.fromNode)\t\(w.toNode)\t\(w.type)\t\(fmt(w.crestHeight))\t\(fmt(w.dischargeCoeff))\tNO\t0\t1.72")
+            }
+            out.append("")
+        }
+
+        out.append("[XSECTIONS]")
+        out.append(";;Link\tShape\tGeom1\tGeom2\tGeom3\tGeom4\tBarrels")
+        for c in model.conduits {
+            out.append("\(c.id)\t\(c.shape.rawValue)\t\(fmt(c.geom1))\t\(fmt(c.geom2))\t\(fmt(c.geom3))\t\(fmt(c.geom4))\t\(c.barrels)")
+        }
+        for o in model.orifices {
+            out.append("\(o.id)\t\(o.shape.rawValue)\t\(fmt(o.geom1))\t\(fmt(o.geom2))\t0\t0")
+        }
+        for w in model.weirs {
+            out.append("\(w.id)\tRECT_OPEN\t\(fmt(w.geom1))\t\(fmt(w.geom2))\t0\t0")
+        }
+        out.append("")
+
+        let inflowNodes = model.junctions.filter { $0.baseInflow != 0 || !$0.inflowTimeSeries.isEmpty }
+        if !inflowNodes.isEmpty {
+            out.append("[INFLOWS]")
+            out.append(";;Node\tConstituent\tTimeSeries\tType\tMfactor\tSfactor\tBaseline")
+            for j in inflowNodes {
+                let ts = j.inflowTimeSeries.isEmpty ? "\"\"" : j.inflowTimeSeries
+                out.append("\(j.id)\tFLOW\t\(ts)\tFLOW\t1.0\t1.0\t\(fmt(j.baseInflow))")
+            }
+            out.append("")
+        }
+
+        if !model.timeSeries.isEmpty {
+            out.append("[TIMESERIES]")
+            for ts in model.timeSeries {
+                for e in ts.entries {
+                    out.append("\(ts.id)\t\(e.time)\t\(fmt(e.value))")
+                }
+            }
+            out.append("")
+        }
+
+        out.append("[REPORT]")
+        out.append("INPUT\tNO")
+        out.append("CONTROLS\tNO")
+        out.append("SUBCATCHMENTS\tALL")
+        out.append("NODES\tALL")
+        out.append("LINKS\tALL")
+        out.append("")
+
+        out.append("[COORDINATES]")
+        for j in model.junctions { out.append("\(j.id)\t\(fmt(j.x))\t\(fmt(j.y))") }
+        for o in model.outfalls { out.append("\(o.id)\t\(fmt(o.x))\t\(fmt(o.y))") }
+        for s in model.storages { out.append("\(s.id)\t\(fmt(s.x))\t\(fmt(s.y))") }
+        out.append("")
+
+        out.append("[VERTICES]")
+        for c in model.conduits {
+            for v in c.vertices { out.append("\(c.id)\t\(fmt(v.x))\t\(fmt(v.y))") }
+        }
+        out.append("")
+
+        for (sec, secLines) in model.extraSections.sorted(by: { $0.key < $1.key }) {
+            out.append("[\(sec)]")
+            out.append(contentsOf: secLines)
+            out.append("")
+        }
+
+        return out.joined(separator: "\n") + "\n"
+    }
+
+    private func fmt(_ v: Double) -> String {
+        if v.isNaN || v.isInfinite { return "0" }
+        if abs(v - v.rounded()) < 1e-12 && abs(v) < 1e12 { return String(format: "%.0f", v) }
+        return String(format: "%.15g", v)
+    }
+}
