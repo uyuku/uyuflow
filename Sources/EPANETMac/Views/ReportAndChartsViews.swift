@@ -1,7 +1,45 @@
 import SwiftUI
 import Charts
 import AppKit
+import UniformTypeIdentifiers
 import EPANETCore
+
+// MARK: - Universal Report / Table / Graph Export Helpers
+
+@MainActor
+private enum ReportExportHelper {
+    static func saveText(_ content: String, defaultName: String, contentType: UTType) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [contentType]
+        panel.nameFieldStringValue = defaultName
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        try? content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func saveCSV(_ csv: String, defaultName: String) {
+        saveText(csv, defaultName: defaultName, contentType: .commaSeparatedText)
+    }
+
+    static func saveViewAsPNG<V: View>(_ view: V, size: CGSize, defaultName: String) {
+        let hosted = view
+            .padding(16)
+            .frame(width: size.width, height: size.height)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let renderer = ImageRenderer(content: hosted)
+        renderer.scale = 2.0
+        guard let cgImage = renderer.cgImage else { return }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else { return }
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = defaultName
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        try? pngData.write(to: url, options: .atomic)
+    }
+}
 
 // MARK: - Native AppKit Monospaced Report Viewer (Zero SwiftUI Text-Clipping Bugs)
 
@@ -72,6 +110,9 @@ struct StatusReportSheet: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(reportText, forType: .string)
                 }
+                Button("Export TXT...") {
+                    ReportExportHelper.saveText(reportText, defaultName: "status_report.txt", contentType: .plainText)
+                }
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -115,6 +156,10 @@ struct EnergyReportSheet: View {
                 Text("Energy Report")
                     .font(.headline)
                 Spacer()
+                Button("Export CSV...") {
+                    exportEnergyCSV(volHeader: volHeader)
+                }
+                .disabled(state.results?.energySummaries.isEmpty ?? true)
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -163,6 +208,22 @@ struct EnergyReportSheet: View {
             }
         }
         .frame(width: 780, height: 420)
+    }
+
+    private func exportEnergyCSV(volHeader: String) {
+        guard let res = state.results, res.succeeded, !res.energySummaries.isEmpty else { return }
+        var lines: [String] = [
+            "Pump,Percent Utilization (%),Average Efficiency (%),\(volHeader),Average kW,Peak kW,Cost / day"
+        ]
+        for item in res.energySummaries {
+            lines.append(String(format: "\"%@\",%.2f,%.2f,%.2f,%.2f,%.2f,%.2f",
+                                item.pumpID, item.percentUtilization, item.averageEfficiency,
+                                item.kwhPerVolume, item.averageKW, item.peakKW, item.costPerDay))
+        }
+        let totalCost = res.energySummaries.reduce(0) { $0 + $1.costPerDay }
+        lines.append(String(format: "Total,,,,,,%.2f", totalCost))
+        lines.append(String(format: "Demand Charge,,,,,,%.2f", res.totalDemandCharge))
+        ReportExportHelper.saveCSV(lines.joined(separator: "\n"), defaultName: "energy_report.csv")
     }
 }
 
@@ -403,6 +464,10 @@ struct GraphDialogSheet: View {
                 Text("Graph Selection — \(graphType.rawValue)")
                     .font(.headline)
                 Spacer()
+                Button("Export PNG...") { exportCurrentGraphPNG() }
+                    .disabled(!hasGraphData)
+                Button("Export CSV...") { exportCurrentGraphCSV() }
+                    .disabled(!hasGraphData)
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -1039,6 +1104,118 @@ struct GraphDialogSheet: View {
         }
         return pts
     }
+
+    private var hasGraphData: Bool {
+        if graphType == .hglProfile { return !hglStartNode.isEmpty && !hglEndNode.isEmpty }
+        if state.engineMode == .swmm { return state.swmmResults?.succeeded == true }
+        return state.results?.succeeded == true
+    }
+
+    private func exportCurrentGraphPNG() {
+        let slug = graphType.rawValue.lowercased().replacingOccurrences(of: " ", with: "_")
+        let viewToRender = Group {
+            if graphType == .hglProfile {
+                hglProfileChartView()
+            } else if state.engineMode == .swmm, let sres = state.swmmResults, sres.succeeded {
+                swmmChartView(results: sres)
+            } else if let res = state.results, res.succeeded {
+                chartView(results: res)
+            } else {
+                EmptyView()
+            }
+        }
+        ReportExportHelper.saveViewAsPNG(viewToRender, size: CGSize(width: 960, height: 600), defaultName: "uyuflow_\(slug).png")
+    }
+
+    private func exportCurrentGraphCSV() {
+        let slug = graphType.rawValue.lowercased().replacingOccurrences(of: " ", with: "_")
+        var lines: [String] = []
+
+        if graphType == .hglProfile {
+            let tracer = NetworkTracer()
+            let path: HGLProfilePath? = (state.engineMode == .swmm)
+                ? tracer.shortestPathProfile(swmmModel: state.swmmModel, results: state.swmmResults, period: selectedPeriod, from: hglStartNode, to: hglEndNode)
+                : tracer.shortestPathProfile(model: state.model, results: state.results, period: selectedPeriod, from: hglStartNode, to: hglEndNode)
+            lines.append("NodeID,Distance,Elevation,GroundRim,HGL")
+            for pt in path?.points ?? [] {
+                let rim = pt.crownElevation.map { String(format: "%.4f", $0) } ?? ""
+                let hgl = pt.hgl.map { String(format: "%.4f", $0) } ?? ""
+                lines.append(String(format: "\"%@\",%.4f,%.4f,%@,%@", pt.nodeID, pt.distance, pt.elevation, rim, hgl))
+            }
+        } else if state.engineMode == .swmm, let sres = state.swmmResults, sres.succeeded {
+            let p = min(selectedPeriod, max(0, sres.periodCount - 1))
+            let ids = selectedIDs.isEmpty ? Array((objectIsNodes ? sres.nodeIDs : sres.linkIDs).prefix(3)) : selectedIDs
+            switch graphType {
+            case .profilePlot:
+                lines.append("NodeID,\(swmmNodeParam.rawValue)")
+                for id in ids {
+                    let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) ?? 0
+                    lines.append(String(format: "\"%@\",%.4f", id, v))
+                }
+            case .contourPlot:
+                lines.append("NodeID,X,Y,\(swmmNodeParam.rawValue)")
+                for id in sres.nodeIDs {
+                    if let c = state.swmmModel.nodeCoordinate(id), let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) {
+                        lines.append(String(format: "\"%@\",%.4f,%.4f,%.4f", id, c.x, c.y, v))
+                    }
+                }
+            case .frequencyPlot:
+                let vals = (objectIsNodes ? sres.nodeIDs.compactMap { sres.nodeValue(id: $0, parameter: swmmNodeParam, period: p) } : sres.linkIDs.compactMap { sres.linkValue(id: $0, parameter: swmmLinkParam, period: p) }).filter(\.isFinite).sorted()
+                lines.append("Value,CumulativePercent")
+                for (i, v) in vals.enumerated() {
+                    let pct = vals.count <= 1 ? 100.0 : Double(i) / Double(vals.count - 1) * 100.0
+                    lines.append(String(format: "%.4f,%.2f", v, pct))
+                }
+            default:
+                lines.append("Series,TimeHours,Value")
+                for id in ids {
+                    for tp in 0..<sres.periodCount {
+                        let hrs = Double(tp * sres.reportStepSeconds) / 3600.0
+                        let v = objectIsNodes ? sres.nodeValue(id: id, parameter: swmmNodeParam, period: tp) : sres.linkValue(id: id, parameter: swmmLinkParam, period: tp)
+                        if let v { lines.append(String(format: "\"%@\",%.4f,%.4f", id, hrs, v)) }
+                    }
+                }
+            }
+        } else if let res = state.results, res.succeeded {
+            let p = min(selectedPeriod, max(0, res.periodCount - 1))
+            switch graphType {
+            case .timeSeries:
+                lines.append("Series,TimeHours,Value")
+                for pt in buildTimeSeriesPoints(res) {
+                    lines.append(String(format: "\"%@\",%.4f,%.4f", pt.series, pt.x, pt.y))
+                }
+            case .profilePlot:
+                lines.append("NodeID,\(nodeParam.rawValue)")
+                for pt in buildProfilePoints(res, period: p) {
+                    lines.append(String(format: "\"%@\",%.4f", pt.xLabel, pt.y))
+                }
+            case .contourPlot:
+                lines.append("NodeID,X,Y,\(nodeParam.rawValue)")
+                for id in res.nodeIDs {
+                    if let c = state.model.nodeCoordinate(id), let v = res.nodeValue(id: id, parameter: nodeParam, period: p, model: state.model) {
+                        lines.append(String(format: "\"%@\",%.4f,%.4f,%.4f", id, c.x, c.y, v))
+                    }
+                }
+            case .frequencyPlot:
+                let vals = (objectIsNodes ? res.nodeIDs.compactMap { res.nodeValue(id: $0, parameter: nodeParam, period: p, model: state.model) } : res.linkIDs.compactMap { res.linkValue(id: $0, parameter: linkParam, period: p, model: state.model) }).filter(\.isFinite).sorted()
+                lines.append("Value,CumulativePercent")
+                for (i, v) in vals.enumerated() {
+                    let pct = vals.count <= 1 ? 100.0 : Double(i) / Double(vals.count - 1) * 100.0
+                    lines.append(String(format: "%.4f,%.2f", v, pct))
+                }
+            case .systemFlow:
+                lines.append("Series,TimeHours,Flow")
+                for pt in buildSystemFlowPoints(res) {
+                    lines.append(String(format: "\"%@\",%.4f,%.4f", pt.series, pt.x, pt.y))
+                }
+            case .hglProfile:
+                break
+            }
+        }
+
+        guard lines.count > 1 else { return }
+        ReportExportHelper.saveCSV(lines.joined(separator: "\n"), defaultName: "uyuflow_\(slug).csv")
+    }
 }
 
 // MARK: - Report -> Table (Exact EPANET 2.2 & SWMM 5.2 Table Modes)
@@ -1422,6 +1599,8 @@ struct ResilienceAnalyzerSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Export CSV...") { exportResilienceCSV() }
+                    .disabled(sweepItems.isEmpty && (state.results?.succeeded != true))
                 Button("Export WNTR .py...") { state.exportWNTRScriptPanel() }
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -1544,5 +1723,36 @@ struct ResilienceAnalyzerSheet: View {
                 self.isSweeping = false
             }
         }
+    }
+
+    private func exportResilienceCSV() {
+        let u = state.model.hydraulics.flowUnits
+        var lines: [String] = []
+        if let res = state.results, res.succeeded {
+            let s = ResilienceAnalyzer().summarize(
+                model: state.model,
+                results: res,
+                period: state.currentPeriod,
+                minPressureThreshold: minPressure,
+                maxVelocityThreshold: maxVelocity
+            )
+            lines.append("Metric,Value")
+            lines.append(String(format: "Todini Index,%.4f", s.todiniIndex))
+            lines.append(String(format: "Water Service Availability (%%),%.2f", s.waterServiceAvailability * 100))
+            lines.append(String(format: "Min Pressure (\(u.pressureLabel)),%.3f", s.minPressure))
+            lines.append("Deficient Nodes,\(s.lowPressureNodeCount)")
+            lines.append("High-Velocity Pipes,\(s.highVelocityPipeCount)")
+            lines.append("")
+        }
+        if !sweepItems.isEmpty {
+            lines.append("Pipe ID,Worst Min Pressure (\(u.pressureLabel)),Max Pressure Drop,Deficient Nodes,Worst WSA (%)")
+            for item in sweepItems {
+                let pStr = item.minPressureDuringBreak < -500 ? "Disconnected" : String(format: "%.3f", item.minPressureDuringBreak)
+                let dStr = item.pressureDrop > 500 ? "Critical" : String(format: "%.3f", item.pressureDrop)
+                lines.append(String(format: "\"%@\",%@,%@,%d,%.2f", item.pipeID, pStr, dStr, item.deficientNodes, item.serviceAvailability * 100))
+            }
+        }
+        guard !lines.isEmpty else { return }
+        ReportExportHelper.saveCSV(lines.joined(separator: "\n"), defaultName: "resilience_criticality.csv")
     }
 }

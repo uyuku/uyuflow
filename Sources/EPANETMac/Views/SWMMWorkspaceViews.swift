@@ -323,6 +323,53 @@ struct SWMMCanvasView: View {
         state.panOffset.height += (cursorInView.y - screenAfter.y)
     }
 
+    private func computedSWMMRegion() -> MKCoordinateRegion {
+        let tf = CoordinateTransform(crs: state.projectCRS)
+        if state.swmmModel.allNodeIDs.isEmpty {
+            return MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: 39.9208, longitude: 32.8541),
+                span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)
+            )
+        }
+        let b = state.swmmModel.computedBounds
+        let sw = tf.toWGS84(Point2D(x: b.minX, y: b.minY))
+        let ne = tf.toWGS84(Point2D(x: b.maxX, y: b.maxY))
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (sw.latitude + ne.latitude) / 2, longitude: (sw.longitude + ne.longitude) / 2),
+            span: MKCoordinateSpan(latitudeDelta: max(0.002, abs(ne.latitude - sw.latitude) * 1.4), longitudeDelta: max(0.002, abs(ne.longitude - sw.longitude) * 1.4))
+        )
+    }
+
+    private static func mercatorY(_ latDeg: Double) -> Double {
+        let clamped = max(-85.05112878, min(85.05112878, latDeg))
+        return log(tan(.pi / 4.0 + clamped * .pi / 360.0))
+    }
+
+    private static func webMercatorProject(_ geo: GeoCoordinate, region: MKCoordinateRegion, size: CGSize) -> CGPoint {
+        let lonSpan = max(1e-7, region.span.longitudeDelta)
+        let halfLat = max(1e-7, region.span.latitudeDelta / 2.0)
+        let topY = mercatorY(region.center.latitude + halfLat)
+        let botY = mercatorY(region.center.latitude - halfLat)
+        let midY = (topY + botY) * 0.5
+        let spanY = max(1e-9, topY - botY)
+        let x = size.width * 0.5 + CGFloat((geo.longitude - region.center.longitude) / lonSpan) * size.width
+        let y = size.height * 0.5 - CGFloat((mercatorY(geo.latitude) - midY) / spanY) * size.height
+        return CGPoint(x: x, y: y)
+    }
+
+    private static func webMercatorUnproject(_ pt: CGPoint, region: MKCoordinateRegion, size: CGSize) -> GeoCoordinate {
+        let lonSpan = max(1e-7, region.span.longitudeDelta)
+        let halfLat = max(1e-7, region.span.latitudeDelta / 2.0)
+        let topY = mercatorY(region.center.latitude + halfLat)
+        let botY = mercatorY(region.center.latitude - halfLat)
+        let midY = (topY + botY) * 0.5
+        let spanY = max(1e-9, topY - botY)
+        let lon = region.center.longitude + Double((pt.x - size.width * 0.5) / max(1, size.width)) * lonSpan
+        let my = midY - Double((pt.y - size.height * 0.5) / max(1, size.height)) * spanY
+        let lat = (2.0 * atan(exp(my)) - .pi / 2.0) * 180.0 / .pi
+        return GeoCoordinate(latitude: lat, longitude: lon)
+    }
+
     private func geoMapView(size: CGSize) -> some View {
         let style: MapStyle = {
             switch state.mapUnderlayMode {
@@ -333,12 +380,17 @@ struct SWMMCanvasView: View {
             }
         }()
         let tf = CoordinateTransform(crs: state.projectCRS)
+        let fallbackRegion = latestMapRegion ?? computedSWMMRegion()
 
         return MapReader { mapProxy in
             let projector: (Point2D) -> CGPoint? = { w in
                 let g = tf.toWGS84(w)
                 guard g.latitude.isFinite, g.longitude.isFinite, abs(g.latitude) <= 89.9, abs(g.longitude) <= 180 else { return nil }
-                return mapProxy.convert(CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude), to: .local)
+                if let p = mapProxy.convert(CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude), to: .local),
+                   p.x.isFinite, p.y.isFinite {
+                    return p
+                }
+                return Self.webMercatorProject(g, region: fallbackRegion, size: size)
             }
             ZStack {
                 Map(position: $mapPosition, interactionModes: .all) {}
@@ -353,6 +405,9 @@ struct SWMMCanvasView: View {
                             hoverPoint = pt
                             if let cl = mapProxy.convert(pt, from: .local) {
                                 state.cursorWorldCoord = tf.fromWGS84(GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude))
+                            } else {
+                                let g = Self.webMercatorUnproject(pt, region: fallbackRegion, size: size)
+                                state.cursorWorldCoord = tf.fromWGS84(g)
                             }
                             hoveredInfo = hoverText(at: pt, size: size, geoProjector: projector)
                         case .ended:
@@ -361,13 +416,19 @@ struct SWMMCanvasView: View {
                         }
                     }
                     .simultaneousGesture(SpatialTapGesture().onEnded { value in
-                        guard let cl = mapProxy.convert(value.location, from: .local) else { return }
-                        let g = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
+                        let g: GeoCoordinate
+                        if let cl = mapProxy.convert(value.location, from: .local) {
+                            g = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
+                        } else {
+                            g = Self.webMercatorUnproject(value.location, region: fallbackRegion, size: size)
+                        }
                         handleTap(at: value.location, size: size, worldPt: tf.fromWGS84(g), geo: g, geoProjector: projector)
                     })
-
-                swmmCanvas(size: size, geoProjector: projector, renderTick: mapCameraTick)
-                    .allowsHitTesting(false)
+                    .overlay {
+                        swmmCanvas(size: size, geoProjector: projector, renderTick: mapCameraTick)
+                            .compositingGroup()
+                            .allowsHitTesting(false)
+                    }
 
                 VStack {
                     Spacer()
@@ -393,6 +454,9 @@ struct SWMMCanvasView: View {
                     .padding(.bottom, 12)
                 }
             }
+            .onAppear {
+                fitMapToSWMM()
+            }
         }
     }
 
@@ -405,7 +469,9 @@ struct SWMMCanvasView: View {
             Task { @MainActor in
                 if let item = resp?.mapItems.first {
                     let c = item.placemark.coordinate
-                    self.mapPosition = .region(MKCoordinateRegion(center: c, span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)))
+                    let reg = MKCoordinateRegion(center: c, span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015))
+                    self.latestMapRegion = reg
+                    self.mapPosition = .region(reg)
                     if self.state.swmmModel.allNodeIDs.isEmpty {
                         self.state.projectCRS = KMLImporter.suggestedUTM(for: GeoCoordinate(latitude: c.latitude, longitude: c.longitude))
                     }
@@ -415,19 +481,14 @@ struct SWMMCanvasView: View {
     }
 
     private func fitMapToSWMM() {
-        let tf = CoordinateTransform(crs: state.projectCRS)
-        if state.swmmModel.allNodeIDs.isEmpty {
-            mapPosition = .region(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 39.9208, longitude: 32.8541), span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)))
-            return
-        }
-        let b = state.swmmModel.computedBounds
-        let sw = tf.toWGS84(Point2D(x: b.minX, y: b.minY))
-        let ne = tf.toWGS84(Point2D(x: b.maxX, y: b.maxY))
-        mapPosition = .region(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (sw.latitude + ne.latitude) / 2, longitude: (sw.longitude + ne.longitude) / 2),
-            span: MKCoordinateSpan(latitudeDelta: max(0.002, abs(ne.latitude - sw.latitude) * 1.4), longitudeDelta: max(0.002, abs(ne.longitude - sw.longitude) * 1.4))
-        ))
+        let reg = computedSWMMRegion()
+        latestMapRegion = reg
+        mapPosition = .region(reg)
+        mapCameraTick &+= 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.mapCameraTick &+= 1
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             self.mapCameraTick &+= 1
         }
     }

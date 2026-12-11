@@ -114,6 +114,8 @@ struct EPANETToolbarsView: View {
                 Divider().frame(height: 18).padding(.horizontal, 4)
 
                 Menu {
+                    Button("Export AutoCAD DXF (.dxf)...") { state.activeSheet = .dxfExport }
+                    Divider()
                     Button("Import KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
                     Button("Export KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
                     Divider()
@@ -122,7 +124,7 @@ struct EPANETToolbarsView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "globe.europe.africa.fill")
                             .foregroundStyle(.blue)
-                        Text("KML / KMZ")
+                        Text("CAD / GIS")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .padding(.horizontal, 7)
@@ -131,7 +133,7 @@ struct EPANETToolbarsView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help("Import or Export Google Earth KML / KMZ & GeoJSON")
+                .help("Export AutoCAD DXF, Google Earth KML/KMZ & GeoJSON")
 
                 Button {
                     state.activeSheet = .mapAreaAutoBuild
@@ -165,6 +167,22 @@ struct EPANETToolbarsView: View {
                     }
                     .buttonStyle(.plain)
                     .help("WNTR-Style Pipe Criticality & Resilience Analysis")
+
+                    Button {
+                        state.activeSheet = .fireFlowCompliance
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill")
+                                .foregroundStyle(.red)
+                            Text("Fire-Flow")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Municipal Fire-Flow Compliance Check for Hospitals, Schools, Hotels & Hydrants")
                 }
 
                 Spacer(minLength: 8)
@@ -247,12 +265,41 @@ struct EPANETToolbarsView: View {
                         .controlSize(.mini)
                     }
                     .padding(.leading, 8)
+                } else if let toolHint = activeToolInstruction {
+                    HStack(spacing: 6) {
+                        Image(systemName: state.activeTool.systemImage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(toolHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Done") {
+                            state.activeTool = .selectObject
+                        }
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.10), in: Capsule())
+                    .padding(.leading, 6)
                 }
 
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
+        }
+    }
+
+    private var activeToolInstruction: String? {
+        let name = toolDisplayName(state.activeTool)
+        switch state.activeTool {
+        case .addPipe, .addPump, .addValve:
+            return "\(name): Click a start node, then an end node (Esc to cancel)"
+        case .addJunction, .addReservoir, .addTank, .addLabel:
+            return "\(name): Click anywhere on the map to place"
+        default:
+            return nil
         }
     }
 
@@ -341,15 +388,30 @@ struct EPANETStatusBarView: View {
 
             Divider().frame(height: 12)
 
-            // Run status indicator (classic EPANET faucet/status light)
-            HStack(spacing: 5) {
-                Image(systemName: runStatusIcon)
-                    .foregroundStyle(runStatusColor)
-                    .font(.system(size: 11))
-                Text(state.lastRunMessage)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
+            // Run status indicator (classic EPANET faucet/status light — clickable to open Status Report & Warnings)
+            Button {
+                state.activeSheet = .statusReport
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: runStatusIcon)
+                        .foregroundStyle(runStatusColor)
+                        .font(.system(size: 11))
+                    Text(state.lastRunMessage)
+                        .font(.system(size: 11, weight: hasRunWarningsOrErrors ? .medium : .regular))
+                        .foregroundStyle(hasRunWarningsOrErrors ? runStatusColor : .primary)
+                        .lineLimit(1)
+                    if hasRunWarningsOrErrors {
+                        Text("View Report")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(runStatusColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(runStatusColor)
+                    }
+                }
             }
+            .buttonStyle(.plain)
+            .help("Click to open the full Status Report & Warnings")
 
             if let trace = state.activeTrace {
                 Divider().frame(height: 12)
@@ -384,6 +446,15 @@ struct EPANETStatusBarView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var hasRunWarningsOrErrors: Bool {
+        if state.engineMode == .swmm {
+            guard let sres = state.swmmResults else { return false }
+            return !sres.succeeded || abs(sres.flowRoutingErrorPct) > 5.0
+        }
+        guard let res = state.results else { return false }
+        return !res.succeeded || !res.warnings.isEmpty
     }
 
     private var runStatusIcon: String {

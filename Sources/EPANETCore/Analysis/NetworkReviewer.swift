@@ -394,11 +394,42 @@ public struct NetworkReviewer: Sendable {
                         detail: String(format: "Outlet invert (%.2f) is higher than inlet invert (%.2f). Consider reversing conduit or adjusting invert elevations.", outElev, inElev),
                         linkIDs: [c.id]
                     ))
+                } else if c.length > 0 {
+                    let slopePct = ((inElev - outElev) / c.length) * 100.0
+                    if slopePct < 0.3 {
+                        issues.append(NetworkReviewIssue(
+                            severity: .warning,
+                            category: .topology,
+                            title: String(format: "Flat slope on conduit %@ (%.2f%%)", c.id, slopePct),
+                            detail: String(format: "Gravity slope %.2f%% is below the 0.30%% self-cleansing municipal minimum. Sediment deposition risk; increase slope or verify velocity.", slopePct),
+                            linkIDs: [c.id]
+                        ))
+                    } else if slopePct > 15.0 {
+                        issues.append(NetworkReviewIssue(
+                            severity: .info,
+                            category: .topology,
+                            title: String(format: "Steep slope on conduit %@ (%.1f%%)", c.id, slopePct),
+                            detail: String(format: "Slope %.1f%% exceeds 15%%. Consider adding a drop manhole to prevent supercritical scouring velocities.", slopePct),
+                            linkIDs: [c.id]
+                        ))
+                    }
                 }
             }
         }
-        for j in model.junctions where j.maxDepth < 0 {
-            issues.append(NetworkReviewIssue(severity: .error, category: .attribute, title: "Negative max depth on manhole \(j.id)", detail: "Max depth must be ≥ 0.", nodeIDs: [j.id]))
+        let minCoverDepth = model.options.flowUnits.isSI ? 1.2 : 4.0
+        let depthUnit = model.options.flowUnits.isSI ? "m" : "ft"
+        for j in model.junctions {
+            if j.maxDepth < 0 {
+                issues.append(NetworkReviewIssue(severity: .error, category: .attribute, title: "Negative max depth on manhole \(j.id)", detail: "Max depth must be ≥ 0.", nodeIDs: [j.id]))
+            } else if j.maxDepth > 0 && j.maxDepth < minCoverDepth {
+                issues.append(NetworkReviewIssue(
+                    severity: .warning,
+                    category: .attribute,
+                    title: String(format: "Shallow cover depth on manhole %@ (%.2f %@)", j.id, j.maxDepth, depthUnit),
+                    detail: String(format: "Rim-to-invert depth (%.2f %@) is below the %.1f %@ municipal frost/traffic cover minimum.", j.maxDepth, depthUnit, minCoverDepth, depthUnit),
+                    nodeIDs: [j.id]
+                ))
+            }
         }
 
         // 4. Proximity anomalies & crossing links

@@ -542,6 +542,178 @@ struct EPANETSelfTest {
             check(false, "Section 12 OSM Auto-Builder test threw error: \(error)")
         }
 
+        // 13. AutoCAD DXF R2000 Export, Building Categorization, Laterals, Hydrants & BOQ CSV
+        print("13. Testing AutoCAD DXF R2000 Export, Building Categories & BOQ...")
+        do {
+            let rect = MapSelectionArea.rectangle(south: 39.919, west: 32.852, north: 39.923, east: 32.856)
+            let enrichedOSMJSON = """
+            {
+              "elements": [
+                {
+                  "type": "way", "id": 301,
+                  "tags": { "highway": "primary", "name": "Ataturk Bulvari" },
+                  "geometry": [
+                    { "lat": 39.9200, "lon": 32.8530 },
+                    { "lat": 39.9210, "lon": 32.8540 },
+                    { "lat": 39.9220, "lon": 32.8550 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 302,
+                  "tags": { "highway": "secondary", "name": "Gazi Caddesi" },
+                  "geometry": [
+                    { "lat": 39.9220, "lon": 32.8530 },
+                    { "lat": 39.9210, "lon": 32.8540 },
+                    { "lat": 39.9200, "lon": 32.8550 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 401,
+                  "tags": { "building": "yes", "amenity": "hospital", "name": "Merkez Hastanesi", "building:levels": "5" },
+                  "geometry": [
+                    { "lat": 39.9213, "lon": 32.8540 },
+                    { "lat": 39.9213, "lon": 32.8542 },
+                    { "lat": 39.9215, "lon": 32.8542 },
+                    { "lat": 39.9215, "lon": 32.8540 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 402,
+                  "tags": { "building": "school", "amenity": "school", "name": "Cumhuriyet Lisesi", "building:levels": "3" },
+                  "geometry": [
+                    { "lat": 39.9204, "lon": 32.8531 },
+                    { "lat": 39.9204, "lon": 32.8533 },
+                    { "lat": 39.9206, "lon": 32.8533 },
+                    { "lat": 39.9206, "lon": 32.8531 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 403,
+                  "tags": { "building": "hotel", "tourism": "hotel", "name": "Grand Ankara Hotel", "building:levels": "6" },
+                  "geometry": [
+                    { "lat": 39.9216, "lon": 32.8545 },
+                    { "lat": 39.9216, "lon": 32.8547 },
+                    { "lat": 39.9218, "lon": 32.8547 },
+                    { "lat": 39.9218, "lon": 32.8545 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 404,
+                  "tags": { "building": "apartments", "building:levels": "4" },
+                  "geometry": [
+                    { "lat": 39.9205, "lon": 32.8546 },
+                    { "lat": 39.9205, "lon": 32.8547 },
+                    { "lat": 39.9206, "lon": 32.8547 },
+                    { "lat": 39.9206, "lon": 32.8546 }
+                  ]
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let osm = try OSMOverpassClient.parseOverpassJSON(enrichedOSMJSON)
+            check(osm.buildings.count == 4, "Parsed 4 classified buildings")
+            check(osm.buildings.first(where: { $0.id == 401 })?.category == .hospital, "Classified hospital accurately")
+            check(osm.buildings.first(where: { $0.id == 402 })?.category == .school, "Classified school accurately")
+            check(osm.buildings.first(where: { $0.id == 403 })?.category == .hotel, "Classified hotel accurately")
+            check(osm.buildings.first(where: { $0.id == 404 })?.category == .residential, "Classified apartments as residential")
+            check(OSMBuildingCategory.hospital.demandMultiplier > OSMBuildingCategory.hotel.demandMultiplier, "Hospital demand multiplier > Hotel")
+
+            var epOpts = OSMNetworkBuildOptions()
+            epOpts.fetchElevations = false
+            let epBuilt = try OSMNetworkBuilder().buildEPANET(from: osm, area: rect, options: epOpts)
+            let epRes = EpanetEngine().run(model: epBuilt.model)
+
+            let dxfOpts = DXFExportOptions()
+            let (dxf, boq) = DXFExporter().exportEPANET(
+                model: epBuilt.model,
+                results: epRes,
+                crs: epBuilt.crs,
+                osmData: osm,
+                options: dxfOpts
+            )
+            check(dxf.contains("AC1015"), "DXF specifies AutoCAD R2000 (AC1015)")
+            check(dxf.contains("$INSUNITS"), "DXF specifies $INSUNITS (Meters)")
+            check(dxf.contains("LWPOLYLINE"), "DXF contains LWPOLYLINE entities")
+            check(dxf.contains("CIRCLE"), "DXF contains CIRCLE entities")
+            check(dxf.contains("TEXT"), "DXF contains TEXT annotations")
+            check(dxf.contains("UYU_PIPES_MAINS"), "DXF contains UYU_PIPES_MAINS layer")
+            check(dxf.contains("UYU_PIPES_LATERALS"), "DXF contains UYU_PIPES_LATERALS layer")
+            check(dxf.contains("UYU_HYDRANTS"), "DXF contains UYU_HYDRANTS layer")
+            check(dxf.contains("UYU_METERS"), "DXF contains UYU_METERS layer")
+            check(dxf.contains("UYU_BLDG_HOSPITALS"), "DXF contains UYU_BLDG_HOSPITALS layer")
+            check(dxf.contains("UYU_BLDG_SCHOOLS"), "DXF contains UYU_BLDG_SCHOOLS layer")
+            check(dxf.contains("UYU_BLDG_HOTELS"), "DXF contains UYU_BLDG_HOTELS layer")
+            check(dxf.contains("UYU_TITLE_BLOCK"), "DXF contains UYU_TITLE_BLOCK layer")
+            check(dxf.contains("UYU_GRID_COORDS"), "DXF contains UYU_GRID_COORDS layer")
+            check(dxf.contains("[HOSP] Merkez Hastanesi"), "DXF labels critical hospital facility")
+            check(dxf.contains("[SCHOOL] Cumhuriyet Lisesi"), "DXF labels critical school facility")
+            check(dxf.contains("[HOTEL] Grand Ankara Hotel"), "DXF labels hotel facility")
+            check(dxf.hasSuffix("EOF\n"), "DXF terminates cleanly with EOF")
+
+            check(boq.totalMainLengthMeters > 100.0, "BOQ computed total main length > 100 m")
+            check(boq.lateralCount == 4, "BOQ generated 4 perpendicular service laterals (got \(boq.lateralCount))")
+            check(boq.hydrantCount >= 3, "BOQ placed >= 3 fire hydrants including critical facility coverage (got \(boq.hydrantCount))")
+            check(boq.criticalFacilityCount == 3, "BOQ counted 3 critical facilities (hospital, school, hotel)")
+            let csv = boq.toCSV()
+            check(csv.contains("Pipelines,Total Mains"), "BOQ CSV includes Total Mains row")
+            check(csv.contains("Fire Hydrants"), "BOQ CSV includes Fire Hydrants row")
+
+            // Test SWMM DXF export
+            var swOpts = OSMNetworkBuildOptions()
+            swOpts.targetEngine = .swmm
+            swOpts.fetchElevations = false
+            let swBuilt = try OSMNetworkBuilder().buildSWMM(from: osm, area: rect, options: swOpts)
+            let swRes = SWMMEngine().run(model: swBuilt.model)
+            let (swDxf, swBoq) = DXFExporter().exportSWMM(
+                model: swBuilt.model,
+                results: swRes,
+                crs: swBuilt.crs,
+                osmData: osm,
+                options: dxfOpts
+            )
+            check(swDxf.contains("SWMM 5.2"), "SWMM DXF title block labels SWMM 5.2")
+            check(swDxf.contains("UYU_PIPES_LATERALS"), "SWMM DXF includes building service laterals")
+            check(swBoq.isSWMM && swBoq.lateralCount == 4, "SWMM BOQ counts 4 gravity laterals")
+            check(dxf.contains("UYU_ISOLATION_VALVES"), "EPANET DXF includes UYU_ISOLATION_VALVES layer")
+            check(boq.isolationValveCount >= 3, "EPANET BOQ placed N-1 isolation valves at 4-way intersection (got \(boq.isolationValveCount))")
+            print("   -> AutoCAD DXF R2000 & BOQ OK (EPANET DXF=\(dxf.count) chars, laterals=\(boq.lateralCount), hydrants=\(boq.hydrantCount), isoValves=\(boq.isolationValveCount), SWMM DXF=\(swDxf.count) chars)")
+
+            // 14. Municipal Fire-Flow Compliance & SWMM Slope/Cover Diagnostics
+            print("14. Testing FireFlowAnalyzer & SWMM minimum-slope/cover diagnostics...")
+            let ffAnalyzer = FireFlowAnalyzer()
+            let targets = ffAnalyzer.buildTargets(
+                model: epBuilt.model,
+                crs: epBuilt.crs,
+                osmData: osm,
+                standardHydrantFlow: 25.0,
+                criticalFacilityFlow: 50.0,
+                includeGeneralJunctions: true,
+                maxTargets: 6
+            )
+            check(!targets.isEmpty, "FireFlowAnalyzer built targets from critical facilities & junctions")
+            check(targets.contains { $0.category == .hospital }, "FireFlowAnalyzer prioritized hospital target")
+            let ffReport = await ffAnalyzer.runComplianceCheck(
+                model: epBuilt.model,
+                targets: targets,
+                period: 0,
+                minResidualPressure: 14.0,
+                maxVelocity: 3.5
+            )
+            check(ffReport.results.count == targets.count, "FireFlowAnalyzer simulated all \(targets.count) targets")
+            check(ffReport.toCSV().contains("FireFlow("), "FireFlowReport CSV export formatted cleanly")
+
+            var flatSewer = SWMMModel.sampleGravitySewer()
+            flatSewer.junctions[0].maxDepth = 0.8 // Shallow cover (< 1.2 m)
+            flatSewer.conduits[0].length = 10000.0 // Flat slope (< 0.3%)
+            let flatReview = NetworkReviewer().review(swmmModel: flatSewer)
+            check(flatReview.issues.contains { $0.title.contains("Flat slope") }, "NetworkReviewer caught flat SWMM sewer slope (< 0.3%)")
+            check(flatReview.issues.contains { $0.title.contains("Shallow cover depth") }, "NetworkReviewer caught shallow SWMM manhole cover (< 1.2 m)")
+            print("   -> Fire-Flow & SWMM Municipal Checks OK (targets=\(ffReport.results.count), pass=\(ffReport.passCount), fail=\(ffReport.failCount))")
+        } catch {
+            check(false, "Section 13/14 DXF & Municipal test threw error: \(error)")
+        }
+
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")
         if failures > 0 { exit(1) }
     }

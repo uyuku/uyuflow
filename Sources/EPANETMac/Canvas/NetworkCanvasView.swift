@@ -148,7 +148,66 @@ struct NetworkCanvasView: View {
         }
     }
 
-    // MARK: - Mode 2: Pixel-Locked Apple MapKit Mode (MapReader + Continuous Sync)
+    // MARK: - Mode 2: Pixel-Locked Apple MapKit Mode (MapReader + Continuous Sync + Web-Mercator Fallback)
+
+    private func computedNetworkRegion() -> MKCoordinateRegion {
+        let tf = CoordinateTransform(crs: state.projectCRS)
+        if state.model.allNodeIDs.isEmpty {
+            let center: CLLocationCoordinate2D
+            if case .localAnchor(_, _, let lat, let lon, _, _) = state.projectCRS {
+                center = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            } else {
+                center = CLLocationCoordinate2D(latitude: 39.9208, longitude: 32.8541)
+            }
+            return MKCoordinateRegion(
+                center: center,
+                span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)
+            )
+        }
+        let b = state.model.computedBounds
+        let sw = tf.toWGS84(Point2D(x: b.minX, y: b.minY))
+        let ne = tf.toWGS84(Point2D(x: b.maxX, y: b.maxY))
+        let centerLat = max(-85, min(85, (sw.latitude + ne.latitude) / 2))
+        let centerLon = max(-180, min(180, (sw.longitude + ne.longitude) / 2))
+        let latSpan = max(0.002, min(80, abs(ne.latitude - sw.latitude) * 1.4))
+        let lonSpan = max(0.002, min(160, abs(ne.longitude - sw.longitude) * 1.4))
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
+        )
+    }
+
+    private static func mercatorY(_ latDeg: Double) -> Double {
+        let clamped = max(-85.05112878, min(85.05112878, latDeg))
+        return log(tan(.pi / 4.0 + clamped * .pi / 360.0))
+    }
+
+    private static func webMercatorProject(_ geo: GeoCoordinate, region: MKCoordinateRegion, size: CGSize) -> CGPoint {
+        let lonSpan = max(1e-7, region.span.longitudeDelta)
+        let halfLat = max(1e-7, region.span.latitudeDelta / 2.0)
+        let topY = mercatorY(region.center.latitude + halfLat)
+        let botY = mercatorY(region.center.latitude - halfLat)
+        let midY = (topY + botY) * 0.5
+        let spanY = max(1e-9, topY - botY)
+
+        let x = size.width * 0.5 + CGFloat((geo.longitude - region.center.longitude) / lonSpan) * size.width
+        let y = size.height * 0.5 - CGFloat((mercatorY(geo.latitude) - midY) / spanY) * size.height
+        return CGPoint(x: x, y: y)
+    }
+
+    private static func webMercatorUnproject(_ pt: CGPoint, region: MKCoordinateRegion, size: CGSize) -> GeoCoordinate {
+        let lonSpan = max(1e-7, region.span.longitudeDelta)
+        let halfLat = max(1e-7, region.span.latitudeDelta / 2.0)
+        let topY = mercatorY(region.center.latitude + halfLat)
+        let botY = mercatorY(region.center.latitude - halfLat)
+        let midY = (topY + botY) * 0.5
+        let spanY = max(1e-9, topY - botY)
+
+        let lon = region.center.longitude + Double((pt.x - size.width * 0.5) / max(1, size.width)) * lonSpan
+        let my = midY - Double((pt.y - size.height * 0.5) / max(1, size.height)) * spanY
+        let lat = (2.0 * atan(exp(my)) - .pi / 2.0) * 180.0 / .pi
+        return GeoCoordinate(latitude: lat, longitude: lon)
+    }
 
     private func geoMapModeView(size: CGSize) -> some View {
         let style: MapStyle = {
@@ -160,6 +219,7 @@ struct NetworkCanvasView: View {
             }
         }()
         let transform = CoordinateTransform(crs: state.projectCRS)
+        let fallbackRegion = latestMapRegion ?? computedNetworkRegion()
 
         return MapReader { mapProxy in
             let projector: (Point2D) -> CGPoint? = { worldPt in
@@ -167,7 +227,11 @@ struct NetworkCanvasView: View {
                 guard g.latitude.isFinite, g.longitude.isFinite, abs(g.latitude) <= 89.9, abs(g.longitude) <= 180 else {
                     return nil
                 }
-                return mapProxy.convert(CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude), to: .local)
+                if let p = mapProxy.convert(CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude), to: .local),
+                   p.x.isFinite, p.y.isFinite {
+                    return p
+                }
+                return Self.webMercatorProject(g, region: fallbackRegion, size: size)
             }
 
             ZStack {
@@ -184,6 +248,9 @@ struct NetworkCanvasView: View {
                             if let geoCoord = mapProxy.convert(pt, from: .local) {
                                 let w = transform.fromWGS84(GeoCoordinate(latitude: geoCoord.latitude, longitude: geoCoord.longitude))
                                 state.cursorWorldCoord = w
+                            } else {
+                                let g = Self.webMercatorUnproject(pt, region: fallbackRegion, size: size)
+                                state.cursorWorldCoord = transform.fromWGS84(g)
                             }
                             hoveredInfo = computeHoverTooltip(at: pt, size: size, geoProjector: projector)
                         case .ended:
@@ -193,13 +260,15 @@ struct NetworkCanvasView: View {
                     }
                     .simultaneousGesture(
                         SpatialTapGesture().onEnded { value in
-                            handleGeoMapTap(at: value.location, size: size, mapProxy: mapProxy, projector: projector, transform: transform)
+                            handleGeoMapTap(at: value.location, size: size, mapProxy: mapProxy, fallbackRegion: fallbackRegion, projector: projector, transform: transform)
                         }
                     )
-
-                // Pixel-locked network vector overlay synced to MapKit camera
-                networkCanvas(size: size, geoProjector: projector, renderTick: mapCameraTick)
-                    .allowsHitTesting(false)
+                    // Composite strictly above MKMapView's Metal layer on macOS
+                    .overlay {
+                        networkCanvas(size: size, geoProjector: projector, renderTick: mapCameraTick)
+                            .compositingGroup()
+                            .allowsHitTesting(false)
+                    }
 
                 // Floating MapKit Control Pill (Location Search + CRS Picker + Fit)
                 VStack {
@@ -241,36 +310,21 @@ struct NetworkCanvasView: View {
                     .padding(.bottom, 12)
                 }
             }
+            .onAppear {
+                fitGeoMapToNetwork()
+            }
         }
     }
 
     private func fitGeoMapToNetwork() {
-        let tf = CoordinateTransform(crs: state.projectCRS)
-        if state.model.allNodeIDs.isEmpty {
-            let center: CLLocationCoordinate2D
-            if case .localAnchor(_, _, let lat, let lon, _, _) = state.projectCRS {
-                center = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-            } else {
-                center = CLLocationCoordinate2D(latitude: 39.9208, longitude: 32.8541)
-            }
-            mapPosition = .region(MKCoordinateRegion(
-                center: center,
-                span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)
-            ))
-            return
-        }
-        let b = state.model.computedBounds
-        let sw = tf.toWGS84(Point2D(x: b.minX, y: b.minY))
-        let ne = tf.toWGS84(Point2D(x: b.maxX, y: b.maxY))
-        let centerLat = max(-85, min(85, (sw.latitude + ne.latitude) / 2))
-        let centerLon = max(-180, min(180, (sw.longitude + ne.longitude) / 2))
-        let latSpan = max(0.002, min(80, abs(ne.latitude - sw.latitude) * 1.4))
-        let lonSpan = max(0.002, min(160, abs(ne.longitude - sw.longitude) * 1.4))
-        mapPosition = .region(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
-            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
-        ))
+        let targetRegion = computedNetworkRegion()
+        latestMapRegion = targetRegion
+        mapPosition = .region(targetRegion)
+        mapCameraTick &+= 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.mapCameraTick &+= 1
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             self.mapCameraTick &+= 1
         }
     }
@@ -303,11 +357,16 @@ struct NetworkCanvasView: View {
         at location: CGPoint,
         size: CGSize,
         mapProxy: MapProxy,
+        fallbackRegion: MKCoordinateRegion,
         projector: @escaping (Point2D) -> CGPoint?,
         transform: CoordinateTransform
     ) {
-        guard let clCoord = mapProxy.convert(location, from: .local) else { return }
-        let geo = GeoCoordinate(latitude: clCoord.latitude, longitude: clCoord.longitude)
+        let geo: GeoCoordinate
+        if let clCoord = mapProxy.convert(location, from: .local) {
+            geo = GeoCoordinate(latitude: clCoord.latitude, longitude: clCoord.longitude)
+        } else {
+            geo = Self.webMercatorUnproject(location, region: fallbackRegion, size: size)
+        }
         let worldPt = transform.fromWGS84(geo)
 
         switch state.activeTool {
@@ -398,6 +457,7 @@ struct NetworkCanvasView: View {
         Button("Run Analysis (⌘R)") { state.runAnalysis(showPopup: true) }
         Button("Map Display Options...") { state.activeSheet = .mapDisplayOptions }
         Divider()
+        Button("Export AutoCAD DXF (.dxf)...") { state.activeSheet = .dxfExport }
         Button("Export KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
     }
 

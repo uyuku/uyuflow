@@ -136,8 +136,10 @@ public enum ActiveSheet: Identifiable {
     case tableDialog
     case kmlImport
     case kmlExport
+    case dxfExport
     case mapAreaAutoBuild
     case resilienceAnalyzer
+    case fireFlowCompliance
     case networkReview
     case helpReference
     case about
@@ -162,8 +164,10 @@ public enum ActiveSheet: Identifiable {
         case .tableDialog: return "table"
         case .kmlImport: return "kml-import"
         case .kmlExport: return "kml"
+        case .dxfExport: return "dxf"
         case .mapAreaAutoBuild: return "map-area-auto-build"
         case .resilienceAnalyzer: return "resilience"
+        case .fireFlowCompliance: return "fire-flow"
         case .networkReview: return "network-review"
         case .helpReference: return "help"
         case .about: return "about"
@@ -244,6 +248,7 @@ public final class AppState: ObservableObject {
     @Published public var showBackdropImage: Bool = true
     @Published public var mapUnderlayMode: MapUnderlayMode = .none
     @Published public var projectCRS: CRSDefinition = .wgs84
+    @Published public var lastExtractedOSMData: OSMExtractedData? = nil
     @Published public var autoFetchElevationOnMap: Bool = true
     @Published public var isFetchingElevations: Bool = false
 
@@ -388,6 +393,7 @@ public final class AppState: ObservableObject {
         pendingLinkVertices.removeAll()
         activeTrace = nil
         lastReviewReport = nil
+        lastExtractedOSMData = nil
         currentPeriod = 0
         isDirty = false
         if mode == .swmm {
@@ -411,6 +417,7 @@ public final class AppState: ObservableObject {
         swmmSelection = nil
         activeTrace = nil
         lastReviewReport = nil
+        lastExtractedOSMData = nil
         currentFileURL = nil
         currentPeriod = 0
         isDirty = false
@@ -446,6 +453,7 @@ public final class AppState: ObservableObject {
                 swmmSelection = nil
                 activeTrace = nil
                 lastReviewReport = nil
+                lastExtractedOSMData = nil
                 pendingLinkStartNode = nil
                 pendingLinkVertices.removeAll()
                 currentPeriod = 0
@@ -470,6 +478,7 @@ public final class AppState: ObservableObject {
             regionSelectedLinks.removeAll()
             activeTrace = nil
             lastReviewReport = nil
+            lastExtractedOSMData = nil
             pendingLinkStartNode = nil
             pendingLinkVertices.removeAll()
             currentPeriod = 0

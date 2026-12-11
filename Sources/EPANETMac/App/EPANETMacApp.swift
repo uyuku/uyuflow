@@ -91,6 +91,8 @@ struct EPANETMacApp: App {
                     Button("Network (.inp)...") { state.saveProjectAs() }
                     Button("Map Image (.png)...") { state.exportMapPNG() }
                     Divider()
+                    Button("AutoCAD DXF (.dxf)...") { state.activeSheet = .dxfExport }
+                        .keyboardShortcut("d", modifiers: [.command, .shift])
                     Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
                     Button("GeoJSON (.geojson)...") { state.exportGeoJSONPanel() }
                     Button("Results Table (.csv)...") { state.exportResultsCSVPanel() }
@@ -193,6 +195,8 @@ struct EPANETMacApp: App {
                 Button("Auto-Build Network from Map Area...") { state.activeSheet = .mapAreaAutoBuild }
                 Button("Fetch Elevations from Map") { state.fetchAllElevationsFromMap() }
                 Button("Resilience & Pipe Criticality...") { state.activeSheet = .resilienceAnalyzer }
+                    .disabled(state.engineMode == .swmm)
+                Button("Fire-Flow Compliance Check...") { state.activeSheet = .fireFlowCompliance }
                     .disabled(state.engineMode == .swmm)
             }
 
@@ -321,10 +325,14 @@ struct MainWorkspaceView: View {
             KMLImportSheet(state: state)
         case .kmlExport:
             KMLExportSheet(state: state)
+        case .dxfExport:
+            DXFExportSheet(state: state)
         case .mapAreaAutoBuild:
             MapAreaAutoBuildSheet(state: state)
         case .resilienceAnalyzer:
             ResilienceAnalyzerSheet(state: state)
+        case .fireFlowCompliance:
+            FireFlowComplianceSheet(state: state)
         case .networkReview:
             NetworkReviewSheet(state: state)
         case .helpReference:

@@ -131,19 +131,130 @@ public struct OSMRoadWay: Identifiable, Sendable {
     }
 }
 
+public enum OSMBuildingCategory: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case hospital = "hospital"
+    case school = "school"
+    case hotel = "hotel"
+    case commercial = "commercial"
+    case civic = "civic"
+    case industrial = "industrial"
+    case residential = "residential"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hospital: return "Hospitals & Healthcare"
+        case .school: return "Schools & Education"
+        case .hotel: return "Hotels & Lodging"
+        case .commercial: return "Commercial & Retail"
+        case .civic: return "Civic & Public"
+        case .industrial: return "Industrial & Warehouse"
+        case .residential: return "Residential"
+        }
+    }
+
+    /// Municipal engineering demand weighting multiplier relative to standard residential floor area.
+    public var demandMultiplier: Double {
+        switch self {
+        case .hospital: return 2.5
+        case .hotel: return 1.8
+        case .school: return 1.4
+        case .industrial: return 1.3
+        case .commercial: return 1.15
+        case .civic: return 1.1
+        case .residential: return 1.0
+        }
+    }
+
+    /// Critical facilities require guaranteed fire-hydrant coverage and priority CAD layer tagging.
+    public var isCriticalFacility: Bool {
+        switch self {
+        case .hospital, .school, .hotel: return true
+        default: return false
+        }
+    }
+
+    public static func classify(
+        building: String,
+        amenity: String = "",
+        tourism: String = "",
+        healthcare: String = "",
+        shop: String = "",
+        office: String = "",
+        name: String = ""
+    ) -> OSMBuildingCategory {
+        let b = building.lowercased()
+        let a = amenity.lowercased()
+        let t = tourism.lowercased()
+        let h = healthcare.lowercased()
+        let n = name.lowercased()
+
+        if b == "hospital" || a == "hospital" || a == "clinic" || a == "doctors" || !h.isEmpty ||
+            n.contains("hospital") || n.contains("hastane") || n.contains("tıp merkezi") || n.contains("sağlık") {
+            return .hospital
+        }
+        if b == "school" || b == "university" || b == "college" || b == "kindergarten" ||
+            a == "school" || a == "university" || a == "college" || a == "kindergarten" ||
+            n.contains("school") || n.contains("okul") || n.contains("lise") || n.contains("üniversite") || n.contains("kolej") {
+            return .school
+        }
+        if b == "hotel" || t == "hotel" || t == "motel" || t == "hostel" || t == "guest_house" || t == "resort" ||
+            n.contains("hotel") || n.contains("otel") {
+            return .hotel
+        }
+        if b == "industrial" || b == "warehouse" || b == "factory" || b == "manufacture" {
+            return .industrial
+        }
+        if b == "civic" || b == "public" || b == "government" || b == "mosque" || b == "church" || b == "cathedral" ||
+            a == "townhall" || a == "police" || a == "fire_station" || a == "courthouse" || a == "library" || a == "place_of_worship" ||
+            n.contains("belediye") || n.contains("bakanlık") || n.contains("cami") {
+            return .civic
+        }
+        if b == "commercial" || b == "retail" || b == "office" || b == "supermarket" || b == "mall" ||
+            !shop.isEmpty || !office.isEmpty || a == "bank" || a == "restaurant" || a == "cafe" || a == "marketplace" {
+            return .commercial
+        }
+        return .residential
+    }
+}
+
 public struct OSMBuildingPolygon: Identifiable, Sendable {
     public let id: Int64
     public let name: String
     public let buildingType: String
+    public let category: OSMBuildingCategory
+    public let amenity: String
+    public let tourism: String
+    public let address: String
     public let levels: Double
     public let coordinates: [GeoCoordinate]
 
-    public init(id: Int64, name: String, buildingType: String, levels: Double = 2.0, coordinates: [GeoCoordinate]) {
+    public init(
+        id: Int64,
+        name: String,
+        buildingType: String,
+        levels: Double = 2.0,
+        coordinates: [GeoCoordinate],
+        category: OSMBuildingCategory? = nil,
+        amenity: String = "",
+        tourism: String = "",
+        address: String = ""
+    ) {
         self.id = id
         self.name = name
         self.buildingType = buildingType
         self.levels = levels
         self.coordinates = coordinates
+        self.amenity = amenity
+        self.tourism = tourism
+        self.address = address
+        self.category = category ?? OSMBuildingCategory.classify(
+            building: buildingType,
+            amenity: amenity,
+            tourism: tourism,
+            name: name
+        )
     }
 }
 
@@ -342,12 +453,34 @@ public struct OSMOverpassClient: Sendable {
                 ))
             } else if let bldg = tags["building"], !bldg.isEmpty, coords.count >= 3 {
                 let levels = Double(tags["building:levels"] ?? "") ?? 2.0
+                let amenity = tags["amenity"] ?? ""
+                let tourism = tags["tourism"] ?? ""
+                let healthcare = tags["healthcare"] ?? ""
+                let shop = tags["shop"] ?? ""
+                let office = tags["office"] ?? ""
+                let bName = tags["name"] ?? ""
+                let street = tags["addr:street"] ?? ""
+                let houseNo = tags["addr:housenumber"] ?? ""
+                let address = [street, houseNo].filter { !$0.isEmpty }.joined(separator: " ")
+                let cat = OSMBuildingCategory.classify(
+                    building: bldg,
+                    amenity: amenity,
+                    tourism: tourism,
+                    healthcare: healthcare,
+                    shop: shop,
+                    office: office,
+                    name: bName
+                )
                 buildings.append(OSMBuildingPolygon(
                     id: el.id,
-                    name: tags["name"] ?? "",
+                    name: bName,
                     buildingType: bldg,
                     levels: max(1.0, min(50.0, levels)),
-                    coordinates: coords
+                    coordinates: coords,
+                    category: cat,
+                    amenity: amenity,
+                    tourism: tourism,
+                    address: address
                 ))
             }
         }
@@ -394,11 +527,13 @@ public struct OSMNetworkBuilder: Sendable {
         }
         if let elevated = try? await ElevationService().populateNodeElevations(model: result.model, crs: result.crs) {
             var updated = elevated
-            // Re-adjust auto-placed reservoir head to +55m above highest junction elevation for healthy positive pressures
+            // Re-adjust auto-placed reservoir head above highest junction elevation (scaled for high-demand downtown blocks)
             if options.autoPlaceBoundaryNode,
                let rIdx = updated.reservoirs.firstIndex(where: { $0.id == "R-SRC" }) {
                 let maxElev = updated.junctions.map(\.elevation).max() ?? updated.reservoirs[rIdx].totalHead
-                updated.reservoirs[rIdx].totalHead = ((maxElev + 55.0) * 100).rounded() / 100.0
+                let totalDemand = updated.junctions.reduce(0.0) { $0 + $1.baseDemand }
+                let headBoost = totalDemand > 60.0 ? 75.0 : 65.0
+                updated.reservoirs[rIdx].totalHead = ((maxElev + headBoost) * 100).rounded() / 100.0
             }
             var notes = result.notes
             notes.append("Populated terrain elevations from Copernicus DEM.")
@@ -511,13 +646,15 @@ public struct OSMNetworkBuilder: Sendable {
             let qM3s = max(0.01, totalDemand / 1000.0)
             let reqDiamMM = sqrt(4.0 * qM3s / (.pi * 1.5)) * 1000.0
             let feedDiamMM = max(250.0, ceil(reqDiamMM / 50.0) * 50.0)
+            let maxElev = model.junctions.map(\.elevation).max() ?? anchor.elevation
+            let headBoost = totalDemand > 60.0 ? 75.0 : 65.0
             let resID = "R-SRC"
             model.reservoirs.append(Reservoir(
                 id: resID,
                 x: anchor.x - 15.0,
                 y: anchor.y + 15.0,
                 description: "Auto-placed preliminary supply reservoir (reposition as needed)",
-                totalHead: anchor.elevation + 55.0
+                totalHead: maxElev + headBoost
             ))
             model.pipes.append(Pipe(
                 id: "P-SRC",
@@ -822,7 +959,7 @@ public struct OSMNetworkBuilder: Sendable {
                 )
                 let footprintM2 = max(25.0, Self.polygonArea(utmPts))
                 let floorAreaM2 = footprintM2 * bldg.levels
-                let demand = max(0.01, (floorAreaM2 / 100.0) * options.demandPer100m2LPS)
+                let demand = max(0.01, (floorAreaM2 / 100.0) * options.demandPer100m2LPS * bldg.category.demandMultiplier)
 
                 // Find nearest main street node within 150 m
                 var bestIdx = -1
@@ -890,9 +1027,9 @@ public struct OSMNetworkBuilder: Sendable {
 
     private static func diameterForHighway(_ hw: String, defaultMainMM: Double) -> Double {
         switch hw {
-        case "primary": return max(defaultMainMM, 250.0)
-        case "secondary": return max(defaultMainMM, 200.0)
-        case "tertiary": return max(defaultMainMM, 150.0)
+        case "primary": return max(defaultMainMM, 300.0)
+        case "secondary": return max(defaultMainMM, 250.0)
+        case "tertiary": return max(defaultMainMM, 200.0)
         default: return defaultMainMM
         }
     }

@@ -870,6 +870,7 @@ struct MapAreaAutoBuildSheet: View {
                         self.state.swmmUndoStack.append(self.state.swmmModel)
                         self.state.swmmModel = built.model
                         self.state.projectCRS = built.crs
+                        self.state.lastExtractedOSMData = extracted
                         self.state.swmmResults = nil
                         self.state.swmmSelection = nil
                         self.state.currentFileURL = nil
@@ -890,6 +891,7 @@ struct MapAreaAutoBuildSheet: View {
                         self.state.undoStack.append(self.state.model)
                         self.state.model = built.model
                         self.state.projectCRS = built.crs
+                        self.state.lastExtractedOSMData = extracted
                         self.state.results = nil
                         self.state.selectedElement = nil
                         self.state.currentFileURL = nil
