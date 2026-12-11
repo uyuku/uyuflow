@@ -171,7 +171,7 @@ public struct OSMNetworkBuildOptions: Sendable {
     public var targetEngine: ProjectEngineMode = .epanet
     public var connectionMode: BuildingConnectionMode = .aggregateOnMains
     public var includeServiceRoads: Bool = false
-    public var snapToleranceMeters: Double = 3.0
+    public var snapToleranceMeters: Double = 6.0
     public var mainDiameterMM: Double = 150.0
     public var lateralDiameterMM: Double = 50.0
     public var roughness: Double = 130.0
@@ -394,11 +394,11 @@ public struct OSMNetworkBuilder: Sendable {
         }
         if let elevated = try? await ElevationService().populateNodeElevations(model: result.model, crs: result.crs) {
             var updated = elevated
-            // Re-adjust auto-placed reservoir head to +35m above highest junction elevation
+            // Re-adjust auto-placed reservoir head to +55m above highest junction elevation for healthy positive pressures
             if options.autoPlaceBoundaryNode,
                let rIdx = updated.reservoirs.firstIndex(where: { $0.id == "R-SRC" }) {
                 let maxElev = updated.junctions.map(\.elevation).max() ?? updated.reservoirs[rIdx].totalHead
-                updated.reservoirs[rIdx].totalHead = ((maxElev + 35.0) * 100).rounded() / 100.0
+                updated.reservoirs[rIdx].totalHead = ((maxElev + 55.0) * 100).rounded() / 100.0
             }
             var notes = result.notes
             notes.append("Populated terrain elevations from Copernicus DEM.")
@@ -489,33 +489,45 @@ public struct OSMNetworkBuilder: Sendable {
             ))
         }
 
-        // Auto-place a pressurized Reservoir connected to the first main junction so the model runs immediately
-        if options.autoPlaceBoundaryNode, let anchor = model.junctions.first(where: { $0.description != "Building service node" }) ?? model.junctions.first {
+        // Ensure at least some non-zero demand if buildings weren't included so hydraulics show flow
+        var totalDemand = model.junctions.reduce(0.0) { $0 + $1.baseDemand }
+        if totalDemand <= 0 && !model.junctions.isEmpty {
+            for i in model.junctions.indices {
+                model.junctions[i].baseDemand = 0.25
+            }
+            totalDemand = Double(model.junctions.count) * 0.25
+        }
+
+        // Auto-place a pressurized Reservoir connected to the highest-degree central hub so flow distributes smoothly
+        if options.autoPlaceBoundaryNode, !model.junctions.isEmpty {
+            var deg: [String: Int] = [:]
+            for p in model.pipes {
+                deg[p.startNode, default: 0] += 1
+                deg[p.endNode, default: 0] += 1
+            }
+            let mainJunctions = model.junctions.filter { $0.description != "Building service node" }
+            let anchor = (mainJunctions.max(by: { (deg[$0.id] ?? 0) < (deg[$1.id] ?? 0) })) ?? model.junctions[0]
+            // Size supply feed pipe for <= 1.5 m/s velocity based on total network demand
+            let qM3s = max(0.01, totalDemand / 1000.0)
+            let reqDiamMM = sqrt(4.0 * qM3s / (.pi * 1.5)) * 1000.0
+            let feedDiamMM = max(250.0, ceil(reqDiamMM / 50.0) * 50.0)
             let resID = "R-SRC"
             model.reservoirs.append(Reservoir(
                 id: resID,
                 x: anchor.x - 15.0,
                 y: anchor.y + 15.0,
                 description: "Auto-placed preliminary supply reservoir (reposition as needed)",
-                totalHead: anchor.elevation + 35.0
+                totalHead: anchor.elevation + 55.0
             ))
             model.pipes.append(Pipe(
                 id: "P-SRC",
                 startNode: resID,
                 endNode: anchor.id,
                 description: "Supply feed main",
-                length: 20.0,
-                diameter: max(200.0, options.mainDiameterMM * 1.5),
+                length: 15.0,
+                diameter: feedDiamMM,
                 roughness: options.roughness
             ))
-        }
-
-        // Ensure at least some non-zero demand if buildings weren't included so hydraulics show flow
-        let totalDemand = model.junctions.reduce(0.0) { $0 + $1.baseDemand }
-        if totalDemand <= 0 && !model.junctions.isEmpty {
-            for i in model.junctions.indices {
-                model.junctions[i].baseDemand = 0.25
-            }
         }
 
         model.backdrop.dimensions = model.computedBounds

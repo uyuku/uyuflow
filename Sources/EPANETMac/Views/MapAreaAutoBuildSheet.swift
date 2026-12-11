@@ -23,7 +23,7 @@ enum AreaDrawTool: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - Styled MKOverlay Subclasses for Distinct Rendering
+// MARK: - Styled MKOverlay Subclasses
 
 private final class SelectionAreaPolygonOverlay: MKPolygon {}
 private final class SelectionAreaCircleOverlay: MKCircle {}
@@ -32,7 +32,7 @@ private final class PreviewBuildingPolygonOverlay: MKPolygon {}
 private final class DraftPolygonPolylineOverlay: MKPolyline {}
 private final class DraftVertexCircleOverlay: MKCircle {}
 
-// MARK: - Interactive Apple Maps NSViewRepresentable
+// MARK: - Interactive Apple Maps NSViewRepresentable (120Hz CAShapeLayer rubber-band + separated overlay layers)
 
 private struct InteractiveAreaMapView: NSViewRepresentable {
     @Binding var drawTool: AreaDrawTool
@@ -54,23 +54,28 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
         container.mapView.showsScale = true
         container.mapView.showsZoomControls = true
 
-        // Default region (Ankara center; overridden if searchTargetRegion is set)
         let defaultRegion = searchTargetRegion ?? MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: 39.9208, longitude: 32.8541),
             span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.015)
         )
         container.mapView.setRegion(defaultRegion, animated: false)
 
-        container.onMouseDown = { pt in context.coordinator.handleMouseDown(at: pt, in: container.mapView) }
-        container.onMouseDragged = { pt in context.coordinator.handleMouseDragged(at: pt, in: container.mapView) }
-        container.onMouseUp = { pt, clickCount in context.coordinator.handleMouseUp(at: pt, clickCount: clickCount, in: container.mapView) }
+        container.onFinishRectangle = { startPt, endPt in
+            context.coordinator.commitRectangle(from: startPt, to: endPt, in: container.mapView)
+        }
+        container.onFinishCircle = { centerPt, edgePt in
+            context.coordinator.commitCircle(center: centerPt, edge: edgePt, in: container.mapView)
+        }
+        container.onPolygonClick = { pt, clickCount in
+            context.coordinator.handlePolygonClick(at: pt, clickCount: clickCount, in: container.mapView)
+        }
 
         return container
     }
 
     func updateNSView(_ container: AreaSelectionContainerView, context: Context) {
         context.coordinator.parent = self
-        container.isDrawingEnabled = (drawTool != .navigate)
+        container.activeDrawTool = drawTool
 
         if container.mapView.mapType != mapType {
             container.mapView.mapType = mapType
@@ -88,125 +93,123 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: InteractiveAreaMapView
-        private var dragStartCoord: GeoCoordinate?
-        private var lastOverlaySignature: String = ""
+        private var selectionOverlays: [MKOverlay] = []
+        private var previewOverlays: [MKOverlay] = []
+        private var lastSelectionSig: String = ""
+        private var lastPreviewSig: String = ""
 
         init(_ parent: InteractiveAreaMapView) {
             self.parent = parent
         }
 
-        func handleMouseDown(at viewPoint: CGPoint, in mapView: MKMapView) {
-            let cl = mapView.convert(viewPoint, toCoordinateFrom: mapView)
+        func commitRectangle(from startPt: CGPoint, to endPt: CGPoint, in mapView: MKMapView) {
+            let c1 = mapView.convert(startPt, toCoordinateFrom: mapView)
+            let c2 = mapView.convert(endPt, toCoordinateFrom: mapView)
+            let south = min(c1.latitude, c2.latitude)
+            let north = max(c1.latitude, c2.latitude)
+            let west = min(c1.longitude, c2.longitude)
+            let east = max(c1.longitude, c2.longitude)
+            guard (north - south) > 1e-6 && (east - west) > 1e-6 else { return }
+            parent.draftPolygonPoints = []
+            parent.selectionArea = .rectangle(south: south, west: west, north: north, east: east)
+        }
+
+        func commitCircle(center centerPt: CGPoint, edge edgePt: CGPoint, in mapView: MKMapView) {
+            let c1 = mapView.convert(centerPt, toCoordinateFrom: mapView)
+            let c2 = mapView.convert(edgePt, toCoordinateFrom: mapView)
+            let centerGeo = GeoCoordinate(latitude: c1.latitude, longitude: c1.longitude)
+            let edgeGeo = GeoCoordinate(latitude: c2.latitude, longitude: c2.longitude)
+            let r = max(25.0, MapSelectionArea.haversineMeters(centerGeo, edgeGeo))
+            parent.draftPolygonPoints = []
+            parent.selectionArea = .circle(center: centerGeo, radiusMeters: r)
+        }
+
+        func handlePolygonClick(at pt: CGPoint, clickCount: Int, in mapView: MKMapView) {
+            let cl = mapView.convert(pt, toCoordinateFrom: mapView)
             let geo = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
-
-            switch parent.drawTool {
-            case .navigate:
-                break
-            case .rectangle:
-                dragStartCoord = geo
-                parent.draftPolygonPoints = []
-                parent.selectionArea = .rectangle(south: geo.latitude, west: geo.longitude, north: geo.latitude, east: geo.longitude)
-            case .circle:
-                dragStartCoord = geo
-                parent.draftPolygonPoints = []
-                parent.selectionArea = .circle(center: geo, radiusMeters: 25)
-            case .polygon:
-                parent.draftPolygonPoints.append(geo)
-                if parent.draftPolygonPoints.count >= 3 {
-                    parent.selectionArea = .polygon(parent.draftPolygonPoints)
-                } else {
-                    parent.selectionArea = nil
-                }
-            }
-        }
-
-        func handleMouseDragged(at viewPoint: CGPoint, in mapView: MKMapView) {
-            guard let start = dragStartCoord else { return }
-            let cl = mapView.convert(viewPoint, toCoordinateFrom: mapView)
-            let cur = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
-
-            switch parent.drawTool {
-            case .rectangle:
-                parent.selectionArea = .rectangle(
-                    south: min(start.latitude, cur.latitude),
-                    west: min(start.longitude, cur.longitude),
-                    north: max(start.latitude, cur.latitude),
-                    east: max(start.longitude, cur.longitude)
-                )
-            case .circle:
-                let r = max(25.0, MapSelectionArea.haversineMeters(start, cur))
-                parent.selectionArea = .circle(center: start, radiusMeters: r)
-            case .polygon, .navigate:
-                break
-            }
-        }
-
-        func handleMouseUp(at viewPoint: CGPoint, clickCount: Int, in mapView: MKMapView) {
-            if parent.drawTool == .rectangle || parent.drawTool == .circle {
-                dragStartCoord = nil
-            } else if parent.drawTool == .polygon && clickCount >= 2 && parent.draftPolygonPoints.count >= 3 {
+            if clickCount >= 2 && parent.draftPolygonPoints.count >= 3 {
                 parent.selectionArea = .polygon(parent.draftPolygonPoints)
                 parent.drawTool = .navigate
+                return
+            }
+            parent.draftPolygonPoints.append(geo)
+            if parent.draftPolygonPoints.count >= 3 {
+                parent.selectionArea = .polygon(parent.draftPolygonPoints)
+            } else {
+                parent.selectionArea = nil
             }
         }
 
         func syncOverlays(on mapView: MKMapView) {
-            let sig = "\(String(describing: parent.selectionArea))|\(parent.draftPolygonPoints.count)|\(parent.previewData?.roads.count ?? -1)|\(parent.previewData?.buildings.count ?? -1)"
-            guard sig != lastOverlaySignature else { return }
-            lastOverlaySignature = sig
-
-            mapView.removeOverlays(mapView.overlays)
-
-            // 1. Preview buildings (amber)
-            if let preview = parent.previewData {
-                for b in preview.buildings.prefix(1500) {
-                    let coords = b.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-                    if coords.count >= 3 {
-                        mapView.addOverlay(PreviewBuildingPolygonOverlay(coordinates: coords, count: coords.count))
-                    }
+            // 1. Update preview overlays ONLY when OSM previewData actually changes (never during area redraws!)
+            let pSig = "\(parent.previewData?.roads.count ?? -1)|\(parent.previewData?.buildings.count ?? -1)|\(parent.previewData?.roads.first?.id ?? 0)"
+            if pSig != lastPreviewSig {
+                lastPreviewSig = pSig
+                if !previewOverlays.isEmpty {
+                    mapView.removeOverlays(previewOverlays)
+                    previewOverlays.removeAll()
                 }
-                // 2. Preview roads (cyan)
-                for r in preview.roads {
-                    let coords = r.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-                    if coords.count >= 2 {
-                        mapView.addOverlay(PreviewRoadPolylineOverlay(coordinates: coords, count: coords.count))
+                if let preview = parent.previewData {
+                    var added: [MKOverlay] = []
+                    for b in preview.buildings.prefix(1500) {
+                        let coords = b.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                        if coords.count >= 3 {
+                            added.append(PreviewBuildingPolygonOverlay(coordinates: coords, count: coords.count))
+                        }
                     }
+                    for r in preview.roads {
+                        let coords = r.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                        if coords.count >= 2 {
+                            added.append(PreviewRoadPolylineOverlay(coordinates: coords, count: coords.count))
+                        }
+                    }
+                    previewOverlays = added
+                    mapView.addOverlays(added)
                 }
             }
 
-            // 3. Active selection shape (blue)
-            if let area = parent.selectionArea {
-                switch area {
-                case .rectangle(let s, let w, let n, let e):
-                    let pts = [
-                        CLLocationCoordinate2D(latitude: s, longitude: w),
-                        CLLocationCoordinate2D(latitude: s, longitude: e),
-                        CLLocationCoordinate2D(latitude: n, longitude: e),
-                        CLLocationCoordinate2D(latitude: n, longitude: w)
-                    ]
-                    mapView.addOverlay(SelectionAreaPolygonOverlay(coordinates: pts, count: pts.count))
-                case .circle(let center, let radius):
-                    let cl = CLLocationCoordinate2D(latitude: center.latitude, longitude: center.longitude)
-                    mapView.addOverlay(SelectionAreaCircleOverlay(center: cl, radius: radius))
-                case .polygon(let pts):
-                    let coords = pts.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-                    if coords.count >= 3 {
-                        mapView.addOverlay(SelectionAreaPolygonOverlay(coordinates: coords, count: coords.count))
+            // 2. Update selection overlays independently (fast!)
+            let sSig = "\(String(describing: parent.selectionArea))|\(parent.draftPolygonPoints.count)"
+            if sSig != lastSelectionSig {
+                lastSelectionSig = sSig
+                if !selectionOverlays.isEmpty {
+                    mapView.removeOverlays(selectionOverlays)
+                    selectionOverlays.removeAll()
+                }
+                var added: [MKOverlay] = []
+                if let area = parent.selectionArea {
+                    switch area {
+                    case .rectangle(let s, let w, let n, let e):
+                        let pts = [
+                            CLLocationCoordinate2D(latitude: s, longitude: w),
+                            CLLocationCoordinate2D(latitude: s, longitude: e),
+                            CLLocationCoordinate2D(latitude: n, longitude: e),
+                            CLLocationCoordinate2D(latitude: n, longitude: w)
+                        ]
+                        added.append(SelectionAreaPolygonOverlay(coordinates: pts, count: pts.count))
+                    case .circle(let center, let radius):
+                        let cl = CLLocationCoordinate2D(latitude: center.latitude, longitude: center.longitude)
+                        added.append(SelectionAreaCircleOverlay(center: cl, radius: radius))
+                    case .polygon(let pts):
+                        let coords = pts.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                        if coords.count >= 3 {
+                            added.append(SelectionAreaPolygonOverlay(coordinates: coords, count: coords.count))
+                        }
                     }
                 }
-            }
-
-            // 4. Draft polygon guide line & corner dots while placing polygon vertices
-            if !parent.draftPolygonPoints.isEmpty {
-                if parent.draftPolygonPoints.count == 2 {
-                    let coords = parent.draftPolygonPoints.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-                    mapView.addOverlay(DraftPolygonPolylineOverlay(coordinates: coords, count: coords.count))
+                if !parent.draftPolygonPoints.isEmpty {
+                    if parent.draftPolygonPoints.count == 2 {
+                        let coords = parent.draftPolygonPoints.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                        added.append(DraftPolygonPolylineOverlay(coordinates: coords, count: coords.count))
+                    }
+                    let meterPerPx = max(4.0, mapView.region.span.latitudeDelta * 111_000.0 / max(200.0, mapView.bounds.height) * 5.0)
+                    for pt in parent.draftPolygonPoints {
+                        let cl = CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
+                        added.append(DraftVertexCircleOverlay(center: cl, radius: meterPerPx))
+                    }
                 }
-                let meterPerPx = max(4.0, mapView.region.span.latitudeDelta * 111_000.0 / max(200.0, mapView.bounds.height) * 5.0)
-                for pt in parent.draftPolygonPoints {
-                    let cl = CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
-                    mapView.addOverlay(DraftVertexCircleOverlay(center: cl, radius: meterPerPx))
-                }
+                selectionOverlays = added
+                mapView.addOverlays(added)
             }
         }
 
@@ -244,14 +247,14 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
             if let road = overlay as? PreviewRoadPolylineOverlay {
                 let r = MKPolylineRenderer(polyline: road)
                 r.strokeColor = NSColor.systemCyan
-                r.lineWidth = 2.6
+                r.lineWidth = 2.4
                 return r
             }
             if let bldg = overlay as? PreviewBuildingPolygonOverlay {
                 let r = MKPolygonRenderer(polygon: bldg)
                 r.fillColor = NSColor.systemOrange.withAlphaComponent(0.32)
                 r.strokeColor = NSColor.systemOrange
-                r.lineWidth = 1.0
+                r.lineWidth = 0.8
                 return r
             }
             return MKOverlayRenderer(overlay: overlay)
@@ -259,26 +262,27 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
     }
 }
 
-/// Container NSView hosting MKMapView plus a transparent drawing catcher view when a selection shape tool is active.
+/// Container NSView hosting MKMapView + hardware-accelerated CAShapeLayer rubber-band view for 120 FPS dragging.
 private final class AreaSelectionContainerView: NSView {
     let mapView = MKMapView()
     private let captureView = DrawCaptureOverlayView()
 
-    var isDrawingEnabled: Bool = false {
+    var activeDrawTool: AreaDrawTool = .navigate {
         didSet {
-            captureView.isHidden = !isDrawingEnabled
+            captureView.activeDrawTool = activeDrawTool
+            captureView.isHidden = (activeDrawTool == .navigate)
             window?.invalidateCursorRects(for: self)
         }
     }
 
-    var onMouseDown: ((CGPoint) -> Void)? {
-        didSet { captureView.onMouseDown = onMouseDown }
+    var onFinishRectangle: ((CGPoint, CGPoint) -> Void)? {
+        didSet { captureView.onFinishRectangle = onFinishRectangle }
     }
-    var onMouseDragged: ((CGPoint) -> Void)? {
-        didSet { captureView.onMouseDragged = onMouseDragged }
+    var onFinishCircle: ((CGPoint, CGPoint) -> Void)? {
+        didSet { captureView.onFinishCircle = onFinishCircle }
     }
-    var onMouseUp: ((CGPoint, Int) -> Void)? {
-        didSet { captureView.onMouseUp = onMouseUp }
+    var onPolygonClick: ((CGPoint, Int) -> Void)? {
+        didSet { captureView.onPolygonClick = onPolygonClick }
     }
 
     override init(frame frameRect: NSRect) {
@@ -307,30 +311,97 @@ private final class AreaSelectionContainerView: NSView {
     }
 }
 
+/// GPU-composited rubber-band overlay view (0 SwiftUI re-renders during drag -> smooth 60/120 FPS).
 private final class DrawCaptureOverlayView: NSView {
     weak var targetMapView: MKMapView?
-    var onMouseDown: ((CGPoint) -> Void)?
-    var onMouseDragged: ((CGPoint) -> Void)?
-    var onMouseUp: ((CGPoint, Int) -> Void)?
+    var activeDrawTool: AreaDrawTool = .navigate
+    var onFinishRectangle: ((CGPoint, CGPoint) -> Void)?
+    var onFinishCircle: ((CGPoint, CGPoint) -> Void)?
+    var onPolygonClick: ((CGPoint, Int) -> Void)?
+
+    private let rubberBandLayer = CAShapeLayer()
+    private var dragStartLocal: CGPoint?
+    private var dragStartMap: CGPoint?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        rubberBandLayer.fillColor = NSColor.systemBlue.withAlphaComponent(0.18).cgColor
+        rubberBandLayer.strokeColor = NSColor.systemBlue.cgColor
+        rubberBandLayer.lineWidth = 2.2
+        rubberBandLayer.lineDashPattern = [6, 4]
+        layer?.addSublayer(rubberBandLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Convert directly into MKMapView's coordinate space so flipped vs unflipped NSView never inverts Y
-        let pt = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
-        onMouseDown?(pt)
+        let localPt = convert(event.locationInWindow, from: nil)
+        let mapPt = targetMapView?.convert(event.locationInWindow, from: nil) ?? localPt
+
+        switch activeDrawTool {
+        case .navigate:
+            break
+        case .rectangle, .circle:
+            dragStartLocal = localPt
+            dragStartMap = mapPt
+            rubberBandLayer.path = nil
+        case .polygon:
+            onPolygonClick?(mapPt, event.clickCount)
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let pt = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
-        onMouseDragged?(pt)
+        guard let startLocal = dragStartLocal else { return }
+        let curLocal = convert(event.locationInWindow, from: nil)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch activeDrawTool {
+        case .rectangle:
+            let rect = CGRect(
+                x: min(startLocal.x, curLocal.x),
+                y: min(startLocal.y, curLocal.y),
+                width: abs(curLocal.x - startLocal.x),
+                height: abs(curLocal.y - startLocal.y)
+            )
+            rubberBandLayer.path = CGPath(rect: rect, transform: nil)
+        case .circle:
+            let r = hypot(curLocal.x - startLocal.x, curLocal.y - startLocal.y)
+            let rect = CGRect(x: startLocal.x - r, y: startLocal.y - r, width: r * 2, height: r * 2)
+            rubberBandLayer.path = CGPath(ellipseIn: rect, transform: nil)
+        case .polygon, .navigate:
+            break
+        }
+        CATransaction.commit()
     }
 
     override func mouseUp(with event: NSEvent) {
-        let pt = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
-        onMouseUp?(pt, event.clickCount)
+        guard let startMap = dragStartMap else { return }
+        let endMap = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rubberBandLayer.path = nil
+        CATransaction.commit()
+
+        dragStartLocal = nil
+        dragStartMap = nil
+
+        switch activeDrawTool {
+        case .rectangle:
+            onFinishRectangle?(startMap, endMap)
+        case .circle:
+            onFinishCircle?(startMap, endMap)
+        case .polygon, .navigate:
+            break
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -412,11 +483,11 @@ struct MapAreaAutoBuildSheet: View {
             Divider()
 
             HStack(spacing: 0) {
-                // Left: Interactive Apple Map + Search + Draw Tools
+                // Left: Interactive Apple Map + Clean Non-Overlapping Control Bar
                 VStack(spacing: 0) {
                     mapControlBar
                     Divider()
-                    ZStack(alignment: .bottomLeading) {
+                    ZStack {
                         InteractiveAreaMapView(
                             drawTool: $drawTool,
                             mapType: currentMKMapType,
@@ -426,31 +497,52 @@ struct MapAreaAutoBuildSheet: View {
                             previewData: previewData
                         )
 
-                        // Floating status pill on map
-                        HStack(spacing: 10) {
-                            if let area = selectionArea {
-                                Label(String(format: "%@ • %.2f km²", area.displayName, areaSqKm), systemImage: "viewfinder")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(areaSqKm > 4.0 ? .red : .primary)
-                            } else {
-                                Text(drawTool == .navigate ? "Pick Rectangle, Circle, or Polygon above to select an area" : toolInstruction)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        // Top-right floating map style selector (keeps top toolbar spacious with zero clipping)
+                        VStack {
+                            HStack {
+                                Spacer()
+                                Picker("", selection: $mapStyleIndex) {
+                                    Text("Standard").tag(0)
+                                    Text("Hybrid").tag(1)
+                                    Text("Satellite").tag(2)
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 185)
+                                .controlSize(.small)
+                                .padding(5)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
                             }
-                            if let p = previewData {
-                                Divider().frame(height: 12)
-                                Text("\(p.roads.count) roads • \(p.buildings.count) buildings")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.blue)
+                            Spacer()
+                            // Bottom-left floating status pill
+                            HStack {
+                                HStack(spacing: 10) {
+                                    if let area = selectionArea {
+                                        Label(String(format: "%@ • %.2f km²", area.displayName, areaSqKm), systemImage: "viewfinder")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(areaSqKm > 4.0 ? .red : .primary)
+                                    } else {
+                                        Text(drawTool == .navigate ? "Pick Rectangle, Circle, or Polygon above to select an area" : toolInstruction)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let p = previewData {
+                                        Divider().frame(height: 12)
+                                        Text("\(p.roads.count) roads • \(p.buildings.count) buildings")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.blue)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                                Spacer()
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
                         .padding(10)
                     }
                 }
-                .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
 
                 Divider()
 
@@ -584,10 +676,10 @@ struct MapAreaAutoBuildSheet: View {
                     }
                     .padding(12)
                 }
-                .frame(width: 310)
+                .frame(width: 320)
             }
         }
-        .frame(width: 1060, height: 700)
+        .frame(width: 1080, height: 700)
         .onAppear {
             options.targetEngine = state.engineMode
             if state.engineMode == .swmm {
@@ -595,7 +687,6 @@ struct MapAreaAutoBuildSheet: View {
                 options.lateralDiameterMM = 150
                 options.roughness = 0.013
             }
-            // Start near current georeferenced network if available
             if state.hasAnyNodes {
                 let bounds = state.engineMode == .swmm ? state.swmmModel.computedBounds : state.model.computedBounds
                 let centerGeo = CoordinateTransform(crs: state.projectCRS).toWGS84(bounds.center)
@@ -626,11 +717,11 @@ struct MapAreaAutoBuildSheet: View {
             .padding(.vertical, 4)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
-            .frame(width: 175)
+            .frame(width: 210)
 
             Divider().frame(height: 18)
 
-            // Draw shape tools
+            // Draw shape tools (zero wrapping / zero clipping)
             ForEach(AreaDrawTool.allCases) { tool in
                 Button {
                     drawTool = tool
@@ -640,13 +731,15 @@ struct MapAreaAutoBuildSheet: View {
                         Text(tool.rawValue).font(.caption).lineLimit(1)
                     }
                     .fixedSize()
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(drawTool == tool ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 5))
                     .foregroundStyle(drawTool == tool ? .white : .primary)
                 }
                 .buttonStyle(.plain)
             }
+
+            Spacer(minLength: 4)
 
             if drawTool == .polygon && draftPolygonPoints.count >= 3 {
                 Button("Finish") {
@@ -655,6 +748,7 @@ struct MapAreaAutoBuildSheet: View {
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+                .fixedSize()
             }
 
             if selectionArea != nil || !draftPolygonPoints.isEmpty {
@@ -666,18 +760,8 @@ struct MapAreaAutoBuildSheet: View {
                     statusText = "Selection cleared. Draw a new area on the map."
                 }
                 .controlSize(.small)
+                .fixedSize()
             }
-
-            Spacer()
-
-            Picker("", selection: $mapStyleIndex) {
-                Text("Standard").tag(0)
-                Text("Hybrid").tag(1)
-                Text("Satellite").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 170)
-            .controlSize(.small)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
