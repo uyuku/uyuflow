@@ -1,7 +1,7 @@
 import SwiftUI
 import EPANETCore
 
-/// Interactive Network Review & Pre-Simulation Diagnostics sheet (epanet-js inspired, EPANET + SWMM).
+/// Interactive Network Review & Pre-Simulation Diagnostics sheet (EPANET + SWMM).
 struct NetworkReviewSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss

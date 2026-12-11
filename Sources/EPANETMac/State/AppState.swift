@@ -903,7 +903,7 @@ public final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Network Review, Flow Trace & Reverse Link (epanet-js inspired)
+    // MARK: - Network Review, Flow Trace & Reverse Link
 
     @discardableResult
     public func runNetworkReview() -> NetworkReviewReport {

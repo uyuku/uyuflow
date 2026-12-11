@@ -66,7 +66,7 @@ public struct NetworkReviewReport: Sendable {
     }
 }
 
-/// Comprehensive pre-simulation & topological network reviewer inspired by epanet-js.
+/// Comprehensive pre-simulation & topological network reviewer.
 /// Supports both pressurized water supply (EPANET 2.3) and gravity sewer/drainage (SWMM 5.2.4) models.
 public struct NetworkReviewer: Sendable {
     public init() {}

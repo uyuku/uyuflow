@@ -17,6 +17,8 @@
   <img src="Resources/screenshot.jpg" alt="uyuflow screenshot" width="900" />
 </div>
 
+> **New to uyuflow?** Read the illustrated **[User Manual (`docs/USER_MANUAL.md`)](docs/USER_MANUAL.md)** with annotated workspace callouts, Auto-Map walkthroughs, QA pipeline diagrams, AutoCAD DXF layer anatomy, and keyboard shortcuts.
+
 ---
 
 ## Highlights

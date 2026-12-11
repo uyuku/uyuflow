@@ -416,32 +416,33 @@ struct PropertyEditorView: View {
                     VStack(spacing: 4) {
                         switch sel.kind {
                         case .junction:
-                            if let idx = state.model.junctions.firstIndex(where: { $0.id == sel.id }) {
-                                junctionEditor(index: idx)
+                            if state.model.junctions.contains(where: { $0.id == sel.id }) {
+                                junctionEditor(id: sel.id)
                             }
                         case .reservoir:
-                            if let idx = state.model.reservoirs.firstIndex(where: { $0.id == sel.id }) {
-                                reservoirEditor(index: idx)
+                            if state.model.reservoirs.contains(where: { $0.id == sel.id }) {
+                                reservoirEditor(id: sel.id)
                             }
                         case .tank:
-                            if let idx = state.model.tanks.firstIndex(where: { $0.id == sel.id }) {
-                                tankEditor(index: idx)
+                            if state.model.tanks.contains(where: { $0.id == sel.id }) {
+                                tankEditor(id: sel.id)
                             }
                         case .pipe:
-                            if let idx = state.model.pipes.firstIndex(where: { $0.id == sel.id }) {
-                                pipeEditor(index: idx)
+                            if state.model.pipes.contains(where: { $0.id == sel.id }) {
+                                pipeEditor(id: sel.id)
                             }
                         case .pump:
-                            if let idx = state.model.pumps.firstIndex(where: { $0.id == sel.id }) {
-                                pumpEditor(index: idx)
+                            if state.model.pumps.contains(where: { $0.id == sel.id }) {
+                                pumpEditor(id: sel.id)
                             }
                         case .valve:
-                            if let idx = state.model.valves.firstIndex(where: { $0.id == sel.id }) {
-                                valveEditor(index: idx)
+                            if state.model.valves.contains(where: { $0.id == sel.id }) {
+                                valveEditor(id: sel.id)
                             }
                         case .label:
-                            if let idx = state.model.labels.firstIndex(where: { $0.id.uuidString == sel.id }) {
-                                labelEditor(index: idx)
+                            if let uuid = UUID(uuidString: sel.id),
+                               state.model.labels.contains(where: { $0.id == uuid }) {
+                                labelEditor(id: uuid)
                             }
                         }
                     }
@@ -473,144 +474,202 @@ struct PropertyEditorView: View {
 
     private var units: FlowUnit { state.model.hydraulics.flowUnits }
 
+    // MARK: - Safe ID-Based Mutation Helpers
+
+    private func mutateJunction(_ id: String, _ update: @escaping (inout Junction) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.junctions.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.junctions[idx])
+        }
+    }
+
+    private func mutateReservoir(_ id: String, _ update: @escaping (inout Reservoir) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.reservoirs.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.reservoirs[idx])
+        }
+    }
+
+    private func mutateTank(_ id: String, _ update: @escaping (inout Tank) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.tanks.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.tanks[idx])
+        }
+    }
+
+    private func mutatePipe(_ id: String, _ update: @escaping (inout EPANETCore.Pipe) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.pipes.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.pipes[idx])
+        }
+    }
+
+    private func mutatePump(_ id: String, _ update: @escaping (inout Pump) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.pumps.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.pumps[idx])
+        }
+    }
+
+    private func mutateValve(_ id: String, _ update: @escaping (inout Valve) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.valves.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.valves[idx])
+        }
+    }
+
+    private func mutateLabel(_ id: UUID, _ update: @escaping (inout MapLabel) -> Void) {
+        state.mutateModel { m in
+            guard let idx = m.labels.firstIndex(where: { $0.id == id }) else { return }
+            update(&m.labels[idx])
+        }
+    }
+
     // MARK: - Element Editors (Matching exact EPANET 2.2 field order)
 
     @ViewBuilder
-    private func junctionEditor(index i: Int) -> some View {
-        let j = state.model.junctions[i]
-        idRow(label: "Junction ID", currentID: j.id, isNode: true)
-        doubleRow("X-Coordinate", value: j.x) { v in state.mutateModel { $0.junctions[i].x = v } }
-        doubleRow("Y-Coordinate", value: j.y) { v in state.mutateModel { $0.junctions[i].y = v } }
-        textRow("Description", value: j.description) { v in state.mutateModel { $0.junctions[i].description = v } }
-        textRow("Tag", value: j.tag) { v in state.mutateModel { $0.junctions[i].tag = v } }
-        doubleRow("Elevation (\(units.headLabel))", value: j.elevation) { v in state.mutateModel { $0.junctions[i].elevation = v } }
-        doubleRow("Base Demand (\(units.flowLabel))", value: j.baseDemand) { v in state.mutateModel { $0.junctions[i].baseDemand = v } }
-        textRow("Demand Pattern", value: j.demandPattern) { v in state.mutateModel { $0.junctions[i].demandPattern = v } }
-        doubleRow("Emitter Coeff.", value: j.emitterCoeff ?? 0) { v in state.mutateModel { $0.junctions[i].emitterCoeff = v == 0 ? nil : v } }
-        doubleRow("Initial Quality", value: j.initialQuality) { v in state.mutateModel { $0.junctions[i].initialQuality = v } }
-        nodeComputedRows(id: j.id)
+    private func junctionEditor(id: String) -> some View {
+        if let j = state.model.junctions.first(where: { $0.id == id }) {
+            idRow(label: "Junction ID", currentID: j.id, isNode: true)
+            doubleRow("X-Coordinate", value: j.x) { v in mutateJunction(id) { $0.x = v } }
+            doubleRow("Y-Coordinate", value: j.y) { v in mutateJunction(id) { $0.y = v } }
+            textRow("Description", value: j.description) { v in mutateJunction(id) { $0.description = v } }
+            textRow("Tag", value: j.tag) { v in mutateJunction(id) { $0.tag = v } }
+            doubleRow("Elevation (\(units.headLabel))", value: j.elevation) { v in mutateJunction(id) { $0.elevation = v } }
+            doubleRow("Base Demand (\(units.flowLabel))", value: j.baseDemand) { v in mutateJunction(id) { $0.baseDemand = v } }
+            textRow("Demand Pattern", value: j.demandPattern) { v in mutateJunction(id) { $0.demandPattern = v } }
+            doubleRow("Emitter Coeff.", value: j.emitterCoeff ?? 0) { v in mutateJunction(id) { $0.emitterCoeff = v == 0 ? nil : v } }
+            doubleRow("Initial Quality", value: j.initialQuality) { v in mutateJunction(id) { $0.initialQuality = v } }
+            nodeComputedRows(id: j.id)
+        }
     }
 
     @ViewBuilder
-    private func reservoirEditor(index i: Int) -> some View {
-        let r = state.model.reservoirs[i]
-        idRow(label: "Reservoir ID", currentID: r.id, isNode: true)
-        doubleRow("X-Coordinate", value: r.x) { v in state.mutateModel { $0.reservoirs[i].x = v } }
-        doubleRow("Y-Coordinate", value: r.y) { v in state.mutateModel { $0.reservoirs[i].y = v } }
-        textRow("Description", value: r.description) { v in state.mutateModel { $0.reservoirs[i].description = v } }
-        textRow("Tag", value: r.tag) { v in state.mutateModel { $0.reservoirs[i].tag = v } }
-        doubleRow("Total Head (\(units.headLabel))", value: r.totalHead) { v in state.mutateModel { $0.reservoirs[i].totalHead = v } }
-        textRow("Head Pattern", value: r.headPattern) { v in state.mutateModel { $0.reservoirs[i].headPattern = v } }
-        doubleRow("Initial Quality", value: r.initialQuality) { v in state.mutateModel { $0.reservoirs[i].initialQuality = v } }
-        nodeComputedRows(id: r.id)
+    private func reservoirEditor(id: String) -> some View {
+        if let r = state.model.reservoirs.first(where: { $0.id == id }) {
+            idRow(label: "Reservoir ID", currentID: r.id, isNode: true)
+            doubleRow("X-Coordinate", value: r.x) { v in mutateReservoir(id) { $0.x = v } }
+            doubleRow("Y-Coordinate", value: r.y) { v in mutateReservoir(id) { $0.y = v } }
+            textRow("Description", value: r.description) { v in mutateReservoir(id) { $0.description = v } }
+            textRow("Tag", value: r.tag) { v in mutateReservoir(id) { $0.tag = v } }
+            doubleRow("Total Head (\(units.headLabel))", value: r.totalHead) { v in mutateReservoir(id) { $0.totalHead = v } }
+            textRow("Head Pattern", value: r.headPattern) { v in mutateReservoir(id) { $0.headPattern = v } }
+            doubleRow("Initial Quality", value: r.initialQuality) { v in mutateReservoir(id) { $0.initialQuality = v } }
+            nodeComputedRows(id: r.id)
+        }
     }
 
     @ViewBuilder
-    private func tankEditor(index i: Int) -> some View {
-        let t = state.model.tanks[i]
-        idRow(label: "Tank ID", currentID: t.id, isNode: true)
-        doubleRow("X-Coordinate", value: t.x) { v in state.mutateModel { $0.tanks[i].x = v } }
-        doubleRow("Y-Coordinate", value: t.y) { v in state.mutateModel { $0.tanks[i].y = v } }
-        textRow("Description", value: t.description) { v in state.mutateModel { $0.tanks[i].description = v } }
-        textRow("Tag", value: t.tag) { v in state.mutateModel { $0.tanks[i].tag = v } }
-        doubleRow("Elevation (\(units.headLabel))", value: t.elevation) { v in state.mutateModel { $0.tanks[i].elevation = v } }
-        doubleRow("Initial Level (\(units.headLabel))", value: t.initLevel) { v in state.mutateModel { $0.tanks[i].initLevel = v } }
-        doubleRow("Minimum Level (\(units.headLabel))", value: t.minLevel) { v in state.mutateModel { $0.tanks[i].minLevel = v } }
-        doubleRow("Maximum Level (\(units.headLabel))", value: t.maxLevel) { v in state.mutateModel { $0.tanks[i].maxLevel = v } }
-        doubleRow("Diameter (\(units.lengthLabel))", value: t.diameter) { v in state.mutateModel { $0.tanks[i].diameter = v } }
-        doubleRow("Minimum Volume", value: t.minVolume) { v in state.mutateModel { $0.tanks[i].minVolume = v } }
-        textRow("Volume Curve", value: t.volumeCurve) { v in state.mutateModel { $0.tanks[i].volumeCurve = v } }
-        pickerRow("Mixing Model", selection: Binding(
-            get: { state.model.tanks[i].mixingModel },
-            set: { v in state.mutateModel { $0.tanks[i].mixingModel = v } }
-        ))
-        doubleRow("Initial Quality", value: t.initialQuality) { v in state.mutateModel { $0.tanks[i].initialQuality = v } }
-        nodeComputedRows(id: t.id)
+    private func tankEditor(id: String) -> some View {
+        if let t = state.model.tanks.first(where: { $0.id == id }) {
+            idRow(label: "Tank ID", currentID: t.id, isNode: true)
+            doubleRow("X-Coordinate", value: t.x) { v in mutateTank(id) { $0.x = v } }
+            doubleRow("Y-Coordinate", value: t.y) { v in mutateTank(id) { $0.y = v } }
+            textRow("Description", value: t.description) { v in mutateTank(id) { $0.description = v } }
+            textRow("Tag", value: t.tag) { v in mutateTank(id) { $0.tag = v } }
+            doubleRow("Elevation (\(units.headLabel))", value: t.elevation) { v in mutateTank(id) { $0.elevation = v } }
+            doubleRow("Initial Level (\(units.headLabel))", value: t.initLevel) { v in mutateTank(id) { $0.initLevel = v } }
+            doubleRow("Minimum Level (\(units.headLabel))", value: t.minLevel) { v in mutateTank(id) { $0.minLevel = v } }
+            doubleRow("Maximum Level (\(units.headLabel))", value: t.maxLevel) { v in mutateTank(id) { $0.maxLevel = v } }
+            doubleRow("Diameter (\(units.lengthLabel))", value: t.diameter) { v in mutateTank(id) { $0.diameter = v } }
+            doubleRow("Minimum Volume", value: t.minVolume) { v in mutateTank(id) { $0.minVolume = v } }
+            textRow("Volume Curve", value: t.volumeCurve) { v in mutateTank(id) { $0.volumeCurve = v } }
+            pickerRow("Mixing Model", selection: Binding(
+                get: { state.model.tanks.first(where: { $0.id == id })?.mixingModel ?? .mixed },
+                set: { v in mutateTank(id) { $0.mixingModel = v } }
+            ))
+            doubleRow("Initial Quality", value: t.initialQuality) { v in mutateTank(id) { $0.initialQuality = v } }
+            nodeComputedRows(id: t.id)
+        }
     }
 
     @ViewBuilder
-    private func pipeEditor(index i: Int) -> some View {
-        let p = state.model.pipes[i]
-        idRow(label: "Pipe ID", currentID: p.id, isNode: false)
-        readOnlyRow("Start Node", value: p.startNode)
-        readOnlyRow("End Node", value: p.endNode)
-        reverseLinkRow()
-        textRow("Description", value: p.description) { v in state.mutateModel { $0.pipes[i].description = v } }
-        textRow("Tag", value: p.tag) { v in state.mutateModel { $0.pipes[i].tag = v } }
-        doubleRow("Length (\(units.lengthLabel))", value: p.length) { v in state.mutateModel { $0.pipes[i].length = v } }
-        doubleRow("Diameter (\(units.diameterLabel))", value: p.diameter) { v in state.mutateModel { $0.pipes[i].diameter = v } }
-        doubleRow("Roughness", value: p.roughness) { v in state.mutateModel { $0.pipes[i].roughness = v } }
-        HStack {
-            Text("Material Preset").font(.system(size: 11.5)).foregroundStyle(.secondary).frame(width: 125, alignment: .leading)
-            Menu("Choose Material...") {
-                let formula = state.model.hydraulics.headlossFormula
-                let isSI = state.model.hydraulics.flowUnits.isSI
-                ForEach(PipeMaterialPreset.epanetPresets) { preset in
-                    let r = preset.epanetRoughness(for: formula, isSI: isSI)
-                    Button(String(format: "%@ (%.4g)", preset.name, r)) {
-                        state.mutateModel { $0.pipes[i].roughness = r }
+    private func pipeEditor(id: String) -> some View {
+        if let p = state.model.pipes.first(where: { $0.id == id }) {
+            idRow(label: "Pipe ID", currentID: p.id, isNode: false)
+            readOnlyRow("Start Node", value: p.startNode)
+            readOnlyRow("End Node", value: p.endNode)
+            reverseLinkRow()
+            textRow("Description", value: p.description) { v in mutatePipe(id) { $0.description = v } }
+            textRow("Tag", value: p.tag) { v in mutatePipe(id) { $0.tag = v } }
+            doubleRow("Length (\(units.lengthLabel))", value: p.length) { v in mutatePipe(id) { $0.length = v } }
+            doubleRow("Diameter (\(units.diameterLabel))", value: p.diameter) { v in mutatePipe(id) { $0.diameter = v } }
+            doubleRow("Roughness", value: p.roughness) { v in mutatePipe(id) { $0.roughness = v } }
+            HStack {
+                Text("Material Preset").font(.system(size: 11.5)).foregroundStyle(.secondary).frame(width: 125, alignment: .leading)
+                Menu("Choose Material...") {
+                    let formula = state.model.hydraulics.headlossFormula
+                    let isSI = state.model.hydraulics.flowUnits.isSI
+                    ForEach(PipeMaterialPreset.epanetPresets) { preset in
+                        let r = preset.epanetRoughness(for: formula, isSI: isSI)
+                        Button(String(format: "%@ (%.4g)", preset.name, r)) {
+                            mutatePipe(id) { $0.roughness = r }
+                        }
                     }
                 }
+                .controlSize(.small)
+                Spacer()
             }
-            .controlSize(.small)
-            Spacer()
+            doubleRow("Loss Coeff.", value: p.minorLoss) { v in mutatePipe(id) { $0.minorLoss = v } }
+            pickerRow("Initial Status", selection: Binding(
+                get: { state.model.pipes.first(where: { $0.id == id })?.initialStatus ?? .open },
+                set: { v in mutatePipe(id) { $0.initialStatus = v } }
+            ))
+            linkComputedRows(id: p.id)
         }
-        doubleRow("Loss Coeff.", value: p.minorLoss) { v in state.mutateModel { $0.pipes[i].minorLoss = v } }
-        pickerRow("Initial Status", selection: Binding(
-            get: { state.model.pipes[i].initialStatus },
-            set: { v in state.mutateModel { $0.pipes[i].initialStatus = v } }
-        ))
-        linkComputedRows(id: p.id)
     }
 
     @ViewBuilder
-    private func pumpEditor(index i: Int) -> some View {
-        let p = state.model.pumps[i]
-        idRow(label: "Pump ID", currentID: p.id, isNode: false)
-        readOnlyRow("Start Node", value: p.startNode)
-        readOnlyRow("End Node", value: p.endNode)
-        reverseLinkRow()
-        textRow("Description", value: p.description) { v in state.mutateModel { $0.pumps[i].description = v } }
-        textRow("Tag", value: p.tag) { v in state.mutateModel { $0.pumps[i].tag = v } }
-        textRow("Pump Curve", value: p.pumpCurve) { v in state.mutateModel { $0.pumps[i].pumpCurve = v } }
-        doubleRow("Power", value: p.power ?? 0) { v in state.mutateModel { $0.pumps[i].power = v == 0 ? nil : v } }
-        doubleRow("Speed", value: p.speed ?? 1.0) { v in state.mutateModel { $0.pumps[i].speed = v == 1.0 ? nil : v } }
-        textRow("Pattern", value: p.speedPattern) { v in state.mutateModel { $0.pumps[i].speedPattern = v } }
-        textRow("Initial Status", value: p.initialStatus) { v in state.mutateModel { $0.pumps[i].initialStatus = v } }
-        textRow("Efficiency Curve", value: p.efficiencyCurve) { v in state.mutateModel { $0.pumps[i].efficiencyCurve = v } }
-        linkComputedRows(id: p.id)
+    private func pumpEditor(id: String) -> some View {
+        if let p = state.model.pumps.first(where: { $0.id == id }) {
+            idRow(label: "Pump ID", currentID: p.id, isNode: false)
+            readOnlyRow("Start Node", value: p.startNode)
+            readOnlyRow("End Node", value: p.endNode)
+            reverseLinkRow()
+            textRow("Description", value: p.description) { v in mutatePump(id) { $0.description = v } }
+            textRow("Tag", value: p.tag) { v in mutatePump(id) { $0.tag = v } }
+            textRow("Pump Curve", value: p.pumpCurve) { v in mutatePump(id) { $0.pumpCurve = v } }
+            doubleRow("Power", value: p.power ?? 0) { v in mutatePump(id) { $0.power = v == 0 ? nil : v } }
+            doubleRow("Speed", value: p.speed ?? 1.0) { v in mutatePump(id) { $0.speed = v == 1.0 ? nil : v } }
+            textRow("Pattern", value: p.speedPattern) { v in mutatePump(id) { $0.speedPattern = v } }
+            textRow("Initial Status", value: p.initialStatus) { v in mutatePump(id) { $0.initialStatus = v } }
+            textRow("Efficiency Curve", value: p.efficiencyCurve) { v in mutatePump(id) { $0.efficiencyCurve = v } }
+            linkComputedRows(id: p.id)
+        }
     }
 
     @ViewBuilder
-    private func valveEditor(index i: Int) -> some View {
-        let v = state.model.valves[i]
-        idRow(label: "Valve ID", currentID: v.id, isNode: false)
-        readOnlyRow("Start Node", value: v.startNode)
-        readOnlyRow("End Node", value: v.endNode)
-        reverseLinkRow()
-        textRow("Description", value: v.description) { val in state.mutateModel { $0.valves[i].description = val } }
-        textRow("Tag", value: v.tag) { val in state.mutateModel { $0.valves[i].tag = val } }
-        doubleRow("Diameter (\(units.diameterLabel))", value: v.diameter) { val in state.mutateModel { $0.valves[i].diameter = val } }
-        pickerRow("Type", selection: Binding(
-            get: { state.model.valves[i].valveType },
-            set: { val in state.mutateModel { $0.valves[i].valveType = val } }
-        ))
-        textRow("Setting", value: v.setting) { val in state.mutateModel { $0.valves[i].setting = val } }
-        doubleRow("Loss Coeff.", value: v.minorLoss) { val in state.mutateModel { $0.valves[i].minorLoss = val } }
-        pickerRow("Fixed Status", selection: Binding(
-            get: { state.model.valves[i].fixedStatus },
-            set: { val in state.mutateModel { $0.valves[i].fixedStatus = val } }
-        ))
-        linkComputedRows(id: v.id)
+    private func valveEditor(id: String) -> some View {
+        if let v = state.model.valves.first(where: { $0.id == id }) {
+            idRow(label: "Valve ID", currentID: v.id, isNode: false)
+            readOnlyRow("Start Node", value: v.startNode)
+            readOnlyRow("End Node", value: v.endNode)
+            reverseLinkRow()
+            textRow("Description", value: v.description) { val in mutateValve(id) { $0.description = val } }
+            textRow("Tag", value: v.tag) { val in mutateValve(id) { $0.tag = val } }
+            doubleRow("Diameter (\(units.diameterLabel))", value: v.diameter) { val in mutateValve(id) { $0.diameter = val } }
+            pickerRow("Type", selection: Binding(
+                get: { state.model.valves.first(where: { $0.id == id })?.valveType ?? .prv },
+                set: { val in mutateValve(id) { $0.valveType = val } }
+            ))
+            textRow("Setting", value: v.setting) { val in mutateValve(id) { $0.setting = val } }
+            doubleRow("Loss Coeff.", value: v.minorLoss) { val in mutateValve(id) { $0.minorLoss = val } }
+            pickerRow("Fixed Status", selection: Binding(
+                get: { state.model.valves.first(where: { $0.id == id })?.fixedStatus ?? .none },
+                set: { val in mutateValve(id) { $0.fixedStatus = val } }
+            ))
+            linkComputedRows(id: v.id)
+        }
     }
 
     @ViewBuilder
-    private func labelEditor(index i: Int) -> some View {
-        let l = state.model.labels[i]
-        textRow("Text", value: l.text) { v in state.mutateModel { $0.labels[i].text = v } }
-        doubleRow("X-Coordinate", value: l.x) { v in state.mutateModel { $0.labels[i].x = v } }
-        doubleRow("Y-Coordinate", value: l.y) { v in state.mutateModel { $0.labels[i].y = v } }
-        textRow("Anchor Node", value: l.anchorNode) { v in state.mutateModel { $0.labels[i].anchorNode = v } }
+    private func labelEditor(id: UUID) -> some View {
+        if let l = state.model.labels.first(where: { $0.id == id }) {
+            textRow("Text", value: l.text) { v in mutateLabel(id) { $0.text = v } }
+            doubleRow("X-Coordinate", value: l.x) { v in mutateLabel(id) { $0.x = v } }
+            doubleRow("Y-Coordinate", value: l.y) { v in mutateLabel(id) { $0.y = v } }
+            textRow("Anchor Node", value: l.anchorNode) { v in mutateLabel(id) { $0.anchorNode = v } }
+        }
     }
 
     // MARK: - Computed Output Rows (Classic Yellow/Tinted Read-Only Rows)

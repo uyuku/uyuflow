@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Flow & Topology Tracing (epanet-js inspired, EPANET + SWMM)
+// MARK: - Flow & Topology Tracing (EPANET + SWMM)
 
 public enum TraceDirection: String, CaseIterable, Identifiable, Sendable {
     case upstream = "Upstream"

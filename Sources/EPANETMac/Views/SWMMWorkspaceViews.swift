@@ -1270,40 +1270,40 @@ struct SWMMBrowserAndInspectorView: View {
                             }
                         }
                         Divider()
-                        if sel.kind == .junction, let i = state.swmmModel.junctions.firstIndex(where: { $0.id == sel.id }) {
-                            swmmNum("X-Coord", value: $state.swmmModel.junctions[i].x)
-                            swmmNum("Y-Coord", value: $state.swmmModel.junctions[i].y)
-                            swmmNum("Invert Elev", value: $state.swmmModel.junctions[i].invertElev)
-                            swmmNum("Max Depth", value: $state.swmmModel.junctions[i].maxDepth)
-                            swmmNum("Init Depth", value: $state.swmmModel.junctions[i].initDepth)
-                            swmmNum("Surcharge Depth", value: $state.swmmModel.junctions[i].surchargeDepth)
-                            swmmNum("Ponded Area", value: $state.swmmModel.junctions[i].pondedArea)
-                            swmmNum("Base Inflow", value: $state.swmmModel.junctions[i].baseInflow)
-                        } else if sel.kind == .outfall, let i = state.swmmModel.outfalls.firstIndex(where: { $0.id == sel.id }) {
-                            swmmNum("X-Coord", value: $state.swmmModel.outfalls[i].x)
-                            swmmNum("Y-Coord", value: $state.swmmModel.outfalls[i].y)
-                            swmmNum("Invert Elev", value: $state.swmmModel.outfalls[i].invertElev)
-                            Picker("Outfall Type", selection: $state.swmmModel.outfalls[i].outfallType) {
+                        if sel.kind == .junction, state.swmmModel.junctions.contains(where: { $0.id == sel.id }) {
+                            swmmNum("X-Coord", value: swmmJunctionBinding(sel.id, \.x, default: 0))
+                            swmmNum("Y-Coord", value: swmmJunctionBinding(sel.id, \.y, default: 0))
+                            swmmNum("Invert Elev", value: swmmJunctionBinding(sel.id, \.invertElev, default: 0))
+                            swmmNum("Max Depth", value: swmmJunctionBinding(sel.id, \.maxDepth, default: 0))
+                            swmmNum("Init Depth", value: swmmJunctionBinding(sel.id, \.initDepth, default: 0))
+                            swmmNum("Surcharge Depth", value: swmmJunctionBinding(sel.id, \.surchargeDepth, default: 0))
+                            swmmNum("Ponded Area", value: swmmJunctionBinding(sel.id, \.pondedArea, default: 0))
+                            swmmNum("Base Inflow", value: swmmJunctionBinding(sel.id, \.baseInflow, default: 0))
+                        } else if sel.kind == .outfall, let outfall = state.swmmModel.outfalls.first(where: { $0.id == sel.id }) {
+                            swmmNum("X-Coord", value: swmmOutfallBinding(sel.id, \.x, default: 0))
+                            swmmNum("Y-Coord", value: swmmOutfallBinding(sel.id, \.y, default: 0))
+                            swmmNum("Invert Elev", value: swmmOutfallBinding(sel.id, \.invertElev, default: 0))
+                            Picker("Outfall Type", selection: swmmOutfallBinding(sel.id, \.outfallType, default: .free)) {
                                 ForEach(SWMMOutfallType.allCases) { t in Text(t.rawValue).tag(t) }
                             }
-                            if state.swmmModel.outfalls[i].outfallType == .fixed {
-                                swmmNum("Fixed Stage", value: $state.swmmModel.outfalls[i].fixedStage)
+                            if outfall.outfallType == .fixed {
+                                swmmNum("Fixed Stage", value: swmmOutfallBinding(sel.id, \.fixedStage, default: 0))
                             }
-                            Toggle("Tide Gate", isOn: $state.swmmModel.outfalls[i].gated).controlSize(.small)
-                        } else if sel.kind == .storage, let i = state.swmmModel.storages.firstIndex(where: { $0.id == sel.id }) {
-                            swmmNum("X-Coord", value: $state.swmmModel.storages[i].x)
-                            swmmNum("Y-Coord", value: $state.swmmModel.storages[i].y)
-                            swmmNum("Invert Elev", value: $state.swmmModel.storages[i].invertElev)
-                            swmmNum("Max Depth", value: $state.swmmModel.storages[i].maxDepth)
-                            swmmNum("Init Depth", value: $state.swmmModel.storages[i].initDepth)
-                            swmmNum("Area Coeff A", value: $state.swmmModel.storages[i].coeffA)
-                            swmmNum("Exponent B", value: $state.swmmModel.storages[i].expB)
-                            swmmNum("Constant C", value: $state.swmmModel.storages[i].constC)
-                        } else if sel.kind == .conduit, let i = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
-                            swmmRead("From Node", state.swmmModel.conduits[i].fromNode)
-                            swmmRead("To Node", state.swmmModel.conduits[i].toNode)
-                            swmmNum("Length", value: $state.swmmModel.conduits[i].length)
-                            swmmNum("Manning n", value: $state.swmmModel.conduits[i].roughness)
+                            Toggle("Tide Gate", isOn: swmmOutfallBinding(sel.id, \.gated, default: false)).controlSize(.small)
+                        } else if sel.kind == .storage, state.swmmModel.storages.contains(where: { $0.id == sel.id }) {
+                            swmmNum("X-Coord", value: swmmStorageBinding(sel.id, \.x, default: 0))
+                            swmmNum("Y-Coord", value: swmmStorageBinding(sel.id, \.y, default: 0))
+                            swmmNum("Invert Elev", value: swmmStorageBinding(sel.id, \.invertElev, default: 0))
+                            swmmNum("Max Depth", value: swmmStorageBinding(sel.id, \.maxDepth, default: 0))
+                            swmmNum("Init Depth", value: swmmStorageBinding(sel.id, \.initDepth, default: 0))
+                            swmmNum("Area Coeff A", value: swmmStorageBinding(sel.id, \.coeffA, default: 0))
+                            swmmNum("Exponent B", value: swmmStorageBinding(sel.id, \.expB, default: 0))
+                            swmmNum("Constant C", value: swmmStorageBinding(sel.id, \.constC, default: 0))
+                        } else if sel.kind == .conduit, let conduit = state.swmmModel.conduits.first(where: { $0.id == sel.id }) {
+                            swmmRead("From Node", conduit.fromNode)
+                            swmmRead("To Node", conduit.toNode)
+                            swmmNum("Length", value: swmmConduitBinding(sel.id, \.length, default: 0))
+                            swmmNum("Manning n", value: swmmConduitBinding(sel.id, \.roughness, default: 0.013))
                             HStack {
                                 Text("Material Preset").font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
                                 Menu("Apply Manning n...") {
@@ -1319,34 +1319,34 @@ struct SWMMBrowserAndInspectorView: View {
                                 }
                                 .controlSize(.small)
                             }
-                            swmmNum("Inlet Offset", value: $state.swmmModel.conduits[i].inOffset)
-                            swmmNum("Outlet Offset", value: $state.swmmModel.conduits[i].outOffset)
-                            swmmNum("Diameter / H", value: $state.swmmModel.conduits[i].geom1)
-                            Picker("Shape", selection: $state.swmmModel.conduits[i].shape) {
+                            swmmNum("Inlet Offset", value: swmmConduitBinding(sel.id, \.inOffset, default: 0))
+                            swmmNum("Outlet Offset", value: swmmConduitBinding(sel.id, \.outOffset, default: 0))
+                            swmmNum("Diameter / H", value: swmmConduitBinding(sel.id, \.geom1, default: 0.3))
+                            Picker("Shape", selection: swmmConduitBinding(sel.id, \.shape, default: .circular)) {
                                 ForEach(SWMMConduitShape.allCases) { s in Text(s.rawValue).tag(s) }
                             }
-                        } else if sel.kind == .pump, let i = state.swmmModel.pumps.firstIndex(where: { $0.id == sel.id }) {
-                            swmmRead("From Node", state.swmmModel.pumps[i].fromNode)
-                            swmmRead("To Node", state.swmmModel.pumps[i].toNode)
-                            swmmText("Pump Curve", text: $state.swmmModel.pumps[i].curveName)
-                            swmmText("Initial Status", text: $state.swmmModel.pumps[i].initialStatus)
-                            swmmNum("Startup Depth", value: $state.swmmModel.pumps[i].startupDepth)
-                            swmmNum("Shutoff Depth", value: $state.swmmModel.pumps[i].shutoffDepth)
-                        } else if sel.kind == .orifice, let i = state.swmmModel.orifices.firstIndex(where: { $0.id == sel.id }) {
-                            swmmRead("From Node", state.swmmModel.orifices[i].fromNode)
-                            swmmRead("To Node", state.swmmModel.orifices[i].toNode)
-                            swmmText("Orifice Type", text: $state.swmmModel.orifices[i].type)
-                            swmmNum("Offset", value: $state.swmmModel.orifices[i].offset)
-                            swmmNum("Discharge Coeff", value: $state.swmmModel.orifices[i].dischargeCoeff)
-                            swmmNum("Opening Height", value: $state.swmmModel.orifices[i].geom1)
-                        } else if sel.kind == .weir, let i = state.swmmModel.weirs.firstIndex(where: { $0.id == sel.id }) {
-                            swmmRead("From Node", state.swmmModel.weirs[i].fromNode)
-                            swmmRead("To Node", state.swmmModel.weirs[i].toNode)
-                            swmmText("Weir Type", text: $state.swmmModel.weirs[i].type)
-                            swmmNum("Crest Height", value: $state.swmmModel.weirs[i].crestHeight)
-                            swmmNum("Discharge Coeff", value: $state.swmmModel.weirs[i].dischargeCoeff)
-                            swmmNum("Opening Height", value: $state.swmmModel.weirs[i].geom1)
-                            swmmNum("Weir Length", value: $state.swmmModel.weirs[i].geom2)
+                        } else if sel.kind == .pump, let pump = state.swmmModel.pumps.first(where: { $0.id == sel.id }) {
+                            swmmRead("From Node", pump.fromNode)
+                            swmmRead("To Node", pump.toNode)
+                            swmmText("Pump Curve", text: swmmPumpBinding(sel.id, \.curveName, default: ""))
+                            swmmText("Initial Status", text: swmmPumpBinding(sel.id, \.initialStatus, default: "ON"))
+                            swmmNum("Startup Depth", value: swmmPumpBinding(sel.id, \.startupDepth, default: 0))
+                            swmmNum("Shutoff Depth", value: swmmPumpBinding(sel.id, \.shutoffDepth, default: 0))
+                        } else if sel.kind == .orifice, let orifice = state.swmmModel.orifices.first(where: { $0.id == sel.id }) {
+                            swmmRead("From Node", orifice.fromNode)
+                            swmmRead("To Node", orifice.toNode)
+                            swmmText("Orifice Type", text: swmmOrificeBinding(sel.id, \.type, default: "SIDE"))
+                            swmmNum("Offset", value: swmmOrificeBinding(sel.id, \.offset, default: 0))
+                            swmmNum("Discharge Coeff", value: swmmOrificeBinding(sel.id, \.dischargeCoeff, default: 0.65))
+                            swmmNum("Opening Height", value: swmmOrificeBinding(sel.id, \.geom1, default: 0.3))
+                        } else if sel.kind == .weir, let weir = state.swmmModel.weirs.first(where: { $0.id == sel.id }) {
+                            swmmRead("From Node", weir.fromNode)
+                            swmmRead("To Node", weir.toNode)
+                            swmmText("Weir Type", text: swmmWeirBinding(sel.id, \.type, default: "TRANSVERSE"))
+                            swmmNum("Crest Height", value: swmmWeirBinding(sel.id, \.crestHeight, default: 0))
+                            swmmNum("Discharge Coeff", value: swmmWeirBinding(sel.id, \.dischargeCoeff, default: 1.84))
+                            swmmNum("Opening Height", value: swmmWeirBinding(sel.id, \.geom1, default: 0.5))
+                            swmmNum("Weir Length", value: swmmWeirBinding(sel.id, \.geom2, default: 1.0))
                         }
 
                         if let res = state.swmmResults, res.succeeded {
@@ -1423,6 +1423,85 @@ struct SWMMBrowserAndInspectorView: View {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
             Text(value).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    // MARK: - Safe ID-Based SWMM Bindings
+
+    private func swmmJunctionBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMJunction, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.junctions.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.junctions.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.junctions[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
+
+    private func swmmOutfallBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMOutfall, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.outfalls.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.outfalls.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.outfalls[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
+
+    private func swmmStorageBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMStorage, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.storages.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.storages.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.storages[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
+
+    private func swmmConduitBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMConduit, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.conduits.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.conduits[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
+
+    private func swmmPumpBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMPump, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.pumps.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.pumps.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.pumps[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
+
+    private func swmmOrificeBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMOrifice, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.orifices.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.orifices.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.orifices[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
+
+    private func swmmWeirBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMWeir, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.weirs.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.weirs.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.weirs[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
     }
 }
 
