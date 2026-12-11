@@ -7,6 +7,7 @@
     <img src="https://img.shields.io/badge/EPANET-2.3-00B4D8?style=flat-square" alt="EPANET 2.3" />
     <img src="https://img.shields.io/badge/SWMM-5.2.4-2EC4B6?style=flat-square" alt="SWMM 5.2.4" />
     <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square" alt="Swift 6" />
+    <img src="https://img.shields.io/badge/license-MIT-34C759?style=flat-square" alt="MIT License" />
   </p>
 </div>
 
@@ -21,11 +22,16 @@
 ## Highlights
 
 - **Dual Hydraulic Engines**: Switch seamlessly between **Water Supply (EPANET 2.3)** and **Sewer & Drainage (SWMM 5.2.4)** from `File → New` or automatically when opening `.inp` files.
-- **Classic Engineering UI + Native macOS**: Familiar `File`, `Edit`, `View`, `Project`, `Report`, `Window`, and `Help` menus, Standard & Map toolbars, Browser (`Data` / `Map`), Property Editor, Status Bar, native Dark Mode, and native printing (`⌘P`).
-- **Apple MapKit Underlays & Terrain Elevations**: Place nodes and pipes directly on Apple Maps (Standard, Hybrid, Satellite) with built-in geodetic CRS transforms (WGS 84, UTM 1–60 N/S, ITRF96/TUREF TM, Web Mercator, Local Anchor) and automatic ground elevation lookup via Open-Meteo Copernicus 90m DEM.
-- **KML / KMZ Import & Export**: Import Google Earth `.kml`/`.kmz` placemarks and paths directly into EPANET or SWMM with automatic endpoint snapping and terrain elevation scaling, or export color-coded `.kml`/`.kmz`, GeoJSON, CSV, and reproducible WNTR `.py` scripts.
-- **Resilience & Pipe Criticality (WNTR-Style)**: Multi-core Pressure-Driven Analysis (PDA) pipe-break sweep, Todini resilience index, and Water Service Availability (WSA) diagnostics.
-- **Charts & Reports**: Interactive Time Series, Profile Plots, System Flow Balance, Energy Reports, and searchable/sortable Result Tables powered by **Swift Charts**.
+- **Auto-Build Network from Map Area (`⇧⌘M`)**: Select any Rectangle, Circle, or Polygon on Apple Maps to extract OpenStreetMap roads and building footprints, populate Copernicus 90m DEM elevations, and generate a ready-to-simulate EPANET or SWMM network.
+- **Native Apple Maps Underlays**: Render pipes, conduits, junctions, tanks, pumps, valves, and flow results directly on Apple Maps (Standard, Hybrid, Satellite) with built-in geodetic CRS transforms (WGS 84, UTM 1–60 N/S, ITRF96/TUREF TM, Web Mercator, Local Anchor).
+- **AutoCAD DXF R2000 & BOQ Export**: Export layered AutoCAD `.dxf` drawings with UTM coordinate grid frames, title block, scale bar, classified OSM buildings, perpendicular service laterals, hydrants, isolation valves, and Bill of Quantities (BOQ).
+- **KML / KMZ & GIS Import/Export**: Import Google Earth `.kml`/`.kmz` placemarks and paths with automatic endpoint snapping and terrain elevation scaling, or export color-coded `.kml`/`.kmz`, GeoJSON, CSV, and WNTR `.py` scripts for both EPANET and SWMM.
+- **Engineering Diagnostics & Tracing**:
+  - **Network Review (`⇧⌘K`)**: Checks orphan nodes, unsupplied or no-outfall subnetworks, self-loops, parallel links, crossing links, adverse slopes, and SWMM minimum slope/cover rules.
+  - **Fire-Flow Compliance Checker**: Evaluates hydrant/junction residual pressures and velocity limits under fire demand scenarios.
+  - **Flow & Topology Tracing**: Upstream, downstream, and connected-zone tracing on both canvases.
+  - **Resilience & Pipe Criticality**: Multi-core PDA pipe-break sweep, Todini resilience index, and Water Service Availability (WSA).
+- **Charts, Profiles & Reports**: Interactive Time Series, Dijkstra Shortest-Path HGL Profiles, System Flow Balance, Energy Reports, Status Reports (`⌘F` searchable), and universal CSV/PNG/PDF exports powered by **Swift Charts**.
 
 ---
 
@@ -42,7 +48,7 @@
 Requires macOS 14+ with Command Line Tools (`Swift 6+`). Full Xcode is not required.
 
 ```bash
-# Run the 65-check verification suite (EPANET 2.3, SWMM 5.2.4, CRS, KML/KMZ)
+# Run the 162-check verification suite (EPANET 2.3, SWMM 5.2.4, CRS, KML/KMZ, OSM, DXF, Fire-Flow)
 swift run -c release EPANETSelfTest
 
 # Build and install /Applications/uyuflow.app (and dist/uyuflow.app)
