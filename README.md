@@ -56,5 +56,6 @@ swift run -c release EPANETSelfTest
 
 ## Licenses & Upstream Engines
 
+- **uyuflow** (`Sources/EPANETCore`, `Sources/EPANETMac`): MIT License — Necdet Omer BARUT.
 - **OWA-EPANET 2.3** (`Sources/CEPANET`): MIT License — Open Water Analytics (`OpenWaterAnalytics/EPANET`).
 - **OWA-SWMM 5.2.4** (`Sources/CSWMM`): Public Domain / CC0 — U.S. EPA & Open Water Analytics (`OpenWaterAnalytics/Stormwater-Management-Model`).
