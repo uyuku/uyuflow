@@ -398,6 +398,147 @@ public struct KMLExporter: Sendable {
         try zipData.write(to: url, options: .atomic)
     }
 
+    // MARK: - SWMM 5.2 KML / KMZ Export
+
+    public func generateSWMMKML(
+        model: SWMMModel,
+        results: SWMMSimulationResults?,
+        crs: CRSDefinition,
+        documentName: String = "SWMM Network",
+        nodeParameter: SWMMNodeParameter = .depth,
+        linkParameter: SWMMLinkParameter = .capacity,
+        periodIndex: Int = 0,
+        includeLabels: Bool = true,
+        pipeWidth: Double = 3.5
+    ) -> String {
+        let transform = CoordinateTransform(crs: crs)
+        let u = model.options.flowUnits
+        let period = min(max(0, periodIndex), max(0, (results?.periodCount ?? 1) - 1))
+        let nRange = results?.nodeRange(parameter: nodeParameter, period: period) ?? (0, 1)
+        let lRange = results?.linkRange(parameter: linkParameter, period: period) ?? (0, 1)
+
+        var xml: [String] = []
+        xml.append(#"<?xml version="1.0" encoding="UTF-8"?>"#)
+        xml.append(#"<kml xmlns="http://www.opengis.net/kml/2.2">"#)
+        xml.append("  <Document>")
+        xml.append("    <name>\(escapeXML(documentName))</name>")
+        let timeNote = results.map { "Simulated Period: \($0.formattedTime(at: period))" } ?? "Design Model (Not Simulated)"
+        xml.append("    <description>\(escapeXML("Exported from uyuflow (SWMM 5.2) • CRS: \(crs.displayName) • \(timeNote)"))</description>")
+
+        for (i, color) in RGBColor.epanetRamp.enumerated() {
+            xml.append("""
+                <Style id="swmm_node_\(i)">
+                  <IconStyle>
+                    <color>\(color.kmlHex)</color>
+                    <scale>0.65</scale>
+                    <Icon><href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon>
+                  </IconStyle>
+                  <LabelStyle><scale>\(includeLabels ? "0.7" : "0.0")</scale></LabelStyle>
+                </Style>
+                <Style id="swmm_link_\(i)">
+                  <LineStyle>
+                    <color>\(color.kmlHex)</color>
+                    <width>\(String(format: "%.1f", pipeWidth))</width>
+                  </LineStyle>
+                </Style>
+            """)
+        }
+        xml.append("""
+            <Style id="swmm_outfall"><IconStyle><color>ff0088ff</color><scale>0.9</scale><Icon><href>http://maps.google.com/mapfiles/kml/shapes/triangle.png</href></Icon></IconStyle></Style>
+            <Style id="swmm_storage"><IconStyle><color>ffcc5533</color><scale>0.9</scale><Icon><href>http://maps.google.com/mapfiles/kml/shapes/square.png</href></Icon></IconStyle></Style>
+            <Style id="swmm_default_node"><IconStyle><color>ffaa9900</color><scale>0.65</scale><Icon><href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle></Style>
+            <Style id="swmm_default_link"><LineStyle><color>ffaa9900</color><width>\(String(format: "%.1f", pipeWidth))</width></LineStyle></Style>
+        """)
+
+        func bandIndex(_ v: Double?, range: (min: Double, max: Double)) -> Int? {
+            guard let v, v.isFinite else { return nil }
+            let span = range.max - range.min
+            let t = span > 1e-12 ? max(0.0, min(1.0, (v - range.min) / span)) : 0.5
+            return min(RGBColor.epanetRamp.count - 1, Int(t * Double(RGBColor.epanetRamp.count)))
+        }
+
+        if !model.junctions.isEmpty {
+            xml.append("    <Folder><name>Manholes (\(model.junctions.count))</name>")
+            for j in model.junctions {
+                let geo = transform.toWGS84(Point2D(x: j.x, y: j.y))
+                let v = results?.nodeValue(id: j.id, parameter: nodeParameter, period: period)
+                let styleID = bandIndex(v, range: nRange).map { "swmm_node_\($0)" } ?? "swmm_default_node"
+                var rows: [(String, String)] = [
+                    ("Invert Elev", "\(fmt(j.invertElev)) \(u.lengthLabel)"),
+                    ("Max Depth", "\(fmt(j.maxDepth)) \(u.lengthLabel)"),
+                    ("Base Inflow", "\(fmt(j.baseInflow)) \(u.flowLabel)")
+                ]
+                if let r = results, r.succeeded {
+                    rows.append(("Depth", "\(fmt(r.nodeValue(id: j.id, parameter: .depth, period: period) ?? 0)) \(u.lengthLabel)"))
+                    rows.append(("Head (HGL)", "\(fmt(r.nodeValue(id: j.id, parameter: .head, period: period) ?? 0)) \(u.lengthLabel)"))
+                    rows.append(("Flooding", "\(fmt(r.nodeValue(id: j.id, parameter: .flooding, period: period) ?? 0)) \(u.flowLabel)"))
+                }
+                xml.append(pointPlacemark(name: j.id, styleURL: "#\(styleID)", coord: geo, altitude: 0, extrude: false, descriptionHTML: htmlTable(title: "Manhole \(j.id)", subtitle: "", rows: rows), timestamp: nil))
+            }
+            xml.append("    </Folder>")
+        }
+
+        if !model.outfalls.isEmpty {
+            xml.append("    <Folder><name>Outfalls (\(model.outfalls.count))</name>")
+            for o in model.outfalls {
+                let geo = transform.toWGS84(Point2D(x: o.x, y: o.y))
+                let rows: [(String, String)] = [("Invert Elev", "\(fmt(o.invertElev)) \(u.lengthLabel)"), ("Type", o.outfallType.rawValue)]
+                xml.append(pointPlacemark(name: o.id, styleURL: "#swmm_outfall", coord: geo, altitude: 0, extrude: false, descriptionHTML: htmlTable(title: "Outfall \(o.id)", subtitle: "", rows: rows), timestamp: nil))
+            }
+            xml.append("    </Folder>")
+        }
+
+        if !model.storages.isEmpty {
+            xml.append("    <Folder><name>Storage Units (\(model.storages.count))</name>")
+            for s in model.storages {
+                let geo = transform.toWGS84(Point2D(x: s.x, y: s.y))
+                let rows: [(String, String)] = [("Invert Elev", "\(fmt(s.invertElev)) \(u.lengthLabel)"), ("Max Depth", "\(fmt(s.maxDepth)) \(u.lengthLabel)")]
+                xml.append(pointPlacemark(name: s.id, styleURL: "#swmm_storage", coord: geo, altitude: 0, extrude: false, descriptionHTML: htmlTable(title: "Storage \(s.id)", subtitle: "", rows: rows), timestamp: nil))
+            }
+            xml.append("    </Folder>")
+        }
+
+        if !model.conduits.isEmpty {
+            xml.append("    <Folder><name>Conduits (\(model.conduits.count))</name>")
+            for c in model.conduits {
+                let pts = model.polyline(for: c.id).map { transform.toWGS84($0) }
+                guard pts.count >= 2 else { continue }
+                let rawV = results?.linkValue(id: c.id, parameter: linkParameter, period: period)
+                let v = rawV.map { linkParameter == .flow ? abs($0) : $0 }
+                let styleID = bandIndex(v, range: lRange).map { "swmm_link_\($0)" } ?? "swmm_default_link"
+                var rows: [(String, String)] = [
+                    ("From → To", "\(c.fromNode) → \(c.toNode)"),
+                    ("Length", "\(fmt(c.length)) \(u.lengthLabel)"),
+                    ("Shape / Geom1", "\(c.shape.rawValue) (\(fmt(c.geom1)) \(u.lengthLabel))"),
+                    ("Manning n", String(format: "%.4f", c.roughness))
+                ]
+                if let r = results, r.succeeded {
+                    rows.append(("Flow", "\(fmt(r.linkValue(id: c.id, parameter: .flow, period: period) ?? 0)) \(u.flowLabel)"))
+                    rows.append(("Velocity", "\(fmt(r.linkValue(id: c.id, parameter: .velocity, period: period) ?? 0)) \(u.velocityLabel)"))
+                    rows.append(("Fullness (d/D)", String(format: "%.2f", r.linkValue(id: c.id, parameter: .capacity, period: period) ?? 0)))
+                }
+                xml.append(linePlacemark(name: c.id, styleURL: "#\(styleID)", coords: pts, descriptionHTML: htmlTable(title: "Conduit \(c.id)", subtitle: "", rows: rows), timestamp: nil))
+            }
+            xml.append("    </Folder>")
+        }
+
+        xml.append("  </Document>")
+        xml.append("</kml>")
+        return xml.joined(separator: "\n") + "\n"
+    }
+
+    public func exportSWMMKML(model: SWMMModel, results: SWMMSimulationResults?, crs: CRSDefinition, documentName: String, nodeParameter: SWMMNodeParameter, linkParameter: SWMMLinkParameter, periodIndex: Int, includeLabels: Bool, to url: URL) throws {
+        let kml = generateSWMMKML(model: model, results: results, crs: crs, documentName: documentName, nodeParameter: nodeParameter, linkParameter: linkParameter, periodIndex: periodIndex, includeLabels: includeLabels)
+        try kml.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    public func exportSWMMKMZ(model: SWMMModel, results: SWMMSimulationResults?, crs: CRSDefinition, documentName: String, nodeParameter: SWMMNodeParameter, linkParameter: SWMMLinkParameter, periodIndex: Int, includeLabels: Bool, to url: URL) throws {
+        let kml = generateSWMMKML(model: model, results: results, crs: crs, documentName: documentName, nodeParameter: nodeParameter, linkParameter: linkParameter, periodIndex: periodIndex, includeLabels: includeLabels)
+        guard let kmlData = kml.data(using: .utf8) else { return }
+        let zipData = MinimalZipBuilder.buildSingleFileZip(filename: "doc.kml", data: kmlData)
+        try zipData.write(to: url, options: .atomic)
+    }
+
     // MARK: - Helpers
 
     private func nodeStyleID(id: String, model: NetworkModel, results: SimulationResults?, param: NodeParameter, period: Int, range: (min: Double, max: Double)) -> String {
@@ -621,6 +762,46 @@ public struct GeoJSONExporter: Sendable {
                 "geometry": ["type": "LineString", "coordinates": pts],
                 "properties": props
             ])
+        }
+
+        let fc: [String: Any] = ["type": "FeatureCollection", "features": features]
+        return try JSONSerialization.data(withJSONObject: fc, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    public func generateSWMMGeoJSON(model: SWMMModel, results: SWMMSimulationResults?, crs: CRSDefinition, period: Int) throws -> Data {
+        let transform = CoordinateTransform(crs: crs)
+        var features: [[String: Any]] = []
+
+        for j in model.junctions {
+            let g = transform.toWGS84(Point2D(x: j.x, y: j.y))
+            var props: [String: Any] = ["id": j.id, "type": "Manhole", "invertElev": j.invertElev, "maxDepth": j.maxDepth, "baseInflow": j.baseInflow]
+            if let r = results, r.succeeded {
+                props["depth"] = r.nodeValue(id: j.id, parameter: .depth, period: period) ?? 0
+                props["head"] = r.nodeValue(id: j.id, parameter: .head, period: period) ?? 0
+                props["inflow"] = r.nodeValue(id: j.id, parameter: .inflow, period: period) ?? 0
+                props["flooding"] = r.nodeValue(id: j.id, parameter: .flooding, period: period) ?? 0
+            }
+            features.append(["type": "Feature", "geometry": ["type": "Point", "coordinates": [g.longitude, g.latitude]], "properties": props])
+        }
+        for o in model.outfalls {
+            let g = transform.toWGS84(Point2D(x: o.x, y: o.y))
+            features.append(["type": "Feature", "geometry": ["type": "Point", "coordinates": [g.longitude, g.latitude]], "properties": ["id": o.id, "type": "Outfall", "invertElev": o.invertElev, "outfallType": o.outfallType.rawValue]])
+        }
+        for s in model.storages {
+            let g = transform.toWGS84(Point2D(x: s.x, y: s.y))
+            features.append(["type": "Feature", "geometry": ["type": "Point", "coordinates": [g.longitude, g.latitude]], "properties": ["id": s.id, "type": "Storage", "invertElev": s.invertElev, "maxDepth": s.maxDepth]])
+        }
+        for c in model.conduits {
+            let pts = model.polyline(for: c.id).map { transform.toWGS84($0) }.map { [$0.longitude, $0.latitude] }
+            guard pts.count >= 2 else { continue }
+            var props: [String: Any] = ["id": c.id, "type": "Conduit", "length": c.length, "roughness": c.roughness, "shape": c.shape.rawValue, "geom1": c.geom1]
+            if let r = results, r.succeeded {
+                props["flow"] = r.linkValue(id: c.id, parameter: .flow, period: period) ?? 0
+                props["velocity"] = r.linkValue(id: c.id, parameter: .velocity, period: period) ?? 0
+                props["depth"] = r.linkValue(id: c.id, parameter: .depth, period: period) ?? 0
+                props["capacity"] = r.linkValue(id: c.id, parameter: .capacity, period: period) ?? 0
+            }
+            features.append(["type": "Feature", "geometry": ["type": "LineString", "coordinates": pts], "properties": props])
         }
 
         let fc: [String: Any] = ["type": "FeatureCollection", "features": features]

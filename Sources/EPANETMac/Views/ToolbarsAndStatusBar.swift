@@ -1,7 +1,7 @@
 import SwiftUI
 import EPANETCore
 
-/// Exact classic EPANET 2.2 Standard Toolbar + Map Toolbar (native macOS styling).
+/// Exact classic EPANET 2.2 Standard Toolbar + Map Toolbar (native macOS styling), supporting EPANET 2.3 and SWMM 5.2.4.
 struct EPANETToolbarsView: View {
     @ObservedObject var state: AppState
 
@@ -19,7 +19,7 @@ struct EPANETToolbarsView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    // Standard Toolbar: New, Open, Save, Print | Copy, Delete | Find, Run Analysis, Query, Graph, Table, Options | Export KML
+    // Standard Toolbar: New, Open, Save, Print | Copy, Delete, Reverse | Find, Review, Run Analysis, Trace, Query, Graph, Table, Status, Options | KML, Resilience
     private var standardToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
@@ -31,12 +31,32 @@ struct EPANETToolbarsView: View {
                 Divider().frame(height: 18).padding(.horizontal, 4)
 
                 toolbarBtn("doc.on.doc", help: "Copy Map to Clipboard") { state.copyMapToClipboard() }
+                toolbarBtn("arrow.left.arrow.right", help: "Reverse Selected Link Direction") { state.reverseSelectedLink() }
+                    .disabled(state.selectedLinkID == nil)
                 toolbarBtn("trash", help: "Delete Selected Element (⌘⌫)") { state.deleteSelected() }
-                    .disabled(state.selectedElement == nil && state.regionSelectedNodes.isEmpty && state.regionSelectedLinks.isEmpty)
+                    .disabled(!state.hasSelection)
 
                 Divider().frame(height: 18).padding(.horizontal, 4)
 
                 toolbarBtn("magnifyingglass", help: "Find Node or Link (⌘F)") { state.activeSheet = .find }
+
+                // Network Review & Pre-Simulation Checks
+                Button {
+                    _ = state.runNetworkReview()
+                    state.activeSheet = .networkReview
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.shield")
+                            .foregroundStyle(.indigo)
+                        Text("Review")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Network Review & Pre-Simulation Diagnostics (⇧⌘K)")
 
                 // Classic EPANET Lightning Bolt — Run Analysis!
                 Button {
@@ -57,10 +77,36 @@ struct EPANETToolbarsView: View {
                     .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
-                .help("Run Hydraulic & Water Quality Analysis (⌘R)")
+                .help("Run Hydraulic Simulation (⌘R)")
+
+                // Flow & Topology Trace Menu
+                Menu {
+                    Button("Trace Upstream from Selection") { state.runTrace(direction: .upstream) }
+                        .disabled(!state.hasSelection)
+                    Button("Trace Downstream from Selection") { state.runTrace(direction: .downstream) }
+                        .disabled(!state.hasSelection)
+                    Button("Trace Connected Zone") { state.runTrace(direction: .connected) }
+                        .disabled(!state.hasSelection)
+                    Divider()
+                    Button("Clear Trace Highlight") { state.clearTrace() }
+                        .disabled(state.activeTrace == nil)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
+                            .foregroundStyle(state.activeTrace != nil ? .cyan : .secondary)
+                        Text("Trace")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background((state.activeTrace != nil ? Color.cyan : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Trace Upstream / Downstream Flow or Connected Subnetwork")
 
                 toolbarBtn("questionmark.diamond", help: "Query Map") { state.activeSheet = .query }
-                toolbarBtn("chart.xyaxis.line", help: "Graph Report") { state.activeSheet = .graphDialog }
+                toolbarBtn("chart.xyaxis.line", help: "Graph & HGL Profile Report") { state.activeSheet = .graphDialog }
                 toolbarBtn("tablecells", help: "Table Report") { state.activeSheet = .tableDialog }
                 toolbarBtn("doc.text", help: "Status Report") { state.activeSheet = .statusReport }
                 toolbarBtn("slider.horizontal.3", help: "Map Display Options") { state.activeSheet = .mapDisplayOptions }
@@ -70,6 +116,8 @@ struct EPANETToolbarsView: View {
                 Menu {
                     Button("Import KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
                     Button("Export KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
+                    Divider()
+                    Button("Export GeoJSON...") { state.exportGeoJSONPanel() }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "globe.europe.africa.fill")
@@ -83,23 +131,25 @@ struct EPANETToolbarsView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help("Import or Export Google Earth KML / KMZ")
+                .help("Import or Export Google Earth KML / KMZ & GeoJSON")
 
-                Button {
-                    state.activeSheet = .resilienceAnalyzer
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .foregroundStyle(.teal)
-                        Text("Resilience")
-                            .font(.system(size: 11, weight: .medium))
+                if state.engineMode == .epanet {
+                    Button {
+                        state.activeSheet = .resilienceAnalyzer
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .foregroundStyle(.teal)
+                            Text("Resilience")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Color.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                    .buttonStyle(.plain)
+                    .help("WNTR-Style Pipe Criticality & Resilience Analysis")
                 }
-                .buttonStyle(.plain)
-                .help("WNTR-Style Pipe Criticality & Resilience Analysis")
 
                 Spacer(minLength: 8)
             }
@@ -108,7 +158,7 @@ struct EPANETToolbarsView: View {
         }
     }
 
-    // Map Toolbar: Select Object, Select Vertex, Select Region, Pan, Zoom In, Zoom Out, Full Extent | Add Junction, Reservoir, Tank, Pipe, Pump, Valve, Label
+    // Map Toolbar: Select Object, Select Vertex, Select Region, Pan, Zoom In, Zoom Out, Full Extent | Add Nodes & Links
     private var mapToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 3) {
@@ -131,7 +181,9 @@ struct EPANETToolbarsView: View {
                 toolToggle(.addPipe, tint: .primary)
                 toolToggle(.addPump, tint: .orange)
                 toolToggle(.addValve, tint: .purple)
-                toolToggle(.addLabel, tint: .secondary)
+                if state.engineMode == .epanet {
+                    toolToggle(.addLabel, tint: .secondary)
+                }
 
                 Divider().frame(height: 18).padding(.horizontal, 4)
 
@@ -163,13 +215,13 @@ struct EPANETToolbarsView: View {
                         }
                     }
                     .controlSize(.small)
-                    .disabled(state.isFetchingElevations || state.model.allNodeIDs.isEmpty)
+                    .disabled(state.isFetchingElevations || !state.hasAnyNodes)
                     .help("Fetch terrain elevations for all nodes from Open-Meteo Copernicus DEM")
                 }
 
-                if state.pendingLinkStartNode != nil {
+                if let startNode = state.pendingLinkStartNode {
                     HStack(spacing: 4) {
-                        Text("Drawing \(state.activeTool.rawValue.replacingOccurrences(of: "Add ", with: "")) from \(state.pendingLinkStartNode!) — Click end node (Esc to cancel)")
+                        Text("Drawing \(toolDisplayName(state.activeTool).replacingOccurrences(of: "Add ", with: "")) from \(startNode) — Click end node (Esc to cancel)")
                             .font(.caption)
                             .foregroundStyle(.orange)
                         Button("Cancel") {
@@ -186,6 +238,21 @@ struct EPANETToolbarsView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
         }
+    }
+
+    private func toolDisplayName(_ tool: MapTool) -> String {
+        if state.engineMode == .swmm {
+            switch tool {
+            case .addJunction: return "Add Manhole"
+            case .addReservoir: return "Add Outfall"
+            case .addTank: return "Add Storage Unit"
+            case .addPipe: return "Add Conduit"
+            case .addPump: return "Add Pump"
+            case .addValve: return "Add Orifice"
+            default: return tool.rawValue
+            }
+        }
+        return tool.rawValue
     }
 
     private func toolbarBtn(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
@@ -215,7 +282,7 @@ struct EPANETToolbarsView: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(tool.rawValue)
+        .help(toolDisplayName(tool))
     }
 }
 
@@ -232,7 +299,7 @@ struct EPANETStatusBarView: View {
                     .font(.system(size: 11))
             }
             .buttonStyle(.plain)
-            .help("Toggle automatic pipe length computation from coordinates")
+            .help("Toggle automatic pipe/conduit length computation from coordinates")
 
             Divider().frame(height: 12)
 
@@ -268,6 +335,17 @@ struct EPANETStatusBarView: View {
                     .lineLimit(1)
             }
 
+            if let trace = state.activeTrace {
+                Divider().frame(height: 12)
+                HStack(spacing: 4) {
+                    Text("\(trace.direction.rawValue): \(trace.nodeIDs.count)N / \(trace.linkIDs.count)L")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                    Button("Clear") { state.clearTrace() }
+                        .controlSize(.mini)
+                }
+            }
+
             if state.mapQuery.isActive {
                 Divider().frame(height: 12)
                 let m = state.queryMatchingIDs()
@@ -293,6 +371,12 @@ struct EPANETStatusBarView: View {
     }
 
     private var runStatusIcon: String {
+        if state.engineMode == .swmm {
+            guard let sres = state.swmmResults else { return "drop" }
+            if !sres.succeeded { return "xmark.octagon.fill" }
+            if abs(sres.flowRoutingErrorPct) > 5.0 { return "exclamationmark.triangle.fill" }
+            return "drop.fill"
+        }
         guard let res = state.results else { return "drop" }
         if !res.succeeded { return "xmark.octagon.fill" }
         if !res.warnings.isEmpty { return "exclamationmark.triangle.fill" }
@@ -300,6 +384,12 @@ struct EPANETStatusBarView: View {
     }
 
     private var runStatusColor: Color {
+        if state.engineMode == .swmm {
+            guard let sres = state.swmmResults else { return .secondary }
+            if !sres.succeeded { return .red }
+            if abs(sres.flowRoutingErrorPct) > 5.0 { return .orange }
+            return .teal
+        }
         guard let res = state.results else { return .secondary }
         if !res.succeeded { return .red }
         if !res.warnings.isEmpty { return .orange }

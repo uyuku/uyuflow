@@ -99,14 +99,14 @@ struct EPANETMacApp: App {
                     .keyboardShortcut("p", modifiers: .command)
             }
 
-            // 2. EDIT MENU (Exact EPANET 2.2 Order)
+            // 2. EDIT MENU (Exact EPANET 2.2 Order + Reverse Link)
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { state.undo() }
                     .keyboardShortcut("z", modifiers: .command)
-                    .disabled(state.undoStack.isEmpty)
+                    .disabled(!state.canUndo)
                 Button("Redo") { state.redo() }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(state.redoStack.isEmpty)
+                    .disabled(!state.canRedo)
             }
             CommandGroup(replacing: .pasteboard) {
                 Button("Copy To Clipboard (Map)") { state.copyMapToClipboard() }
@@ -118,9 +118,12 @@ struct EPANETMacApp: App {
                 Button("Select All") { state.selectAll() }
                     .keyboardShortcut("a", modifiers: .command)
                 Button("Group Edit...") { state.activeSheet = .groupEdit }
+                Button("Reverse Link Direction") { state.reverseSelectedLink() }
+                    .disabled(state.selectedLinkID == nil)
                 Divider()
                 Button("Delete Selected") { state.deleteSelected() }
                     .keyboardShortcut(.delete, modifiers: .command)
+                    .disabled(!state.hasSelection)
             }
 
             // 3. VIEW MENU (Merged into macOS system View menu so View does not appear twice)
@@ -166,7 +169,7 @@ struct EPANETMacApp: App {
                 Button("Options...") { state.activeSheet = .mapDisplayOptions }
             }
 
-            // 4. PROJECT MENU (Exact EPANET 2.2 Order)
+            // 4. PROJECT MENU (Exact EPANET 2.2 Order + Network Review & Flow Trace)
             CommandMenu("Project") {
                 Button("Summary...") { state.activeSheet = .projectSummary }
                 Button("Defaults...") { state.activeSheet = .projectDefaults }
@@ -174,9 +177,20 @@ struct EPANETMacApp: App {
                 Divider()
                 Button("Run Analysis") { state.runAnalysis(showPopup: true) }
                     .keyboardShortcut("r", modifiers: .command)
+                Button("Network Review & Checks...") { state.activeSheet = .networkReview }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                Menu("Flow & Topology Trace") {
+                    Button("Trace Upstream") { state.runTrace(direction: .upstream) }
+                    Button("Trace Downstream") { state.runTrace(direction: .downstream) }
+                    Button("Trace Connected Zone") { state.runTrace(direction: .connected) }
+                    Divider()
+                    Button("Clear Trace Highlight") { state.clearTrace() }
+                        .disabled(state.activeTrace == nil)
+                }
                 Divider()
                 Button("Fetch Elevations from Map") { state.fetchAllElevationsFromMap() }
                 Button("Resilience & Pipe Criticality...") { state.activeSheet = .resilienceAnalyzer }
+                    .disabled(state.engineMode == .swmm)
             }
 
             // 5. REPORT MENU (Exact EPANET 2.2 Order)
@@ -306,6 +320,8 @@ struct MainWorkspaceView: View {
             KMLExportSheet(state: state)
         case .resilienceAnalyzer:
             ResilienceAnalyzerSheet(state: state)
+        case .networkReview:
+            NetworkReviewSheet(state: state)
         case .helpReference:
             HelpReferenceSheet()
         case .about:

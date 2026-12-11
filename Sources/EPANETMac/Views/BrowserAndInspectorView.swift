@@ -534,11 +534,27 @@ struct PropertyEditorView: View {
         idRow(label: "Pipe ID", currentID: p.id, isNode: false)
         readOnlyRow("Start Node", value: p.startNode)
         readOnlyRow("End Node", value: p.endNode)
+        reverseLinkRow()
         textRow("Description", value: p.description) { v in state.mutateModel { $0.pipes[i].description = v } }
         textRow("Tag", value: p.tag) { v in state.mutateModel { $0.pipes[i].tag = v } }
         doubleRow("Length (\(units.lengthLabel))", value: p.length) { v in state.mutateModel { $0.pipes[i].length = v } }
         doubleRow("Diameter (\(units.diameterLabel))", value: p.diameter) { v in state.mutateModel { $0.pipes[i].diameter = v } }
         doubleRow("Roughness", value: p.roughness) { v in state.mutateModel { $0.pipes[i].roughness = v } }
+        HStack {
+            Text("Material Preset").font(.system(size: 11.5)).foregroundStyle(.secondary).frame(width: 125, alignment: .leading)
+            Menu("Choose Material...") {
+                let formula = state.model.hydraulics.headlossFormula
+                let isSI = state.model.hydraulics.flowUnits.isSI
+                ForEach(PipeMaterialPreset.epanetPresets) { preset in
+                    let r = preset.epanetRoughness(for: formula, isSI: isSI)
+                    Button(String(format: "%@ (%.4g)", preset.name, r)) {
+                        state.mutateModel { $0.pipes[i].roughness = r }
+                    }
+                }
+            }
+            .controlSize(.small)
+            Spacer()
+        }
         doubleRow("Loss Coeff.", value: p.minorLoss) { v in state.mutateModel { $0.pipes[i].minorLoss = v } }
         pickerRow("Initial Status", selection: Binding(
             get: { state.model.pipes[i].initialStatus },
@@ -553,6 +569,7 @@ struct PropertyEditorView: View {
         idRow(label: "Pump ID", currentID: p.id, isNode: false)
         readOnlyRow("Start Node", value: p.startNode)
         readOnlyRow("End Node", value: p.endNode)
+        reverseLinkRow()
         textRow("Description", value: p.description) { v in state.mutateModel { $0.pumps[i].description = v } }
         textRow("Tag", value: p.tag) { v in state.mutateModel { $0.pumps[i].tag = v } }
         textRow("Pump Curve", value: p.pumpCurve) { v in state.mutateModel { $0.pumps[i].pumpCurve = v } }
@@ -570,6 +587,7 @@ struct PropertyEditorView: View {
         idRow(label: "Valve ID", currentID: v.id, isNode: false)
         readOnlyRow("Start Node", value: v.startNode)
         readOnlyRow("End Node", value: v.endNode)
+        reverseLinkRow()
         textRow("Description", value: v.description) { val in state.mutateModel { $0.valves[i].description = val } }
         textRow("Tag", value: v.tag) { val in state.mutateModel { $0.valves[i].tag = val } }
         doubleRow("Diameter (\(units.diameterLabel))", value: v.diameter) { val in state.mutateModel { $0.valves[i].diameter = val } }
@@ -653,6 +671,19 @@ struct PropertyEditorView: View {
 
     private func doubleRow(_ label: String, value: Double, onCommit: @escaping (Double) -> Void) -> some View {
         NumericPropertyRow(label: label, value: value, onCommit: onCommit)
+    }
+
+    private func reverseLinkRow() -> some View {
+        HStack {
+            Spacer()
+            Button {
+                state.reverseSelectedLink()
+            } label: {
+                Label("Reverse Direction", systemImage: "arrow.left.arrow.right")
+                    .font(.system(size: 11))
+            }
+            .controlSize(.small)
+        }
     }
 
     private func readOnlyRow(_ label: String, value: String) -> some View {

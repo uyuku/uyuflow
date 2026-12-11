@@ -109,11 +109,12 @@ struct EnergyReportSheet: View {
     }
 }
 
-// MARK: - Report -> Graph (Classic EPANET Graph Selection + Native Swift Charts)
+// MARK: - Report -> Graph (Classic EPANET Graph Selection + Shortest-Path HGL Profile + Native Swift Charts)
 
 enum GraphTypeChoice: String, CaseIterable, Identifiable {
     case timeSeries = "Time Series"
-    case profilePlot = "Profile Plot"
+    case hglProfile = "HGL Path Profile"
+    case profilePlot = "Custom Profile"
     case systemFlow = "System Flow"
 
     var id: String { rawValue }
@@ -135,8 +136,12 @@ struct GraphDialogSheet: View {
     @State private var objectIsNodes: Bool = true
     @State private var nodeParam: NodeParameter = .pressure
     @State private var linkParam: LinkParameter = .flow
+    @State private var swmmNodeParam: SWMMNodeParameter = .depth
+    @State private var swmmLinkParam: SWMMLinkParameter = .flow
     @State private var selectedIDs: [String] = []
     @State private var pickerCandidate: String = ""
+    @State private var hglStartNode: String = ""
+    @State private var hglEndNode: String = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -151,11 +156,11 @@ struct GraphDialogSheet: View {
             Divider()
 
             HStack(spacing: 0) {
-                // Left: Classic EPANET Graph Selection controls
+                // Left: Graph Selection Controls
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Graph Type").font(.caption).foregroundStyle(.secondary)
                     Picker("", selection: $graphType) {
-                        ForEach(GraphTypeChoice.allCases) { t in Text(t.rawValue).tag(t) }
+                        ForEach(availableGraphTypes) { t in Text(t.rawValue).tag(t) }
                     }
                     .pickerStyle(.radioGroup)
                     .labelsHidden()
@@ -166,7 +171,32 @@ struct GraphDialogSheet: View {
                         }
                     }
 
-                    if graphType != .systemFlow {
+                    if graphType == .hglProfile {
+                        Divider()
+                        Text("Shortest-Path HGL Profile").font(.caption).foregroundStyle(.secondary)
+                        let allNodes = state.engineMode == .swmm ? state.swmmModel.allNodeIDs : state.model.allNodeIDs
+                        Text("Start Node").font(.caption2).foregroundStyle(.secondary)
+                        Picker("", selection: $hglStartNode) {
+                            ForEach(allNodes, id: \.self) { id in Text(id).tag(id) }
+                        }
+                        .labelsHidden()
+
+                        Text("End Node").font(.caption2).foregroundStyle(.secondary)
+                        Picker("", selection: $hglEndNode) {
+                            ForEach(allNodes, id: \.self) { id in Text(id).tag(id) }
+                        }
+                        .labelsHidden()
+
+                        Button("Swap Start / End") {
+                            swap(&hglStartNode, &hglEndNode)
+                        }
+                        .controlSize(.small)
+
+                        Text("Automatically computes the shortest path via Dijkstra and plots Ground/Invert Elevation vs. Hydraulic Grade Line (HGL).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    } else if graphType != .systemFlow {
                         Divider()
                         Text("Object Type").font(.caption).foregroundStyle(.secondary)
                         Picker("", selection: $objectIsNodes) {
@@ -178,14 +208,26 @@ struct GraphDialogSheet: View {
                         .onChange(of: objectIsNodes) { _, _ in resetSelectionForObjectType() }
 
                         Text("Parameter").font(.caption).foregroundStyle(.secondary)
-                        if objectIsNodes {
-                            Picker("", selection: $nodeParam) {
-                                ForEach(NodeParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
-                            }.labelsHidden()
+                        if state.engineMode == .swmm {
+                            if objectIsNodes {
+                                Picker("", selection: $swmmNodeParam) {
+                                    ForEach(SWMMNodeParameter.allCases) { p in Text(p.rawValue).tag(p) }
+                                }.labelsHidden()
+                            } else {
+                                Picker("", selection: $swmmLinkParam) {
+                                    ForEach(SWMMLinkParameter.allCases) { p in Text(p.rawValue).tag(p) }
+                                }.labelsHidden()
+                            }
                         } else {
-                            Picker("", selection: $linkParam) {
-                                ForEach(LinkParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
-                            }.labelsHidden()
+                            if objectIsNodes {
+                                Picker("", selection: $nodeParam) {
+                                    ForEach(NodeParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
+                                }.labelsHidden()
+                            } else {
+                                Picker("", selection: $linkParam) {
+                                    ForEach(LinkParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
+                                }.labelsHidden()
+                            }
                         }
 
                         Divider()
@@ -232,7 +274,9 @@ struct GraphDialogSheet: View {
 
                 // Right: Native Swift Charts Viewport
                 VStack(alignment: .leading, spacing: 8) {
-                    if state.engineMode == .swmm {
+                    if graphType == .hglProfile {
+                        hglProfileChartView().padding(16)
+                    } else if state.engineMode == .swmm {
                         if let sres = state.swmmResults, sres.succeeded {
                             swmmChartView(results: sres).padding(16)
                         } else {
@@ -248,23 +292,36 @@ struct GraphDialogSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 900, height: 560)
+        .frame(width: 920, height: 570)
         .onAppear {
+            swmmNodeParam = state.swmmNodeParam
+            swmmLinkParam = state.swmmLinkParam
+
             if state.engineMode == .swmm {
+                if graphType == .systemFlow { graphType = .timeSeries }
+                let allNodes = state.swmmModel.allNodeIDs
+                hglStartNode = state.swmmModel.junctions.first?.id ?? allNodes.first ?? ""
+                hglEndNode = state.swmmModel.outfalls.first?.id ?? allNodes.last ?? ""
                 if let sel = state.swmmSelection {
                     objectIsNodes = sel.kind.isNode
                     selectedIDs = [sel.id]
+                    if sel.kind.isNode { hglStartNode = sel.id }
                 } else {
                     objectIsNodes = true
-                    selectedIDs = Array(state.swmmModel.allNodeIDs.prefix(3))
+                    selectedIDs = Array(allNodes.prefix(3))
                 }
                 pickerCandidate = availableIDs.first ?? ""
                 return
             }
+
+            let allNodes = state.model.allNodeIDs
+            hglStartNode = state.model.reservoirs.first?.id ?? state.model.tanks.first?.id ?? allNodes.first ?? ""
+            hglEndNode = state.model.junctions.last?.id ?? allNodes.last ?? ""
             if let sel = state.selectedElement {
                 if sel.kind.isNode {
                     objectIsNodes = true
                     selectedIDs = [sel.id]
+                    if sel.id != hglStartNode { hglEndNode = sel.id }
                 } else if sel.kind.isLink {
                     objectIsNodes = false
                     selectedIDs = [sel.id]
@@ -277,31 +334,158 @@ struct GraphDialogSheet: View {
         }
     }
 
-    private func swmmChartView(results sres: SWMMSimulationResults) -> some View {
-        let ids = selectedIDs.isEmpty ? Array(sres.nodeIDs.prefix(3)) : selectedIDs
-        var pts: [ChartPoint] = []
-        for id in ids {
-            for p in 0..<sres.periodCount {
-                let hrs = Double(p * sres.reportStepSeconds) / 3600.0
-                if let v = sres.nodeValue(id: id, parameter: state.swmmNodeParam, period: p) {
-                    pts.append(ChartPoint(series: "Node \(id)", x: hrs, xLabel: id, y: v))
-                } else if let v = sres.linkValue(id: id, parameter: state.swmmLinkParam, period: p) {
-                    pts.append(ChartPoint(series: "Link \(id)", x: hrs, xLabel: id, y: v))
-                }
-            }
+    private var availableGraphTypes: [GraphTypeChoice] {
+        if state.engineMode == .swmm {
+            return [.timeSeries, .hglProfile, .profilePlot]
         }
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("SWMM 5.2 Time Series")
-                .font(.headline)
-            Chart(pts) { pt in
-                LineMark(x: .value("Time (hrs)", pt.x), y: .value("Value", pt.y))
-                    .foregroundStyle(by: .value("ID", pt.series))
-                PointMark(x: .value("Time (hrs)", pt.x), y: .value("Value", pt.y))
-                    .foregroundStyle(by: .value("ID", pt.series))
-                    .symbolSize(20)
+        return GraphTypeChoice.allCases
+    }
+
+    @ViewBuilder
+    private func hglProfileChartView() -> some View {
+        let tracer = NetworkTracer()
+        let path: HGLProfilePath? = (state.engineMode == .swmm)
+            ? tracer.shortestPathProfile(
+                swmmModel: state.swmmModel,
+                results: state.swmmResults,
+                period: state.currentPeriod,
+                from: hglStartNode,
+                to: hglEndNode
+            )
+            : tracer.shortestPathProfile(
+                model: state.model,
+                results: state.results,
+                period: state.currentPeriod,
+                from: hglStartNode,
+                to: hglEndNode
+            )
+
+        if let path, !path.points.isEmpty {
+            let lenUnit = state.engineMode == .swmm
+                ? state.swmmModel.options.flowUnits.lengthLabel
+                : state.model.hydraulics.flowUnits.lengthLabel
+            let elevUnit = state.engineMode == .swmm
+                ? state.swmmModel.options.flowUnits.lengthLabel
+                : state.model.hydraulics.flowUnits.headLabel
+
+            let seriesPts: [ChartPoint] = {
+                var arr: [ChartPoint] = []
+                let elevName = state.engineMode == .swmm ? "Invert Elevation" : "Ground Elevation"
+                for pt in path.points {
+                    arr.append(ChartPoint(series: elevName, x: pt.distance, xLabel: pt.nodeID, y: pt.elevation))
+                    if let rim = pt.crownElevation {
+                        arr.append(ChartPoint(series: "Ground / Rim", x: pt.distance, xLabel: pt.nodeID, y: rim))
+                    }
+                    if let hgl = pt.hgl {
+                        arr.append(ChartPoint(series: "Hydraulic Grade Line (HGL)", x: pt.distance, xLabel: pt.nodeID, y: hgl))
+                    }
+                }
+                return arr
+            }()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("HGL & Elevation Profile: \(hglStartNode) → \(hglEndNode)")
+                        .font(.headline)
+                    Spacer()
+                    Text(String(format: "%d nodes • %.1f %@", path.nodeIDs.count, path.totalLength, lenUnit))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("Path: \(path.nodeIDs.joined(separator: " → "))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                Chart(seriesPts) { pt in
+                    LineMark(
+                        x: .value("Distance (\(lenUnit))", pt.x),
+                        y: .value("Elevation / Head (\(elevUnit))", pt.y)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .lineStyle(StrokeStyle(lineWidth: pt.series.contains("HGL") ? 2.6 : 1.8))
+
+                    PointMark(
+                        x: .value("Distance (\(lenUnit))", pt.x),
+                        y: .value("Elevation / Head (\(elevUnit))", pt.y)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .symbolSize(24)
+                }
+                .chartXAxisLabel("Cumulative Distance (\(lenUnit))")
+                .chartYAxisLabel("Elevation / Head (\(elevUnit))")
+                .chartLegend(position: .bottom)
             }
-            .chartXAxisLabel("Time (hours)")
-            .chartLegend(position: .bottom)
+        } else {
+            ContentUnavailableView(
+                "No Connected Path Found",
+                systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                description: Text("Select two connected nodes (\(hglStartNode) → \(hglEndNode)) to plot the shortest-path HGL and elevation profile.")
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func swmmChartView(results sres: SWMMSimulationResults) -> some View {
+        let ids = selectedIDs.isEmpty ? Array((objectIsNodes ? sres.nodeIDs : sres.linkIDs).prefix(3)) : selectedIDs
+        if graphType == .profilePlot {
+            let p = min(state.currentPeriod, max(0, sres.periodCount - 1))
+            let pts: [ChartPoint] = ids.enumerated().map { (i, id) in
+                let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) ?? 0
+                return ChartPoint(series: "Profile", x: Double(i), xLabel: id, y: v)
+            }
+            let yLabel = "\(swmmNodeParam.rawValue) (\(swmmNodeParam.unit(flowUnits: sres.flowUnits)))"
+            VStack(alignment: .leading, spacing: 6) {
+                Text("SWMM \(swmmNodeParam.rawValue) Profile at \(sres.formattedTime(at: p))")
+                    .font(.headline)
+                Chart(pts) { pt in
+                    AreaMark(x: .value("Node", pt.xLabel), y: .value(yLabel, pt.y))
+                        .foregroundStyle(Color.teal.opacity(0.18))
+                    LineMark(x: .value("Node", pt.xLabel), y: .value(yLabel, pt.y))
+                        .foregroundStyle(Color.teal)
+                    PointMark(x: .value("Node", pt.xLabel), y: .value(yLabel, pt.y))
+                        .foregroundStyle(Color.teal)
+                }
+                .chartXAxisLabel("Nodes along profile")
+                .chartYAxisLabel(yLabel)
+            }
+        } else {
+            let yLabel = objectIsNodes
+                ? "\(swmmNodeParam.rawValue) (\(swmmNodeParam.unit(flowUnits: sres.flowUnits)))"
+                : "\(swmmLinkParam.rawValue) (\(swmmLinkParam.unit(flowUnits: sres.flowUnits)))"
+            let pts: [ChartPoint] = {
+                var arr: [ChartPoint] = []
+                for id in ids {
+                    for p in 0..<sres.periodCount {
+                        let hrs = Double(p * sres.reportStepSeconds) / 3600.0
+                        if objectIsNodes {
+                            if let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) {
+                                arr.append(ChartPoint(series: "Node \(id)", x: hrs, xLabel: id, y: v))
+                            }
+                        } else {
+                            if let v = sres.linkValue(id: id, parameter: swmmLinkParam, period: p) {
+                                arr.append(ChartPoint(series: "Link \(id)", x: hrs, xLabel: id, y: v))
+                            }
+                        }
+                    }
+                }
+                return arr
+            }()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("SWMM 5.2 \(objectIsNodes ? swmmNodeParam.rawValue : swmmLinkParam.rawValue) Time Series")
+                    .font(.headline)
+                Chart(pts) { pt in
+                    LineMark(x: .value("Time (hrs)", pt.x), y: .value(yLabel, pt.y))
+                        .foregroundStyle(by: .value("ID", pt.series))
+                    PointMark(x: .value("Time (hrs)", pt.x), y: .value(yLabel, pt.y))
+                        .foregroundStyle(by: .value("ID", pt.series))
+                        .symbolSize(20)
+                }
+                .chartXAxisLabel("Time (hours)")
+                .chartYAxisLabel(yLabel)
+                .chartLegend(position: .bottom)
+            }
         }
     }
 
@@ -341,6 +525,9 @@ struct GraphDialogSheet: View {
                 .chartYAxisLabel(yLabel)
                 .chartLegend(position: .bottom)
             }
+
+        case .hglProfile:
+            hglProfileChartView()
 
         case .profilePlot:
             let pts = buildProfilePoints(res)
@@ -424,7 +611,7 @@ struct GraphDialogSheet: View {
     }
 }
 
-// MARK: - Report -> Table (Exact EPANET 2.2 Table Modes)
+// MARK: - Report -> Table (Exact EPANET 2.2 & SWMM 5.2 Table Modes)
 
 enum TableModeChoice: String, CaseIterable, Identifiable {
     case networkNodes = "Network Nodes"
@@ -498,59 +685,18 @@ struct TableDialogSheet: View {
             .padding()
             Divider()
 
+            // Filter & Period / Target Bar (fixed for both EPANET & SWMM)
             HStack(spacing: 12) {
                 if mode == .networkNodes || mode == .networkLinks {
-                    if state.engineMode == .swmm {
-                if let sres = state.swmmResults, sres.succeeded {
-                    let p = min(selectedPeriod, max(0, sres.periodCount - 1))
-                    if mode == .networkNodes || mode == .timeSeriesNode {
-                        let rows = sres.nodeIDs.filter { filterText.isEmpty || $0.localizedCaseInsensitiveContains(filterText) }.map { id in
-                            NodeTableRow(
-                                id: id,
-                                type: state.swmmModel.nodeKind(id)?.rawValue ?? "Node",
-                                elevation: 0,
-                                baseDemand: 0,
-                                demand: sres.nodeValue(id: id, parameter: .inflow, period: p) ?? 0,
-                                head: sres.nodeValue(id: id, parameter: .head, period: p) ?? 0,
-                                pressure: sres.nodeValue(id: id, parameter: .depth, period: p) ?? 0,
-                                quality: sres.nodeValue(id: id, parameter: .flooding, period: p) ?? 0
-                            )
+                    if state.engineMode == .swmm, let sres = state.swmmResults, sres.succeeded {
+                        Text("Time Period:")
+                        Picker("", selection: $selectedPeriod) {
+                            ForEach(0..<sres.periodCount, id: \.self) { p in
+                                Text(sres.formattedTime(at: p)).tag(p)
+                            }
                         }
-                        Table(rows) {
-                            TableColumn("Node ID") { r in Text(r.id).font(.system(.body, design: .monospaced)) }
-                            TableColumn("Type") { r in Text(r.type) }
-                            TableColumn("Inflow (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.demand)).monospacedDigit() }
-                            TableColumn("Head / HGL") { r in Text(String(format: "%.3f", r.head)).monospacedDigit() }
-                            TableColumn("Depth (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.pressure)).monospacedDigit() }
-                            TableColumn("Flooding") { r in Text(String(format: "%.3f", r.quality)).monospacedDigit() }
-                        }
-                    } else {
-                        let rows = sres.linkIDs.filter { filterText.isEmpty || $0.localizedCaseInsensitiveContains(filterText) }.map { id in
-                            LinkTableRow(
-                                id: id,
-                                type: state.swmmModel.linkKind(id)?.rawValue ?? "Link",
-                                length: state.swmmModel.conduits.first(where: { $0.id == id })?.length ?? 0,
-                                diameter: state.swmmModel.conduits.first(where: { $0.id == id })?.geom1 ?? 0,
-                                flow: sres.linkValue(id: id, parameter: .flow, period: p) ?? 0,
-                                velocity: sres.linkValue(id: id, parameter: .velocity, period: p) ?? 0,
-                                unitHeadloss: sres.linkValue(id: id, parameter: .depth, period: p) ?? 0,
-                                frictionFactor: sres.linkValue(id: id, parameter: .capacity, period: p) ?? 0,
-                                status: "Active"
-                            )
-                        }
-                        Table(rows) {
-                            TableColumn("Link ID") { r in Text(r.id).font(.system(.body, design: .monospaced)) }
-                            TableColumn("Type") { r in Text(r.type) }
-                            TableColumn("Flow (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.flow)).monospacedDigit() }
-                            TableColumn("Velocity (\(sres.flowUnits.velocityLabel))") { r in Text(String(format: "%.3f", r.velocity)).monospacedDigit() }
-                            TableColumn("Depth") { r in Text(String(format: "%.3f", r.unitHeadloss)).monospacedDigit() }
-                            TableColumn("Fullness (d/D)") { r in Text(String(format: "%.2f", r.frictionFactor)).monospacedDigit() }
-                        }
-                    }
-                } else {
-                    ContentUnavailableView("Run SWMM Analysis First", systemImage: "tablecells", description: Text("Press ⌘R to simulate SWMM 5.2 before inspecting result tables."))
-                }
-            } else if let res = state.results, res.succeeded {
+                        .frame(width: 120)
+                    } else if state.engineMode == .epanet, let res = state.results, res.succeeded {
                         Text("Time Period:")
                         Picker("", selection: $selectedPeriod) {
                             ForEach(0..<res.periodCount, id: \.self) { p in
@@ -564,12 +710,15 @@ struct TableDialogSheet: View {
                         .frame(width: 160)
                 } else {
                     Text(mode == .timeSeriesNode ? "Node:" : "Link:")
+                    let ids = (state.engineMode == .swmm)
+                        ? (mode == .timeSeriesNode ? state.swmmModel.allNodeIDs : state.swmmModel.allLinkIDs)
+                        : (mode == .timeSeriesNode ? state.model.allNodeIDs : state.model.allLinkIDs)
                     Picker("", selection: $targetID) {
-                        ForEach(mode == .timeSeriesNode ? state.model.allNodeIDs : state.model.allLinkIDs, id: \.self) { id in
+                        ForEach(ids, id: \.self) { id in
                             Text(id).tag(id)
                         }
                     }
-                    .frame(width: 140)
+                    .frame(width: 150)
                 }
                 Spacer()
             }
@@ -582,7 +731,8 @@ struct TableDialogSheet: View {
             if state.engineMode == .swmm {
                 if let sres = state.swmmResults, sres.succeeded {
                     let p = min(selectedPeriod, max(0, sres.periodCount - 1))
-                    if mode == .networkNodes || mode == .timeSeriesNode {
+                    switch mode {
+                    case .networkNodes:
                         let rows = sres.nodeIDs.filter { filterText.isEmpty || $0.localizedCaseInsensitiveContains(filterText) }.map { id in
                             NodeTableRow(
                                 id: id,
@@ -599,11 +749,12 @@ struct TableDialogSheet: View {
                             TableColumn("Node ID") { r in Text(r.id).font(.system(.body, design: .monospaced)) }
                             TableColumn("Type") { r in Text(r.type) }
                             TableColumn("Inflow (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.demand)).monospacedDigit() }
-                            TableColumn("Head / HGL") { r in Text(String(format: "%.3f", r.head)).monospacedDigit() }
+                            TableColumn("Head / HGL (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.head)).monospacedDigit() }
                             TableColumn("Depth (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.pressure)).monospacedDigit() }
-                            TableColumn("Flooding") { r in Text(String(format: "%.3f", r.quality)).monospacedDigit() }
+                            TableColumn("Flooding (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.quality)).monospacedDigit() }
                         }
-                    } else {
+
+                    case .networkLinks:
                         let rows = sres.linkIDs.filter { filterText.isEmpty || $0.localizedCaseInsensitiveContains(filterText) }.map { id in
                             LinkTableRow(
                                 id: id,
@@ -622,8 +773,28 @@ struct TableDialogSheet: View {
                             TableColumn("Type") { r in Text(r.type) }
                             TableColumn("Flow (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.flow)).monospacedDigit() }
                             TableColumn("Velocity (\(sres.flowUnits.velocityLabel))") { r in Text(String(format: "%.3f", r.velocity)).monospacedDigit() }
-                            TableColumn("Depth") { r in Text(String(format: "%.3f", r.unitHeadloss)).monospacedDigit() }
+                            TableColumn("Depth (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.unitHeadloss)).monospacedDigit() }
                             TableColumn("Fullness (d/D)") { r in Text(String(format: "%.2f", r.frictionFactor)).monospacedDigit() }
+                        }
+
+                    case .timeSeriesNode:
+                        let rows = buildSWMMNodeSeriesRows(sres)
+                        Table(rows) {
+                            TableColumn("Time") { r in Text(r.timeText).font(.system(.body, design: .monospaced)) }
+                            TableColumn("Inflow (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.v1)).monospacedDigit() }
+                            TableColumn("Head / HGL (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.v2)).monospacedDigit() }
+                            TableColumn("Depth (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.v3)).monospacedDigit() }
+                            TableColumn("Flooding (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.v4)).monospacedDigit() }
+                        }
+
+                    case .timeSeriesLink:
+                        let rows = buildSWMMLinkSeriesRows(sres)
+                        Table(rows) {
+                            TableColumn("Time") { r in Text(r.timeText).font(.system(.body, design: .monospaced)) }
+                            TableColumn("Flow (\(sres.flowUnits.flowLabel))") { r in Text(String(format: "%.3f", r.v1)).monospacedDigit() }
+                            TableColumn("Velocity (\(sres.flowUnits.velocityLabel))") { r in Text(String(format: "%.3f", r.v2)).monospacedDigit() }
+                            TableColumn("Depth (\(sres.flowUnits.lengthLabel))") { r in Text(String(format: "%.3f", r.v3)).monospacedDigit() }
+                            TableColumn("Fullness (d/D)") { r in Text(String(format: "%.2f", r.v4)).monospacedDigit() }
                         }
                     }
                 } else {
@@ -683,14 +854,52 @@ struct TableDialogSheet: View {
         .frame(width: 920, height: 560)
         .onAppear {
             selectedPeriod = state.currentPeriod
-            targetID = state.selectedElement?.id ?? state.model.allNodeIDs.first ?? ""
+            if state.engineMode == .swmm {
+                targetID = state.swmmSelection?.id ?? state.swmmModel.allNodeIDs.first ?? ""
+            } else {
+                targetID = state.selectedElement?.id ?? state.model.allNodeIDs.first ?? ""
+            }
         }
         .onChange(of: mode) { _, newMode in
-            if newMode == .timeSeriesNode {
-                targetID = state.model.allNodeIDs.first ?? ""
-            } else if newMode == .timeSeriesLink {
-                targetID = state.model.allLinkIDs.first ?? ""
+            if state.engineMode == .swmm {
+                if newMode == .timeSeriesNode {
+                    targetID = state.swmmModel.allNodeIDs.first ?? ""
+                } else if newMode == .timeSeriesLink {
+                    targetID = state.swmmModel.allLinkIDs.first ?? ""
+                }
+            } else {
+                if newMode == .timeSeriesNode {
+                    targetID = state.model.allNodeIDs.first ?? ""
+                } else if newMode == .timeSeriesLink {
+                    targetID = state.model.allLinkIDs.first ?? ""
+                }
             }
+        }
+    }
+
+    private func buildSWMMNodeSeriesRows(_ sres: SWMMSimulationResults) -> [SeriesTableRow] {
+        (0..<sres.periodCount).map { p in
+            SeriesTableRow(
+                id: p,
+                timeText: sres.formattedTime(at: p),
+                v1: sres.nodeValue(id: targetID, parameter: .inflow, period: p) ?? 0,
+                v2: sres.nodeValue(id: targetID, parameter: .head, period: p) ?? 0,
+                v3: sres.nodeValue(id: targetID, parameter: .depth, period: p) ?? 0,
+                v4: sres.nodeValue(id: targetID, parameter: .flooding, period: p) ?? 0
+            )
+        }
+    }
+
+    private func buildSWMMLinkSeriesRows(_ sres: SWMMSimulationResults) -> [SeriesTableRow] {
+        (0..<sres.periodCount).map { p in
+            SeriesTableRow(
+                id: p,
+                timeText: sres.formattedTime(at: p),
+                v1: sres.linkValue(id: targetID, parameter: .flow, period: p) ?? 0,
+                v2: sres.linkValue(id: targetID, parameter: .velocity, period: p) ?? 0,
+                v3: sres.linkValue(id: targetID, parameter: .depth, period: p) ?? 0,
+                v4: sres.linkValue(id: targetID, parameter: .capacity, period: p) ?? 0
+            )
         }
     }
 

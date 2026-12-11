@@ -458,6 +458,7 @@ struct SWMMCanvasView: View {
         let period = state.currentPeriod
         let coords = m.nodeCoordinatesMap()
         let sel = state.swmmSelection
+        let trace = state.activeTrace
         let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .hybrid || state.mapUnderlayMode == .satellite
         let isGeo = geoProjector != nil
         var projNodes: [String: CGPoint] = [:]
@@ -499,13 +500,36 @@ struct SWMMCanvasView: View {
                     }
                     return dark ? .teal : Color(red: 0.15, green: 0.45, blue: 0.45)
                 }()
+                if let trace, trace.linkIDs.contains(c.id) {
+                    ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
+                }
                 if sel == SWMMSelection(kind: .conduit, id: c.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: lw + 6)
                 }
                 ctx.stroke(path, with: .color(col), lineWidth: lw + 0.5)
+
+                let midSegIdx = max(0, (allPts.count - 1) / 2)
+                let a = allPts[midSegIdx]
+                let b = allPts[min(allPts.count - 1, midSegIdx + 1)]
+                let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+
+                if opts.flowArrowStyle != .none, let res, res.succeeded,
+                   let q = res.linkValue(id: c.id, parameter: .flow, period: period), abs(q) > 1e-6 {
+                    let ang = atan2(b.y - a.y, b.x - a.x) + (q < 0 ? .pi : 0)
+                    let arrowLen = CGFloat(opts.flowArrowSize) + 2
+                    var arrow = Path()
+                    let tip = CGPoint(x: mid.x + cos(ang) * arrowLen * 0.6, y: mid.y + sin(ang) * arrowLen * 0.6)
+                    let left = CGPoint(x: tip.x - cos(ang - 0.55) * arrowLen, y: tip.y - sin(ang - 0.55) * arrowLen)
+                    let right = CGPoint(x: tip.x - cos(ang + 0.55) * arrowLen, y: tip.y - sin(ang + 0.55) * arrowLen)
+                    arrow.move(to: tip); arrow.addLine(to: left); arrow.addLine(to: right); arrow.closeSubpath()
+                    ctx.fill(arrow, with: .color(col))
+                }
                 if opts.showLinkIDs {
-                    let mid = CGPoint(x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 - 10)
-                    ctx.draw(Text(c.id).font(.system(size: opts.fontSize - 1, weight: .medium, design: .monospaced)).foregroundColor(textColor), at: mid)
+                    ctx.draw(Text(c.id).font(.system(size: opts.fontSize - 1, weight: .medium, design: .monospaced)).foregroundColor(textColor), at: CGPoint(x: mid.x, y: mid.y - 10))
+                }
+                if opts.showLinkValues, let res, res.succeeded,
+                   let v = res.linkValue(id: c.id, parameter: state.swmmLinkParam, period: period) {
+                    ctx.draw(Text(String(format: "%.2f", v)).font(.system(size: max(8, opts.fontSize - 2), design: .monospaced)).foregroundColor(.cyan), at: CGPoint(x: mid.x, y: mid.y + 10))
                 }
             }
 
@@ -513,6 +537,9 @@ struct SWMMCanvasView: View {
             for p in m.pumps {
                 guard let p1 = pt(p.fromNode), let p2 = pt(p.toNode) else { continue }
                 var path = Path(); path.move(to: p1); path.addLine(to: p2)
+                if let trace, trace.linkIDs.contains(p.id) {
+                    ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
+                }
                 if sel == SWMMSelection(kind: .pump, id: p.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: 8)
                 }
@@ -527,6 +554,9 @@ struct SWMMCanvasView: View {
             for o in m.orifices {
                 guard let p1 = pt(o.fromNode), let p2 = pt(o.toNode) else { continue }
                 var path = Path(); path.move(to: p1); path.addLine(to: p2)
+                if let trace, trace.linkIDs.contains(o.id) {
+                    ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
+                }
                 if sel == SWMMSelection(kind: .orifice, id: o.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: 8)
                 }
@@ -535,6 +565,9 @@ struct SWMMCanvasView: View {
             for w in m.weirs {
                 guard let p1 = pt(w.fromNode), let p2 = pt(w.toNode) else { continue }
                 var path = Path(); path.move(to: p1); path.addLine(to: p2)
+                if let trace, trace.linkIDs.contains(w.id) {
+                    ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
+                }
                 if sel == SWMMSelection(kind: .weir, id: w.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: 8)
                 }
@@ -560,6 +593,10 @@ struct SWMMCanvasView: View {
                     return .teal
                 }()
                 let circle = Path(ellipseIn: CGRect(x: sp.x - nodeR, y: sp.y - nodeR, width: nodeR * 2, height: nodeR * 2))
+                if let trace, trace.nodeIDs.contains(j.id) {
+                    let tr = nodeR + 5
+                    ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - tr, y: sp.y - tr, width: tr * 2, height: tr * 2)), with: .color(.cyan), lineWidth: 2.5)
+                }
                 if sel == SWMMSelection(kind: .junction, id: j.id) {
                     let rr = nodeR + 4
                     ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - rr, y: sp.y - rr, width: rr * 2, height: rr * 2)), with: .color(.accentColor), lineWidth: 2.2)
@@ -571,6 +608,10 @@ struct SWMMCanvasView: View {
                 if opts.showNodeIDs {
                     ctx.draw(Text(j.id).font(.system(size: opts.fontSize, weight: .medium, design: .monospaced)).foregroundColor(textColor), at: CGPoint(x: sp.x + nodeR + 14, y: sp.y - nodeR - 4))
                 }
+                if opts.showNodeValues, let res, res.succeeded,
+                   let v = res.nodeValue(id: j.id, parameter: state.swmmNodeParam, period: period) {
+                    ctx.draw(Text(String(format: "%.2f", v)).font(.system(size: max(8, opts.fontSize - 2), design: .monospaced)).foregroundColor(.orange), at: CGPoint(x: sp.x + nodeR + 14, y: sp.y + nodeR + 6))
+                }
             }
 
             // 6. Storage Units
@@ -578,6 +619,9 @@ struct SWMMCanvasView: View {
                 guard let sp = pt(st.id) else { continue }
                 let sz: CGFloat = nodeR + 4
                 let rect = CGRect(x: sp.x - sz, y: sp.y - sz, width: sz * 2, height: sz * 2)
+                if let trace, trace.nodeIDs.contains(st.id) {
+                    ctx.stroke(Path(roundedRect: rect.insetBy(dx: -5, dy: -5), cornerRadius: 5), with: .color(.cyan), lineWidth: 2.5)
+                }
                 if sel == SWMMSelection(kind: .storage, id: st.id) {
                     ctx.stroke(Path(roundedRect: rect.insetBy(dx: -4, dy: -4), cornerRadius: 4), with: .color(.accentColor), lineWidth: 2.2)
                 }
@@ -598,6 +642,9 @@ struct SWMMCanvasView: View {
                 tri.addLine(to: CGPoint(x: sp.x - sz, y: sp.y - sz * 0.85))
                 tri.addLine(to: CGPoint(x: sp.x + sz, y: sp.y - sz * 0.85))
                 tri.closeSubpath()
+                if let trace, trace.nodeIDs.contains(o.id) {
+                    ctx.stroke(tri, with: .color(.cyan), lineWidth: 5)
+                }
                 if sel == SWMMSelection(kind: .outfall, id: o.id) {
                     ctx.stroke(tri, with: .color(.accentColor), lineWidth: 4.5)
                 }
@@ -625,11 +672,12 @@ struct SWMMCanvasView: View {
             state.mutateSWMM { $0.junctions.append(SWMMJunction(id: id, x: worldPt.x, y: worldPt.y)) }
             state.swmmSelection = SWMMSelection(kind: .junction, id: id)
             if let geo, state.autoFetchElevationOnMap {
+                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
                 Task {
                     if let m = try? await ElevationService().fetchElevationMeters(for: geo) {
                         await MainActor.run {
                             if let idx = state.swmmModel.junctions.firstIndex(where: { $0.id == id }) {
-                                state.swmmModel.junctions[idx].invertElev = (m * 100).rounded() / 100.0
+                                state.swmmModel.junctions[idx].invertElev = (m * factor * 100).rounded() / 100.0
                             }
                         }
                     }
@@ -640,11 +688,12 @@ struct SWMMCanvasView: View {
             state.mutateSWMM { $0.outfalls.append(SWMMOutfall(id: id, x: worldPt.x, y: worldPt.y)) }
             state.swmmSelection = SWMMSelection(kind: .outfall, id: id)
             if let geo, state.autoFetchElevationOnMap {
+                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
                 Task {
                     if let m = try? await ElevationService().fetchElevationMeters(for: geo) {
                         await MainActor.run {
                             if let idx = state.swmmModel.outfalls.firstIndex(where: { $0.id == id }) {
-                                state.swmmModel.outfalls[idx].invertElev = (m * 100).rounded() / 100.0
+                                state.swmmModel.outfalls[idx].invertElev = (m * factor * 100).rounded() / 100.0
                             }
                         }
                     }
@@ -655,11 +704,12 @@ struct SWMMCanvasView: View {
             state.mutateSWMM { $0.storages.append(SWMMStorage(id: id, x: worldPt.x, y: worldPt.y)) }
             state.swmmSelection = SWMMSelection(kind: .storage, id: id)
             if let geo, state.autoFetchElevationOnMap {
+                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
                 Task {
                     if let m = try? await ElevationService().fetchElevationMeters(for: geo) {
                         await MainActor.run {
                             if let idx = state.swmmModel.storages.firstIndex(where: { $0.id == id }) {
-                                state.swmmModel.storages[idx].invertElev = (m * 100).rounded() / 100.0
+                                state.swmmModel.storages[idx].invertElev = (m * factor * 100).rounded() / 100.0
                             }
                         }
                     }
@@ -683,7 +733,9 @@ struct SWMMCanvasView: View {
                         if let p1 = state.swmmModel.nodeCoordinate(start), let p2 = state.swmmModel.nodeCoordinate(hit.id) {
                             if geo != nil {
                                 let tf = CoordinateTransform(crs: state.projectCRS)
-                                len = max(1.0, (KMLImporter.haversineMeters(tf.toWGS84(p1), tf.toWGS84(p2)) * 100).rounded() / 100.0)
+                                let meters = KMLImporter.haversineMeters(tf.toWGS84(p1), tf.toWGS84(p2))
+                                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
+                                len = max(1.0, (meters * factor * 100).rounded() / 100.0)
                             } else {
                                 len = max(1.0, (hypot(p2.x - p1.x, p2.y - p1.y) * 100).rounded() / 100.0)
                             }
@@ -734,14 +786,22 @@ struct SWMMCanvasView: View {
 
     private func hitTestLink(at pt: CGPoint, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)?) -> SWMMSelection? {
         func mapP(_ w: Point2D) -> CGPoint? { geoProjector != nil ? geoProjector?(w) : worldToScreen(w, size: size) }
-        func hitSeg(_ from: String, _ to: String) -> Bool {
-            guard let p1 = state.swmmModel.nodeCoordinate(from).flatMap(mapP),
-                  let p2 = state.swmmModel.nodeCoordinate(to).flatMap(mapP) else { return false }
-            let dx = p2.x - p1.x, dy = p2.y - p1.y, len2 = dx * dx + dy * dy
-            let t = len2 > 1e-6 ? max(0, min(1, ((pt.x - p1.x) * dx + (pt.y - p1.y) * dy) / len2)) : 0
-            return hypot(pt.x - (p1.x + t * dx), pt.y - (p1.y + t * dy)) <= 9
+        func hitPolyline(_ worldPts: [Point2D]) -> Bool {
+            let pts = worldPts.compactMap(mapP)
+            guard pts.count >= 2 else { return false }
+            for i in 0..<(pts.count - 1) {
+                let p1 = pts[i], p2 = pts[i + 1]
+                let dx = p2.x - p1.x, dy = p2.y - p1.y, len2 = dx * dx + dy * dy
+                let t = len2 > 1e-6 ? max(0, min(1, ((pt.x - p1.x) * dx + (pt.y - p1.y) * dy) / len2)) : 0
+                if hypot(pt.x - (p1.x + t * dx), pt.y - (p1.y + t * dy)) <= 9 { return true }
+            }
+            return false
         }
-        for c in state.swmmModel.conduits where hitSeg(c.fromNode, c.toNode) { return SWMMSelection(kind: .conduit, id: c.id) }
+        func hitSeg(_ from: String, _ to: String) -> Bool {
+            guard let p1 = state.swmmModel.nodeCoordinate(from), let p2 = state.swmmModel.nodeCoordinate(to) else { return false }
+            return hitPolyline([p1, p2])
+        }
+        for c in state.swmmModel.conduits where hitPolyline(state.swmmModel.polyline(for: c.id)) { return SWMMSelection(kind: .conduit, id: c.id) }
         for p in state.swmmModel.pumps where hitSeg(p.fromNode, p.toNode) { return SWMMSelection(kind: .pump, id: p.id) }
         for o in state.swmmModel.orifices where hitSeg(o.fromNode, o.toNode) { return SWMMSelection(kind: .orifice, id: o.id) }
         for w in state.swmmModel.weirs where hitSeg(w.fromNode, w.toNode) { return SWMMSelection(kind: .weir, id: w.id) }
@@ -867,18 +927,27 @@ private struct SWMMLegendCard: View {
     let maxVal: Double
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let span = max(1e-6, maxVal - minVal)
+        let stops = (0..<5).map { i -> (Color, String) in
+            let c = RGBColor.epanetRamp[i]
+            let lo = minVal + span * Double(i) / 5.0
+            let hi = minVal + span * Double(i + 1) / 5.0
+            return (Color(red: Double(c.r) / 255, green: Double(c.g) / 255, blue: Double(c.b) / 255),
+                    String(format: "%.2f – %.2f", lo, hi))
+        }
+        return VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.system(size: 10.5, weight: .bold))
-            HStack(spacing: 4) {
-                Text(String(format: "%.2f", minVal)).font(.system(size: 9.5, design: .monospaced))
-                LinearGradient(colors: [.blue, .cyan, .green, .yellow, .red], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: 80, height: 8)
-                    .clipShape(RoundedRectangle(cornerRadius: 2))
-                Text(String(format: "%.2f", maxVal)).font(.system(size: 9.5, design: .monospaced))
+            ForEach(0..<stops.count, id: \.self) { idx in
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(stops[idx].0)
+                        .frame(width: 14, height: 8)
+                    Text(stops[idx].1).font(.system(size: 9.5, design: .monospaced))
+                }
             }
         }
-        .padding(7)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
     }
 }
 
@@ -965,7 +1034,12 @@ struct SWMMBrowserAndInspectorView: View {
                             }.controlSize(.mini)
                         }
                         Toggle("Node IDs", isOn: $state.mapOptions.showNodeIDs).controlSize(.small)
+                        Toggle("Node Values", isOn: $state.mapOptions.showNodeValues).controlSize(.small)
                         Toggle("Link IDs", isOn: $state.mapOptions.showLinkIDs).controlSize(.small)
+                        Toggle("Link Values", isOn: $state.mapOptions.showLinkValues).controlSize(.small)
+                        Picker("Flow Arrows", selection: $state.mapOptions.flowArrowStyle) {
+                            ForEach(ArrowStyle.allCases) { a in Text(a.rawValue).tag(a) }
+                        }.controlSize(.small)
                         Toggle("Dark Canvas", isOn: $state.mapOptions.darkCanvasBackground).controlSize(.small)
                     }
                     .formStyle(.grouped)
@@ -979,7 +1053,20 @@ struct SWMMBrowserAndInspectorView: View {
             ScrollView {
                 if let sel = state.swmmSelection {
                     VStack(spacing: 6) {
-                        Text("\(sel.kind.rawValue) \(sel.id)").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Text("\(sel.kind.rawValue) \(sel.id)").font(.headline)
+                            Spacer()
+                            if !sel.kind.isNode {
+                                Button {
+                                    state.reverseSelectedLink()
+                                } label: {
+                                    Label("Reverse", systemImage: "arrow.left.arrow.right")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .help("Reverse From/To link direction")
+                            }
+                        }
                         Divider()
                         if sel.kind == .junction, let i = state.swmmModel.junctions.firstIndex(where: { $0.id == sel.id }) {
                             swmmNum("X-Coord", value: $state.swmmModel.junctions[i].x)
@@ -1015,6 +1102,21 @@ struct SWMMBrowserAndInspectorView: View {
                             swmmRead("To Node", state.swmmModel.conduits[i].toNode)
                             swmmNum("Length", value: $state.swmmModel.conduits[i].length)
                             swmmNum("Manning n", value: $state.swmmModel.conduits[i].roughness)
+                            HStack {
+                                Text("Material Preset").font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
+                                Menu("Apply Manning n...") {
+                                    ForEach(PipeMaterialPreset.swmmPresets) { preset in
+                                        Button("\(preset.name) (n = \(String(format: "%.3f", preset.manningN)))") {
+                                            state.mutateSWMM { m in
+                                                if let idx = m.conduits.firstIndex(where: { $0.id == sel.id }) {
+                                                    m.conduits[idx].roughness = preset.manningN
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
                             swmmNum("Inlet Offset", value: $state.swmmModel.conduits[i].inOffset)
                             swmmNum("Outlet Offset", value: $state.swmmModel.conduits[i].outOffset)
                             swmmNum("Diameter / H", value: $state.swmmModel.conduits[i].geom1)
@@ -1087,23 +1189,30 @@ struct SWMMBrowserAndInspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
-                state.swmmSelection = SWMMSelection(kind: kind, id: id)
-                if let pt = state.swmmModel.nodeCoordinate(id) { state.centerOnWorldPoint = pt }
+                state.focusOnSWMMElement(kind: kind, id: id)
             }
             .listRowBackground(isSel ? Color.accentColor.opacity(0.22) : Color.clear)
     }
 
     private func swmmNum(_ label: String, value: Binding<Double>) -> some View {
-        HStack {
+        let dirtyBinding = Binding<Double>(
+            get: { value.wrappedValue },
+            set: { value.wrappedValue = $0; state.isDirty = true }
+        )
+        return HStack {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
-            TextField("", value: value, format: .number).textFieldStyle(.roundedBorder).controlSize(.small)
+            TextField("", value: dirtyBinding, format: .number).textFieldStyle(.roundedBorder).controlSize(.small)
         }
     }
 
     private func swmmText(_ label: String, text: Binding<String>) -> some View {
-        HStack {
+        let dirtyBinding = Binding<String>(
+            get: { text.wrappedValue },
+            set: { text.wrappedValue = $0; state.isDirty = true }
+        )
+        return HStack {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
-            TextField("", text: text).textFieldStyle(.roundedBorder).controlSize(.small)
+            TextField("", text: dirtyBinding).textFieldStyle(.roundedBorder).controlSize(.small)
         }
     }
 

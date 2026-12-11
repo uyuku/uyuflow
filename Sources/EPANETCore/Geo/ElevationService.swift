@@ -99,4 +99,34 @@ public struct ElevationService: Sendable {
         }
         return updated
     }
+
+    /// Populates ground/invert elevations on all nodes in a SWMM model using `crs`.
+    public func populateNodeElevations(swmmModel model: SWMMModel, crs: CRSDefinition) async throws -> SWMMModel {
+        let tf = CoordinateTransform(crs: crs)
+        let isSI = model.options.flowUnits.isSI
+        let scale = isSI ? 1.0 : 3.280839895
+
+        var coords: [GeoCoordinate] = []
+        coords.reserveCapacity(model.junctions.count + model.outfalls.count + model.storages.count)
+        for j in model.junctions { coords.append(tf.toWGS84(Point2D(x: j.x, y: j.y))) }
+        for o in model.outfalls { coords.append(tf.toWGS84(Point2D(x: o.x, y: o.y))) }
+        for s in model.storages { coords.append(tf.toWGS84(Point2D(x: s.x, y: s.y))) }
+
+        let meters = try await fetchElevationsMeters(for: coords)
+        var updated = model
+        var offset = 0
+        for i in updated.junctions.indices {
+            updated.junctions[i].invertElev = (meters[offset] * scale * 100).rounded() / 100.0
+            offset += 1
+        }
+        for i in updated.outfalls.indices {
+            updated.outfalls[i].invertElev = (meters[offset] * scale * 100).rounded() / 100.0
+            offset += 1
+        }
+        for i in updated.storages.indices {
+            updated.storages[i].invertElev = (meters[offset] * scale * 100).rounded() / 100.0
+            offset += 1
+        }
+        return updated
+    }
 }

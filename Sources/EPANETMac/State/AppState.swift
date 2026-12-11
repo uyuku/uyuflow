@@ -137,6 +137,7 @@ public enum ActiveSheet: Identifiable {
     case kmlImport
     case kmlExport
     case resilienceAnalyzer
+    case networkReview
     case helpReference
     case about
 
@@ -161,6 +162,7 @@ public enum ActiveSheet: Identifiable {
         case .kmlImport: return "kml-import"
         case .kmlExport: return "kml"
         case .resilienceAnalyzer: return "resilience"
+        case .networkReview: return "network-review"
         case .helpReference: return "help"
         case .about: return "about"
         }
@@ -198,13 +200,15 @@ public final class AppState: ObservableObject {
     @Published public var playbackInterval: Double = 0.6
     @Published public var lastRunMessage: String = "Not Run"
 
-    // Selection & Editing
+    // Selection, Tracing & Review
     @Published public var activeTool: MapTool = .selectObject
     @Published public var selectedElement: ElementSelection? = nil
     @Published public var regionSelectedNodes: Set<String> = []
     @Published public var regionSelectedLinks: Set<String> = []
     @Published public var pendingLinkStartNode: String? = nil
     @Published public var pendingLinkVertices: [Point2D] = []
+    @Published public var activeTrace: NetworkTraceResult? = nil
+    @Published public var lastReviewReport: NetworkReviewReport? = nil
 
     // Browser & Map Styling
     @Published public var browserTab: BrowserTab = .data
@@ -261,6 +265,32 @@ public final class AppState: ObservableObject {
         let prefix = engineMode == .epanet ? "EPANET 2.3" : "SWMM 5.2"
         let name = currentFileURL?.lastPathComponent ?? "Untitled.inp"
         return "uyuflow • \(prefix) — \(name)\(isDirty ? " •" : "")"
+    }
+
+    public var canUndo: Bool {
+        engineMode == .swmm ? !swmmUndoStack.isEmpty : !undoStack.isEmpty
+    }
+
+    public var canRedo: Bool {
+        engineMode == .swmm ? !swmmRedoStack.isEmpty : !redoStack.isEmpty
+    }
+
+    public var hasSelection: Bool {
+        if engineMode == .swmm { return swmmSelection != nil }
+        return selectedElement != nil || !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty
+    }
+
+    public var selectedLinkID: String? {
+        if engineMode == .swmm {
+            guard let s = swmmSelection, s.kind.isLink else { return nil }
+            return s.id
+        }
+        guard let s = selectedElement, s.kind.isLink else { return nil }
+        return s.id
+    }
+
+    public var hasAnyNodes: Bool {
+        engineMode == .swmm ? !swmmModel.allNodeIDs.isEmpty : !model.allNodeIDs.isEmpty
     }
 
     // MARK: - Sample Loading
@@ -354,11 +384,14 @@ public final class AppState: ObservableObject {
         regionSelectedLinks.removeAll()
         pendingLinkStartNode = nil
         pendingLinkVertices.removeAll()
+        activeTrace = nil
+        lastReviewReport = nil
         currentPeriod = 0
         isDirty = false
         if mode == .swmm {
             swmmModel = SWMMModel()
             lastRunMessage = "New Sewer & Drainage Project (SWMM 5.2)"
+            projectCRS = CoordinateTransform.guessCRS(for: swmmModel)
         } else {
             backdropImage = nil
             model = NetworkModel.emptyProject(defaults: model.defaults)
@@ -374,16 +407,19 @@ public final class AppState: ObservableObject {
         swmmModel = SWMMModel.sampleGravitySewer()
         swmmResults = nil
         swmmSelection = nil
+        activeTrace = nil
+        lastReviewReport = nil
         currentFileURL = nil
         currentPeriod = 0
         isDirty = false
+        projectCRS = CoordinateTransform.guessCRS(for: swmmModel)
         requestFullExtent()
         runAnalysis(showPopup: false)
     }
 
     public func openPanelAndLoad() {
         let panel = NSOpenPanel()
-        panel.title = "Open EPANET Network (.inp)"
+        panel.title = "Open EPANET or SWMM Network (.inp)"
         panel.allowedContentTypes = [UTType(filenameExtension: "inp") ?? .plainText, .plainText]
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
@@ -406,11 +442,14 @@ public final class AppState: ObservableObject {
                 currentFileURL = url
                 swmmResults = nil
                 swmmSelection = nil
+                activeTrace = nil
+                lastReviewReport = nil
                 pendingLinkStartNode = nil
                 pendingLinkVertices.removeAll()
                 currentPeriod = 0
                 isDirty = false
                 lastRunMessage = "Loaded SWMM \(url.lastPathComponent) — Ready to Run"
+                projectCRS = CoordinateTransform.guessCRS(for: parsed)
                 requestFullExtent()
                 if autoRun { runAnalysis(showPopup: false) }
                 return
@@ -427,6 +466,8 @@ public final class AppState: ObservableObject {
             selectedElement = nil
             regionSelectedNodes.removeAll()
             regionSelectedLinks.removeAll()
+            activeTrace = nil
+            lastReviewReport = nil
             pendingLinkStartNode = nil
             pendingLinkVertices.removeAll()
             currentPeriod = 0
@@ -546,16 +587,27 @@ public final class AppState: ObservableObject {
     public func exportGeoJSONPanel() {
         let panel = NSSavePanel()
         panel.title = "Export GeoJSON"
-        panel.nameFieldStringValue = (currentFileURL?.deletingPathExtension().lastPathComponent ?? "Network") + ".geojson"
+        let defaultName = engineMode == .swmm ? "SWMM_Network" : "Network"
+        panel.nameFieldStringValue = (currentFileURL?.deletingPathExtension().lastPathComponent ?? defaultName) + ".geojson"
         panel.allowedContentTypes = [UTType(filenameExtension: "geojson") ?? .json]
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                let data = try GeoJSONExporter().generateGeoJSON(
-                    model: model,
-                    results: results,
-                    crs: projectCRS,
-                    period: currentPeriod
-                )
+                let data: Data
+                if engineMode == .swmm {
+                    data = try GeoJSONExporter().generateSWMMGeoJSON(
+                        model: swmmModel,
+                        results: swmmResults,
+                        crs: projectCRS,
+                        period: currentPeriod
+                    )
+                } else {
+                    data = try GeoJSONExporter().generateGeoJSON(
+                        model: model,
+                        results: results,
+                        crs: projectCRS,
+                        period: currentPeriod
+                    )
+                }
                 try data.write(to: url)
                 lastRunMessage = "Exported \(url.lastPathComponent)"
             } catch {
@@ -824,6 +876,86 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func focusOnSWMMElement(kind: SWMMElementKind, id: String) {
+        swmmSelection = SWMMSelection(kind: kind, id: id)
+        if kind.isNode, let pt = swmmModel.nodeCoordinate(id) {
+            centerOnWorldPoint = pt
+        } else if kind.isLink {
+            let pts = swmmModel.polyline(for: id)
+            if pts.count >= 2 {
+                let mid = Point2D(
+                    x: (pts.first!.x + pts.last!.x) / 2,
+                    y: (pts.first!.y + pts.last!.y) / 2
+                )
+                centerOnWorldPoint = mid
+            }
+        }
+    }
+
+    // MARK: - Network Review, Flow Trace & Reverse Link (epanet-js inspired)
+
+    @discardableResult
+    public func runNetworkReview() -> NetworkReviewReport {
+        let reviewer = NetworkReviewer()
+        let report = engineMode == .swmm
+            ? reviewer.review(swmmModel: swmmModel)
+            : reviewer.review(model: model)
+        lastReviewReport = report
+        return report
+    }
+
+    public func runTrace(direction: TraceDirection) {
+        let tracer = NetworkTracer()
+        if engineMode == .swmm {
+            guard let sel = swmmSelection else {
+                presentAlert(title: "Trace", message: "Select a manhole, outfall, storage unit, or conduit first.")
+                return
+            }
+            let res = tracer.trace(
+                swmmModel: swmmModel,
+                results: swmmResults,
+                period: currentPeriod,
+                startNodeID: sel.kind.isNode ? sel.id : nil,
+                startLinkID: sel.kind.isLink ? sel.id : nil,
+                direction: direction
+            )
+            activeTrace = res
+            lastRunMessage = res.summary
+        } else {
+            guard let sel = selectedElement, sel.kind != .label else {
+                presentAlert(title: "Trace", message: "Select a node or link first to run a flow trace.")
+                return
+            }
+            let res = tracer.trace(
+                model: model,
+                results: results,
+                period: currentPeriod,
+                startNodeID: sel.kind.isNode ? sel.id : nil,
+                startLinkID: sel.kind.isLink ? sel.id : nil,
+                direction: direction
+            )
+            activeTrace = res
+            lastRunMessage = res.summary
+        }
+    }
+
+    public func clearTrace() {
+        activeTrace = nil
+        lastRunMessage = "Cleared trace highlight"
+    }
+
+    public func reverseSelectedLink() {
+        if engineMode == .swmm {
+            guard let sel = swmmSelection, sel.kind.isLink else { return }
+            mutateSWMM { _ = $0.reverseLink(id: sel.id) }
+            lastRunMessage = "Reversed \(sel.kind.rawValue) \(sel.id)"
+        } else {
+            guard let sel = selectedElement, sel.kind.isLink else { return }
+            mutateModel { _ = $0.reverseLink(id: sel.id) }
+            lastRunMessage = "Reversed \(sel.kind.rawValue) \(sel.id)"
+        }
+    }
+
     public func queryMatchingIDs() -> (nodes: Set<String>, links: Set<String>) {
         guard mapQuery.isActive else { return ([], []) }
         var matchedNodes: Set<String> = []
@@ -952,8 +1084,14 @@ public final class AppState: ObservableObject {
             lastRunMessage = "Select Object"
             return
         }
-        if selectedElement != nil || !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty {
+        if activeTrace != nil {
+            activeTrace = nil
+            lastRunMessage = "Cleared trace highlight"
+            return
+        }
+        if selectedElement != nil || swmmSelection != nil || !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty {
             selectedElement = nil
+            swmmSelection = nil
             regionSelectedNodes.removeAll()
             regionSelectedLinks.removeAll()
         }
@@ -997,7 +1135,7 @@ public final class AppState: ObservableObject {
 
     public func fetchAllElevationsFromMap() {
         guard !isFetchingElevations else { return }
-        guard !model.allNodeIDs.isEmpty else {
+        guard hasAnyNodes else {
             presentAlert(title: "No Nodes", message: "Place or import nodes first before fetching terrain elevations.")
             return
         }
@@ -1016,14 +1154,39 @@ public final class AppState: ObservableObject {
         }
         isFetchingElevations = true
         lastRunMessage = "Fetching terrain elevations..."
-        let snapshot = model
         let crs = projectCRS
+        if engineMode == .swmm {
+            let swmmSnap = swmmModel
+            Task.detached {
+                do {
+                    let updated = try await ElevationService().populateNodeElevations(swmmModel: swmmSnap, crs: crs)
+                    await MainActor.run {
+                        let jMap = Dictionary(updated.junctions.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        let oMap = Dictionary(updated.outfalls.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        let sMap = Dictionary(updated.storages.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        self.mutateSWMM { m in
+                            for i in m.junctions.indices { if let e = jMap[m.junctions[i].id] { m.junctions[i].invertElev = e } }
+                            for i in m.outfalls.indices { if let e = oMap[m.outfalls[i].id] { m.outfalls[i].invertElev = e } }
+                            for i in m.storages.indices { if let e = sMap[m.storages[i].id] { m.storages[i].invertElev = e } }
+                        }
+                        self.isFetchingElevations = false
+                        self.lastRunMessage = "Updated SWMM invert elevations for \(updated.allNodeIDs.count) nodes"
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.isFetchingElevations = false
+                        self.lastRunMessage = "Elevation fetch failed"
+                        self.presentAlert(title: "Elevation Fetch Failed", message: error.localizedDescription)
+                    }
+                }
+            }
+            return
+        }
+        let snapshot = model
         Task.detached {
             do {
                 let updated = try await ElevationService().populateNodeElevations(model: snapshot, crs: crs)
                 await MainActor.run {
-                    // Apply only the fetched elevations to the live model so edits made during the
-                    // (slow) network request are not overwritten by the stale snapshot.
                     let junctionElev = Dictionary(updated.junctions.map { ($0.id, $0.elevation) }, uniquingKeysWith: { first, _ in first })
                     let tankElev = Dictionary(updated.tanks.map { ($0.id, $0.elevation) }, uniquingKeysWith: { first, _ in first })
                     let reservoirHead = Dictionary(updated.reservoirs.map { ($0.id, $0.totalHead) }, uniquingKeysWith: { first, _ in first })

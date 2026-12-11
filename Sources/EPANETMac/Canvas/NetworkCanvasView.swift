@@ -374,8 +374,25 @@ struct NetworkCanvasView: View {
             Button("Graph Time Series...") { state.activeSheet = .graphDialog }
             Button("Table Time Series...") { state.activeSheet = .tableDialog }
             Divider()
+            Menu("Trace Network") {
+                Button("Trace Upstream") { state.runTrace(direction: .upstream) }
+                Button("Trace Downstream") { state.runTrace(direction: .downstream) }
+                Button("Trace Connected Zone") { state.runTrace(direction: .connected) }
+                if state.activeTrace != nil {
+                    Divider()
+                    Button("Clear Trace") { state.clearTrace() }
+                }
+            }
+            if state.selectedLinkID != nil {
+                Button("Reverse Link Direction") { state.reverseSelectedLink() }
+            }
+            Divider()
             Button("Delete Selected", role: .destructive) { state.deleteSelected() }
             Divider()
+        }
+        Button("Network Review & Checks...") {
+            _ = state.runNetworkReview()
+            state.activeSheet = .networkReview
         }
         Button("Full Extent (⌘0)") { state.requestFullExtent() }
         Button("Run Analysis (⌘R)") { state.runAnalysis(showPopup: true) }
@@ -456,6 +473,8 @@ struct NetworkCanvasView: View {
         let selectedElement = state.selectedElement
         let regionNodes = state.regionSelectedNodes
         let regionLinks = state.regionSelectedLinks
+        let traceNodes = state.activeTrace?.nodeIDs ?? []
+        let traceLinks = state.activeTrace?.linkIDs ?? []
         let results = state.results
         let currentPeriod = state.currentPeriod
         let activeTool = state.activeTool
@@ -550,6 +569,9 @@ struct NetworkCanvasView: View {
                 for pt in screenPts.dropFirst() { path.addLine(to: pt) }
 
                 let width = CGFloat(opts.linkWidth) + (isGeoMode ? 0.8 : 0) + (isSelected ? 1.8 : 0)
+                if traceLinks.contains(pipe.id) {
+                    ctx.stroke(path, with: .color(Color.cyan.opacity(0.65)), lineWidth: width + 7)
+                }
                 if isSelected || isQueryHit {
                     ctx.stroke(path, with: .color((isQueryHit ? Color.purple : Color.accentColor).opacity(0.45)), lineWidth: width + 6)
                 }
@@ -605,6 +627,9 @@ struct NetworkCanvasView: View {
                 let isSelected = selectedElement == ElementSelection(kind: .pump, id: pump.id)
                 var line = Path()
                 line.move(to: s1); line.addLine(to: s2)
+                if traceLinks.contains(pump.id) {
+                    ctx.stroke(line, with: .color(Color.cyan.opacity(0.65)), lineWidth: CGFloat(opts.linkWidth) + 7)
+                }
                 if isSelected {
                     ctx.stroke(line, with: .color(Color.accentColor.opacity(0.45)), lineWidth: 8)
                 }
@@ -626,6 +651,9 @@ struct NetworkCanvasView: View {
                 let isSelected = selectedElement == ElementSelection(kind: .valve, id: valve.id)
                 var line = Path()
                 line.move(to: s1); line.addLine(to: s2)
+                if traceLinks.contains(valve.id) {
+                    ctx.stroke(line, with: .color(Color.cyan.opacity(0.65)), lineWidth: CGFloat(opts.linkWidth) + 7)
+                }
                 if isSelected {
                     ctx.stroke(line, with: .color(Color.accentColor.opacity(0.45)), lineWidth: 8)
                 }
@@ -659,6 +687,11 @@ struct NetworkCanvasView: View {
                 let isSelected = (selectedElement == ElementSelection(kind: .junction, id: j.id)) || regionNodes.contains(j.id)
                 let isQueryHit = queryMatch.nodes.contains(j.id)
 
+                if traceNodes.contains(j.id) {
+                    let rr = nodeR + 5.5
+                    let ring = Path(ellipseIn: CGRect(x: pt.x - rr, y: pt.y - rr, width: rr * 2, height: rr * 2))
+                    ctx.stroke(ring, with: .color(.cyan), lineWidth: 2.5)
+                }
                 if isSelected || isQueryHit {
                     let rr = nodeR + 4.5
                     let ring = Path(ellipseIn: CGRect(x: pt.x - rr, y: pt.y - rr, width: rr * 2, height: rr * 2))
@@ -690,6 +723,9 @@ struct NetworkCanvasView: View {
                 let isSelected = (selectedElement == ElementSelection(kind: .reservoir, id: r.id)) || regionNodes.contains(r.id)
                 let sz: CGFloat = nodeR + 4
                 let rect = CGRect(x: pt.x - sz, y: pt.y - sz * 0.75, width: sz * 2, height: sz * 1.5)
+                if traceNodes.contains(r.id) {
+                    ctx.stroke(Path(rect.insetBy(dx: -5, dy: -5)), with: .color(.cyan), lineWidth: 2.5)
+                }
                 if isSelected {
                     ctx.stroke(Path(rect.insetBy(dx: -4, dy: -4)), with: .color(.accentColor), lineWidth: 2.2)
                 }
@@ -708,12 +744,16 @@ struct NetworkCanvasView: View {
                 if !opts.showTankSymbols {
                     let circle = Path(ellipseIn: CGRect(x: pt.x - nodeR, y: pt.y - nodeR, width: nodeR * 2, height: nodeR * 2))
                     ctx.fill(circle, with: .color(.teal))
+                    if traceNodes.contains(t.id) { ctx.stroke(circle, with: .color(.cyan), lineWidth: 2.5) }
                     if isSelected { ctx.stroke(circle, with: .color(.accentColor), lineWidth: 2.2) }
                     continue
                 }
                 let w: CGFloat = (nodeR + 4) * 1.8
                 let h: CGFloat = (nodeR + 4) * 2.0
                 let tankRect = CGRect(x: pt.x - w / 2, y: pt.y - h / 2, width: w, height: h)
+                if traceNodes.contains(t.id) {
+                    ctx.stroke(Path(roundedRect: tankRect.insetBy(dx: -5, dy: -5), cornerRadius: 5), with: .color(.cyan), lineWidth: 2.5)
+                }
                 if isSelected {
                     ctx.stroke(Path(roundedRect: tankRect.insetBy(dx: -4, dy: -4), cornerRadius: 4), with: .color(.accentColor), lineWidth: 2.2)
                 }

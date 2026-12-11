@@ -995,6 +995,32 @@ public struct NetworkModel: Hashable, Codable, Sendable {
         return true
     }
 
+    @discardableResult
+    public mutating func reverseLink(id: String) -> Bool {
+        if let idx = pipes.firstIndex(where: { $0.id == id }) {
+            let oldStart = pipes[idx].startNode
+            pipes[idx].startNode = pipes[idx].endNode
+            pipes[idx].endNode = oldStart
+            pipes[idx].vertices.reverse()
+            return true
+        }
+        if let idx = pumps.firstIndex(where: { $0.id == id }) {
+            let oldStart = pumps[idx].startNode
+            pumps[idx].startNode = pumps[idx].endNode
+            pumps[idx].endNode = oldStart
+            pumps[idx].vertices.reverse()
+            return true
+        }
+        if let idx = valves.firstIndex(where: { $0.id == id }) {
+            let oldStart = valves[idx].startNode
+            valves[idx].startNode = valves[idx].endNode
+            valves[idx].endNode = oldStart
+            valves[idx].vertices.reverse()
+            return true
+        }
+        return false
+    }
+
     public func polyline(for linkID: String) -> [Point2D] {
         guard let ep = linkEndpoints(linkID),
               let p1 = nodeCoordinate(ep.start),

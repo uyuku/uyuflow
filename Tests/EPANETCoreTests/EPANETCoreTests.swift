@@ -296,6 +296,141 @@ struct EPANETSelfTest {
             check(false, "SWMM test threw error: \(error)")
         }
 
+        // 9. NetworkReviewer (EPANET & SWMM diagnostics)
+        print("9. Testing NetworkReviewer diagnostics (EPANET & SWMM)...")
+        do {
+            let reviewer = NetworkReviewer()
+            let net1 = try INPParser().parse(url: samplesDir.appendingPathComponent("Net1.inp"))
+            let cleanReport = reviewer.review(model: net1)
+            check(cleanReport.errorCount == 0, "Net1 has 0 review errors (got \(cleanReport.errorCount))")
+
+            var broken = NetworkModel()
+            broken.reservoirs = [Reservoir(id: "R1", x: 0, y: 0, totalHead: 100)]
+            broken.junctions = [
+                Junction(id: "J1", x: 100, y: 0, elevation: 10),
+                Junction(id: "J2", x: 0, y: 100, elevation: 10),
+                Junction(id: "J3", x: 100, y: 100, elevation: 10),
+                Junction(id: "J_ORPHAN", x: 500, y: 500, elevation: 10),
+                Junction(id: "J_CLOSE", x: 100.1, y: 0.1, elevation: 10),
+                Junction(id: "J_ISO1", x: 800, y: 0, elevation: 10),
+                Junction(id: "J_ISO2", x: 900, y: 0, elevation: 10)
+            ]
+            broken.pipes = [
+                Pipe(id: "P1", startNode: "R1", endNode: "J3", length: 140, diameter: 200, roughness: 120),
+                Pipe(id: "P2", startNode: "J1", endNode: "J2", length: 140, diameter: 200, roughness: 120), // crosses P1
+                Pipe(id: "P_SELF", startNode: "J1", endNode: "J1", length: 50, diameter: 100, roughness: 120),
+                Pipe(id: "P_BAD", startNode: "J_ISO1", endNode: "J_ISO2", length: 0, diameter: -10, roughness: 120)
+            ]
+            let badReport = reviewer.review(model: broken)
+            check(badReport.issues.contains { $0.category == .orphanNode && $0.nodeIDs.contains("J_ORPHAN") }, "Detected EPANET orphan node")
+            check(badReport.issues.contains { $0.category == .unsuppliedSubnetwork && $0.nodeIDs.contains("J_ISO1") }, "Detected EPANET unsupplied subnetwork")
+            check(badReport.issues.contains { $0.category == .topology && $0.linkIDs.contains("P_SELF") }, "Detected EPANET self-loop pipe")
+            check(badReport.issues.contains { $0.category == .crossingLinks }, "Detected EPANET crossing pipes")
+            check(badReport.issues.contains { $0.category == .proximity }, "Detected EPANET proximity anomaly")
+            check(badReport.issues.contains { $0.category == .attribute && $0.linkIDs.contains("P_BAD") }, "Detected EPANET invalid diameter/length")
+
+            let cleanSewer = SWMMModel.sampleGravitySewer()
+            let cleanSwmmReport = reviewer.review(swmmModel: cleanSewer)
+            check(cleanSwmmReport.errorCount == 0, "Sample SWMM sewer has 0 review errors (got \(cleanSwmmReport.errorCount))")
+
+            var badSewer = SWMMModel.sampleGravitySewer()
+            badSewer.junctions.append(SWMMJunction(id: "MH-ORPHAN", x: 900, y: 900, invertElev: 50))
+            badSewer.junctions.append(SWMMJunction(id: "MH-ISO1", x: 1200, y: 0, invertElev: 40))
+            badSewer.junctions.append(SWMMJunction(id: "MH-ISO2", x: 1300, y: 0, invertElev: 45))
+            badSewer.conduits.append(SWMMConduit(id: "C-ADVERSE", fromNode: "MH-ISO1", toNode: "MH-ISO2", length: 100, roughness: 0.013, geom1: 0.4))
+            badSewer.conduits.append(SWMMConduit(id: "C-SELF", fromNode: "MH-1", toNode: "MH-1", length: 10, roughness: 0, geom1: 0))
+            let badSwmmReport = reviewer.review(swmmModel: badSewer)
+            check(badSwmmReport.issues.contains { $0.category == .orphanNode && $0.nodeIDs.contains("MH-ORPHAN") }, "Detected SWMM orphan node")
+            check(badSwmmReport.issues.contains { $0.category == .unsuppliedSubnetwork && $0.nodeIDs.contains("MH-ISO1") }, "Detected SWMM no-outfall subnetwork")
+            check(badSwmmReport.issues.contains { $0.category == .topology && $0.linkIDs.contains("C-ADVERSE") }, "Detected SWMM adverse conduit slope")
+            check(badSwmmReport.issues.contains { $0.category == .topology && $0.linkIDs.contains("C-SELF") }, "Detected SWMM self-loop conduit")
+            print("   -> NetworkReviewer OK (EPANET issues=\(badReport.issues.count), SWMM issues=\(badSwmmReport.issues.count))")
+        } catch {
+            check(false, "NetworkReviewer test threw error: \(error)")
+        }
+
+        // 10. NetworkTracer & Dijkstra HGL Path Profile (EPANET & SWMM)
+        print("10. Testing NetworkTracer & Dijkstra HGL profile (EPANET & SWMM)...")
+        do {
+            let tracer = NetworkTracer()
+            let net1 = try INPParser().parse(url: samplesDir.appendingPathComponent("Net1.inp"))
+            let net1Res = EpanetEngine().run(model: net1)
+            let down = tracer.trace(model: net1, results: net1Res, period: 0, startNodeID: "9", direction: .downstream)
+            check(down.nodeIDs.count == net1.allNodeIDs.count, "EPANET downstream trace from reservoir 9 reaches all nodes (got \(down.nodeIDs.count))")
+            let up = tracer.trace(model: net1, results: net1Res, period: 0, startNodeID: "32", direction: .upstream)
+            check(up.nodeIDs.contains("9"), "EPANET upstream trace from junction 32 reaches reservoir 9")
+
+            let hgl = tracer.shortestPathProfile(model: net1, results: net1Res, period: 0, from: "9", to: "32")
+            check(hgl != nil, "EPANET shortest-path HGL profile computed")
+            check((hgl?.points.count ?? 0) >= 3, "EPANET HGL path has >= 3 nodes (got \(hgl?.points.count ?? 0))")
+            check((hgl?.totalLength ?? 0) > 1000, "EPANET HGL path total length > 1000 (got \(hgl?.totalLength ?? 0))")
+
+            let sewer = SWMMModel.sampleGravitySewer()
+            let sewerRes = SWMMEngine().run(model: sewer)
+            let sDown = tracer.trace(swmmModel: sewer, results: sewerRes, period: sewerRes.periodCount - 1, startNodeID: "MH-1", direction: .downstream)
+            check(sDown.nodeIDs.contains("OF-1"), "SWMM downstream trace from MH-1 reaches OF-1")
+            let sUp = tracer.trace(swmmModel: sewer, results: sewerRes, period: sewerRes.periodCount - 1, startNodeID: "OF-1", direction: .upstream)
+            check(sUp.nodeIDs.contains("MH-1") && sUp.nodeIDs.contains("MH-2"), "SWMM upstream trace from OF-1 reaches MH-1 and MH-2")
+
+            let sHGL = tracer.shortestPathProfile(swmmModel: sewer, results: sewerRes, period: sewerRes.periodCount - 1, from: "MH-1", to: "OF-1")
+            check(sHGL != nil && (sHGL?.points.count ?? 0) == 4, "SWMM HGL path MH-1 -> OF-1 has 4 nodes (got \(sHGL?.points.count ?? 0))")
+            print("   -> NetworkTracer & HGL Profile OK (EPANET path=\(hgl?.points.count ?? 0) nodes, SWMM path=\(sHGL?.points.count ?? 0) nodes)")
+        } catch {
+            check(false, "NetworkTracer test threw error: \(error)")
+        }
+
+        // 11. Link reversal, PipeMaterialPreset, and SWMM KML/KMZ/GeoJSON export
+        print("11. Testing link reversal, material presets, and SWMM KML/KMZ/GeoJSON export...")
+        do {
+            var epModel = NetworkModel()
+            epModel.pipes = [Pipe(id: "P1", startNode: "A", endNode: "B", vertices: [Point2D(x: 1, y: 1), Point2D(x: 2, y: 2)])]
+            check(epModel.reverseLink(id: "P1"), "EPANET reverseLink succeeded")
+            check(epModel.pipes[0].startNode == "B" && epModel.pipes[0].endNode == "A", "EPANET pipe endpoints swapped")
+            check(epModel.pipes[0].vertices.first == Point2D(x: 2, y: 2), "EPANET pipe vertices reversed")
+
+            var swModel = SWMMModel.sampleGravitySewer()
+            swModel.conduits[0].inOffset = 0.25
+            swModel.conduits[0].outOffset = 0.05
+            swModel.conduits[0].vertices = [Point2D(x: 10, y: 10), Point2D(x: 20, y: 20)]
+            let origFrom = swModel.conduits[0].fromNode
+            let origTo = swModel.conduits[0].toNode
+            check(swModel.reverseLink(id: swModel.conduits[0].id), "SWMM reverseLink succeeded")
+            check(swModel.conduits[0].fromNode == origTo && swModel.conduits[0].toNode == origFrom, "SWMM conduit endpoints swapped")
+            check(swModel.conduits[0].inOffset == 0.05 && swModel.conduits[0].outOffset == 0.25, "SWMM conduit offsets swapped")
+            check(swModel.conduits[0].vertices.first == Point2D(x: 20, y: 20), "SWMM conduit vertices reversed")
+
+            let pvc = PipeMaterialPreset.epanetPresets.first { $0.name.contains("PVC") }!
+            check(pvc.epanetRoughness(for: .hw, isSI: true) == 150, "PVC H-W roughness == 150")
+            check(abs(pvc.epanetRoughness(for: .dw, isSI: true) - 0.0015) < 1e-6, "PVC D-W SI roughness == 0.0015 mm")
+            check(pvc.epanetRoughness(for: .cm, isSI: true) == 0.009, "PVC Manning n == 0.009")
+
+            let sewer = SWMMModel.sampleGravitySewer()
+            let sewerRes = SWMMEngine().run(model: sewer)
+            let crs = CoordinateTransform.guessCRS(for: sewer)
+            let swmmGeoJSON = try GeoJSONExporter().generateSWMMGeoJSON(model: sewer, results: sewerRes, crs: crs, period: sewerRes.periodCount - 1)
+            let parsed = try JSONSerialization.jsonObject(with: swmmGeoJSON) as? [String: Any]
+            check(parsed?["type"] as? String == "FeatureCollection", "SWMM GeoJSON valid FeatureCollection")
+
+            let swmmKML = KMLExporter().generateSWMMKML(model: sewer, results: sewerRes, crs: crs, documentName: "SWMM Test", periodIndex: sewerRes.periodCount - 1)
+            check(swmmKML.contains("<kml xmlns=\"http://www.opengis.net/kml/2.2\">"), "SWMM KML valid header")
+            check(swmmKML.contains("Conduits (3)"), "SWMM KML contains Conduits folder")
+
+            let tmpSwmmKMZ = FileManager.default.temporaryDirectory.appendingPathComponent("swmm_test_\(UUID().uuidString).kmz")
+            defer { try? FileManager.default.removeItem(at: tmpSwmmKMZ) }
+            try KMLExporter().exportSWMMKMZ(model: sewer, results: sewerRes, crs: crs, documentName: "SWMM Test", nodeParameter: .depth, linkParameter: .flow, periodIndex: sewerRes.periodCount - 1, includeLabels: true, to: tmpSwmmKMZ)
+            let unzipProc = Process()
+            unzipProc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            unzipProc.arguments = ["-t", tmpSwmmKMZ.path]
+            unzipProc.standardOutput = Pipe()
+            unzipProc.standardError = Pipe()
+            try unzipProc.run()
+            unzipProc.waitUntilExit()
+            check(unzipProc.terminationStatus == 0, "unzip -t verified SWMM KMZ integrity")
+            print("   -> Link Reversal, Material Presets & SWMM Export OK")
+        } catch {
+            check(false, "Section 11 test threw error: \(error)")
+        }
+
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")
         if failures > 0 { exit(1) }
     }

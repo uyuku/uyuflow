@@ -523,6 +523,39 @@ public struct SWMMModel: Hashable, Codable, Sendable {
         weirs.removeAll { $0.fromNode == nodeID || $0.toNode == nodeID }
     }
 
+    @discardableResult
+    public mutating func reverseLink(id: String) -> Bool {
+        if let i = conduits.firstIndex(where: { $0.id == id }) {
+            let oldFrom = conduits[i].fromNode
+            conduits[i].fromNode = conduits[i].toNode
+            conduits[i].toNode = oldFrom
+            conduits[i].vertices.reverse()
+            let oldIn = conduits[i].inOffset
+            conduits[i].inOffset = conduits[i].outOffset
+            conduits[i].outOffset = oldIn
+            return true
+        }
+        if let i = pumps.firstIndex(where: { $0.id == id }) {
+            let oldFrom = pumps[i].fromNode
+            pumps[i].fromNode = pumps[i].toNode
+            pumps[i].toNode = oldFrom
+            return true
+        }
+        if let i = orifices.firstIndex(where: { $0.id == id }) {
+            let oldFrom = orifices[i].fromNode
+            orifices[i].fromNode = orifices[i].toNode
+            orifices[i].toNode = oldFrom
+            return true
+        }
+        if let i = weirs.firstIndex(where: { $0.id == id }) {
+            let oldFrom = weirs[i].fromNode
+            weirs[i].fromNode = weirs[i].toNode
+            weirs[i].toNode = oldFrom
+            return true
+        }
+        return false
+    }
+
     public static func sampleGravitySewer() -> SWMMModel {
         var m = SWMMModel()
         m.title = ["Sample Sanitary Sewer Network (SWMM 5)"]

@@ -491,31 +491,45 @@ struct GroupEditSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
 
-    @State private var targetType: Int = 0 // 0=Junctions, 1=Pipes
-    @State private var propertyChoice: Int = 0 // Junction: 0=BaseDemand,1=Elevation; Pipe: 0=Diameter,1=Roughness,2=Bulk
+    @State private var targetType: Int = 0 // 0=Junctions/Manholes, 1=Pipes/Conduits
+    @State private var propertyChoice: Int = 0
     @State private var opChoice: Int = 0 // 0=Replace, 1=Multiply, 2=Add
     @State private var value: Double = 1.0
     @State private var onlyRegionSelected: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Group Edit").font(.headline)
+            Text(state.engineMode == .swmm ? "Group Edit (SWMM)" : "Group Edit").font(.headline)
             Form {
                 Picker("For all", selection: $targetType) {
-                    Text("Junctions").tag(0)
-                    Text("Pipes").tag(1)
+                    Text(state.engineMode == .swmm ? "Manholes" : "Junctions").tag(0)
+                    Text(state.engineMode == .swmm ? "Conduits" : "Pipes").tag(1)
                 }
-                Toggle("Only items in selected region (\(targetType == 0 ? state.regionSelectedNodes.count : state.regionSelectedLinks.count))", isOn: $onlyRegionSelected)
-                    .disabled(targetType == 0 ? state.regionSelectedNodes.isEmpty : state.regionSelectedLinks.isEmpty)
+                if state.engineMode == .epanet {
+                    Toggle("Only items in selected region (\(targetType == 0 ? state.regionSelectedNodes.count : state.regionSelectedLinks.count))", isOn: $onlyRegionSelected)
+                        .disabled(targetType == 0 ? state.regionSelectedNodes.isEmpty : state.regionSelectedLinks.isEmpty)
+                }
 
                 Picker("Property", selection: $propertyChoice) {
-                    if targetType == 0 {
-                        Text("Base Demand").tag(0)
-                        Text("Elevation").tag(1)
+                    if state.engineMode == .swmm {
+                        if targetType == 0 {
+                            Text("Invert Elevation").tag(0)
+                            Text("Max Depth").tag(1)
+                            Text("Base Inflow").tag(2)
+                        } else {
+                            Text("Diameter / Geom1").tag(0)
+                            Text("Manning n").tag(1)
+                            Text("Length").tag(2)
+                        }
                     } else {
-                        Text("Diameter").tag(0)
-                        Text("Roughness").tag(1)
-                        Text("Length").tag(2)
+                        if targetType == 0 {
+                            Text("Base Demand").tag(0)
+                            Text("Elevation").tag(1)
+                        } else {
+                            Text("Diameter").tag(0)
+                            Text("Roughness").tag(1)
+                            Text("Length").tag(2)
+                        }
                     }
                 }
                 Picker("Action", selection: $opChoice) {
@@ -538,7 +552,7 @@ struct GroupEditSheet: View {
             }
         }
         .padding()
-        .frame(width: 430, height: 330)
+        .frame(width: 430, height: 340)
         .onAppear {
             onlyRegionSelected = !state.regionSelectedNodes.isEmpty || !state.regionSelectedLinks.isEmpty
         }
@@ -553,6 +567,24 @@ struct GroupEditSheet: View {
     }
 
     private func applyGroupEdit() {
+        if state.engineMode == .swmm {
+            state.mutateSWMM { m in
+                if targetType == 0 {
+                    for i in m.junctions.indices {
+                        if propertyChoice == 0 { m.junctions[i].invertElev = applyOp(m.junctions[i].invertElev) }
+                        else if propertyChoice == 1 { m.junctions[i].maxDepth = applyOp(m.junctions[i].maxDepth) }
+                        else { m.junctions[i].baseInflow = applyOp(m.junctions[i].baseInflow) }
+                    }
+                } else {
+                    for i in m.conduits.indices {
+                        if propertyChoice == 0 { m.conduits[i].geom1 = applyOp(m.conduits[i].geom1) }
+                        else if propertyChoice == 1 { m.conduits[i].roughness = applyOp(m.conduits[i].roughness) }
+                        else { m.conduits[i].length = applyOp(m.conduits[i].length) }
+                    }
+                }
+            }
+            return
+        }
         state.mutateModel { m in
             if targetType == 0 {
                 for i in m.junctions.indices {
@@ -1141,7 +1173,7 @@ struct KMLExportSheet: View {
         case 2: return .transverseMercator(name: "ITRF96 / TUREF TM\(Int(tmCentralMeridian))", centralMeridian: tmCentralMeridian, scaleFactor: 1.0, falseEasting: 500_000, falseNorthing: 0)
         case 3: return .webMercator
         default:
-            let c = state.model.computedBounds.center
+            let c = (state.engineMode == .swmm ? state.swmmModel.computedBounds : state.model.computedBounds).center
             return .localAnchor(originX: c.x, originY: c.y, originLat: localLat, originLon: localLon, metersPerUnit: localMetersPerUnit, rotationDegrees: 0)
         }
     }
@@ -1150,7 +1182,8 @@ struct KMLExportSheet: View {
         let crs = buildCRS()
         state.projectCRS = crs
         let ext = exportFormatKMZ ? "kmz" : "kml"
-        let baseName = state.currentFileURL?.deletingPathExtension().lastPathComponent ?? "EPANET_Network"
+        let defaultName = state.engineMode == .swmm ? "SWMM_Network" : "EPANET_Network"
+        let baseName = state.currentFileURL?.deletingPathExtension().lastPathComponent ?? defaultName
 
         let panel = NSSavePanel()
         panel.title = "Export Google Earth \(ext.uppercased())"
@@ -1158,21 +1191,29 @@ struct KMLExportSheet: View {
         panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .xml]
 
         if panel.runModal() == .OK, let url = panel.url {
-            let opts = KMLExportOptions(
-                documentName: baseName,
-                crs: crs,
-                nodeParameter: nodeParam,
-                linkParameter: linkParam,
-                periodIndex: periodIndex,
-                includeTimestamps: includeTimestamps,
-                extrudeHydraulicGrade: extrude3DHGL,
-                includeLabels: includeLabels
-            )
             do {
-                if exportFormatKMZ {
-                    try KMLExporter().exportKMZ(model: state.model, results: state.results, options: opts, to: url)
+                if state.engineMode == .swmm {
+                    if exportFormatKMZ {
+                        try KMLExporter().exportSWMMKMZ(model: state.swmmModel, results: state.swmmResults, crs: crs, documentName: baseName, nodeParameter: state.swmmNodeParam, linkParameter: state.swmmLinkParam, periodIndex: periodIndex, includeLabels: includeLabels, to: url)
+                    } else {
+                        try KMLExporter().exportSWMMKML(model: state.swmmModel, results: state.swmmResults, crs: crs, documentName: baseName, nodeParameter: state.swmmNodeParam, linkParameter: state.swmmLinkParam, periodIndex: periodIndex, includeLabels: includeLabels, to: url)
+                    }
                 } else {
-                    try KMLExporter().exportKML(model: state.model, results: state.results, options: opts, to: url)
+                    let opts = KMLExportOptions(
+                        documentName: baseName,
+                        crs: crs,
+                        nodeParameter: nodeParam,
+                        linkParameter: linkParam,
+                        periodIndex: periodIndex,
+                        includeTimestamps: includeTimestamps,
+                        extrudeHydraulicGrade: extrude3DHGL,
+                        includeLabels: includeLabels
+                    )
+                    if exportFormatKMZ {
+                        try KMLExporter().exportKMZ(model: state.model, results: state.results, options: opts, to: url)
+                    } else {
+                        try KMLExporter().exportKML(model: state.model, results: state.results, options: opts, to: url)
+                    }
                 }
                 state.lastRunMessage = "Exported \(url.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([url])

@@ -201,6 +201,31 @@ public struct CoordinateTransform: Sendable {
         )
     }
 
+    /// Heuristic guess of likely CRS from a SWMM network bounding box.
+    public static func guessCRS(for swmmModel: SWMMModel) -> CRSDefinition {
+        let b = swmmModel.computedBounds
+        if abs(b.minX) <= 180 && abs(b.maxX) <= 180 && abs(b.minY) <= 90 && abs(b.maxY) <= 90
+            && b.width < 5 && b.height < 5
+            && (abs(b.center.x) > 0.01 || abs(b.center.y) > 0.01)
+            && b.minX.truncatingRemainder(dividingBy: 1) != 0 && b.width < 1.0 {
+            return .wgs84
+        }
+        if b.minX >= 100_000 && b.maxX <= 900_000 && b.minY >= 1_000_000 && b.maxY <= 9_500_000 {
+            return .utm(zone: 36, northern: true)
+        }
+        if abs(b.minX) > 1_000_000 && abs(b.maxX) <= 20_040_000 && abs(b.minY) > 1_000_000 && abs(b.maxY) <= 20_040_000 {
+            return .webMercator
+        }
+        return .localAnchor(
+            originX: b.center.x,
+            originY: b.center.y,
+            originLat: 39.9208,
+            originLon: 32.8541,
+            metersPerUnit: swmmModel.options.flowUnits.isSI ? 1.0 : 0.3048,
+            rotationDegrees: 0
+        )
+    }
+
     // MARK: - Transverse Mercator Math (USGS / Snyder Formulas on WGS84)
 
     private static func forwardTransverseMercator(
