@@ -372,71 +372,314 @@ struct MapDisplayOptionsSheet: View {
 struct FindDialogSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var searchKind: Int = 0 // 0=Node, 1=Link
+
+    enum FindMode: Int, CaseIterable {
+        case node = 0
+        case link = 1
+        case sources = 2
+
+        var title: String {
+            switch self {
+            case .node: return "Node"
+            case .link: return "Link"
+            case .sources: return "Sources"
+            }
+        }
+    }
+
+    struct FoundRelatedItem: Identifiable, Hashable {
+        let id: String
+        let subtitle: String
+        let isNode: Bool
+    }
+
+    @State private var mode: FindMode = .node
     @State private var queryID: String = ""
-    @State private var notFound: Bool = false
+    @State private var relatedItems: [FoundRelatedItem] = []
+    @State private var statusMessage: String? = nil
+    @State private var isError: Bool = false
+
+    private var listBoxTitle: String {
+        switch mode {
+        case .node: return "Adjacent Links"
+        case .link: return "Connected Nodes"
+        case .sources: return state.engineMode == .swmm ? "Source / Outfall Nodes" : "Source Nodes"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Map Finder").font(.headline)
-            Picker("", selection: $searchKind) {
-                Text("Node").tag(0)
-                Text("Link").tag(1)
-            }
-            .pickerStyle(.segmented)
-
-            TextField("Enter ID...", text: $queryID)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { performFind() }
-
-            if notFound {
-                Text("No matching \(searchKind == 0 ? "node" : "link") ID found.").font(.caption).foregroundStyle(.red)
-            }
-
             HStack {
+                Text("Map Finder").font(.headline)
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Find") { performFind() }.buttonStyle(.borderedProminent)
+                Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            HStack(alignment: .top, spacing: 14) {
+                // Left column: Find radio group + Find button (classic EPANET Map Finder layout)
+                VStack(alignment: .leading, spacing: 10) {
+                    GroupBox("Find") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(FindMode.allCases, id: \.self) { m in
+                                Button {
+                                    mode = m
+                                    statusMessage = nil
+                                    isError = false
+                                    if m == .sources {
+                                        populateSources()
+                                    } else {
+                                        relatedItems = []
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: mode == m ? "largecircle.fill.circle" : "circle")
+                                            .foregroundStyle(mode == m ? Color.accentColor : .secondary)
+                                        Text(m.title)
+                                            .foregroundStyle(.primary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                    }
+
+                    Button("Find") {
+                        performFind()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .keyboardShortcut(.defaultAction)
+
+                    Spacer()
+                }
+                .frame(width: 125)
+
+                // Right column: ID field + Adjacent Links / Connected Nodes / Sources list
+                VStack(alignment: .leading, spacing: 10) {
+                    GroupBox("ID") {
+                        TextField(mode == .sources ? "All Sources" : "Enter \(mode.title) ID...", text: $queryID)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(mode == .sources)
+                            .onSubmit { performFind() }
+                            .padding(4)
+                    }
+
+                    GroupBox(listBoxTitle) {
+                        if relatedItems.isEmpty {
+                            VStack {
+                                Spacer()
+                                Text(mode == .sources ? "Click Find to list source nodes" : "No items")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(relatedItems) { item in
+                                        Button {
+                                            focusItem(item)
+                                        } label: {
+                                            HStack {
+                                                Text(item.id)
+                                                    .font(.system(size: 12, design: .monospaced))
+                                                    .foregroundStyle(.primary)
+                                                Spacer()
+                                                if !item.subtitle.isEmpty {
+                                                    Text(item.subtitle)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(4)
+                            }
+                        }
+                    }
+                    .frame(minHeight: 135)
+                }
+            }
+
+            if let msg = statusMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(isError ? .red : .secondary)
             }
         }
         .padding()
-        .frame(width: 340, height: 175)
+        .frame(width: 420, height: 315)
+        .onAppear {
+            // Pre-fill ID if an element is currently selected on the map
+            if state.engineMode == .swmm, let sel = state.swmmSelection {
+                mode = sel.kind.isNode ? .node : .link
+                queryID = sel.id
+                performFind()
+            } else if state.engineMode == .epanet, let sel = state.selectedElement, sel.kind != .label {
+                mode = sel.kind.isNode ? .node : .link
+                queryID = sel.id
+                performFind()
+            }
+        }
     }
 
     private func performFind() {
-        let trimmed = queryID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if state.engineMode == .swmm {
-            if searchKind == 0, let k = state.swmmModel.nodeKind(trimmed) {
-                state.swmmSelection = SWMMSelection(kind: k, id: trimmed)
-                if let pt = state.swmmModel.nodeCoordinate(trimmed) { state.centerOnWorldPoint = pt }
-                dismiss()
-                return
-            } else if searchKind == 1, let k = state.swmmModel.linkKind(trimmed) {
-                state.swmmSelection = SWMMSelection(kind: k, id: trimmed)
-                let pts = state.swmmModel.polyline(for: trimmed)
-                if pts.count >= 2 {
-                    state.centerOnWorldPoint = Point2D(x: (pts.first!.x + pts.last!.x) / 2, y: (pts.first!.y + pts.last!.y) / 2)
-                }
-                dismiss()
-                return
-            }
-            notFound = true
+        if mode == .sources {
+            populateSources()
             return
         }
-        if searchKind == 0 {
-            if let k = state.model.nodeKind(trimmed) {
-                state.focusOnElement(kind: k, id: trimmed)
-                dismiss()
+        let trimmed = queryID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            relatedItems = []
+            statusMessage = "Enter a \(mode.title.lowercased()) ID."
+            isError = true
+            return
+        }
+
+        if state.engineMode == .swmm {
+            if mode == .node {
+                guard let kind = state.swmmModel.nodeKind(trimmed) else {
+                    relatedItems = []
+                    statusMessage = "No matching SWMM node '\(trimmed)' found."
+                    isError = true
+                    return
+                }
+                state.focusOnSWMMElement(kind: kind, id: trimmed)
+                var adj: [FoundRelatedItem] = []
+                for c in state.swmmModel.conduits where c.fromNode == trimmed || c.toNode == trimmed {
+                    adj.append(FoundRelatedItem(id: c.id, subtitle: "Conduit (\(c.fromNode) → \(c.toNode))", isNode: false))
+                }
+                for p in state.swmmModel.pumps where p.fromNode == trimmed || p.toNode == trimmed {
+                    adj.append(FoundRelatedItem(id: p.id, subtitle: "Pump", isNode: false))
+                }
+                for o in state.swmmModel.orifices where o.fromNode == trimmed || o.toNode == trimmed {
+                    adj.append(FoundRelatedItem(id: o.id, subtitle: "Orifice", isNode: false))
+                }
+                for w in state.swmmModel.weirs where w.fromNode == trimmed || w.toNode == trimmed {
+                    adj.append(FoundRelatedItem(id: w.id, subtitle: "Weir", isNode: false))
+                }
+                relatedItems = adj
+                statusMessage = "Found \(kind.rawValue) '\(trimmed)' — \(adj.count) adjacent link(s)."
+                isError = false
+            } else {
+                guard let kind = state.swmmModel.linkKind(trimmed),
+                      let ep = state.swmmModel.linkEndpoints(trimmed) else {
+                    relatedItems = []
+                    statusMessage = "No matching SWMM link '\(trimmed)' found."
+                    isError = true
+                    return
+                }
+                state.focusOnSWMMElement(kind: kind, id: trimmed)
+                relatedItems = [
+                    FoundRelatedItem(id: ep.start, subtitle: "From Node", isNode: true),
+                    FoundRelatedItem(id: ep.end, subtitle: "To Node", isNode: true)
+                ]
+                statusMessage = "Found \(kind.rawValue) '\(trimmed)'."
+                isError = false
+            }
+            return
+        }
+
+        // EPANET mode
+        if mode == .node {
+            guard let kind = state.model.nodeKind(trimmed) else {
+                relatedItems = []
+                statusMessage = "No matching node '\(trimmed)' found."
+                isError = true
                 return
+            }
+            state.focusOnElement(kind: kind, id: trimmed)
+            var adj: [FoundRelatedItem] = []
+            for p in state.model.pipes where p.startNode == trimmed || p.endNode == trimmed {
+                adj.append(FoundRelatedItem(id: p.id, subtitle: "Pipe (\(p.startNode) → \(p.endNode))", isNode: false))
+            }
+            for p in state.model.pumps where p.startNode == trimmed || p.endNode == trimmed {
+                adj.append(FoundRelatedItem(id: p.id, subtitle: "Pump (\(p.startNode) → \(p.endNode))", isNode: false))
+            }
+            for v in state.model.valves where v.startNode == trimmed || v.endNode == trimmed {
+                adj.append(FoundRelatedItem(id: v.id, subtitle: "Valve (\(v.startNode) → \(v.endNode))", isNode: false))
+            }
+            relatedItems = adj
+            statusMessage = "Found \(kind.rawValue) '\(trimmed)' — \(adj.count) adjacent link(s)."
+            isError = false
+        } else {
+            guard let kind = state.model.linkKind(trimmed),
+                  let ep = state.model.linkEndpoints(trimmed) else {
+                relatedItems = []
+                statusMessage = "No matching link '\(trimmed)' found."
+                isError = true
+                return
+            }
+            state.focusOnElement(kind: kind, id: trimmed)
+            relatedItems = [
+                FoundRelatedItem(id: ep.start, subtitle: "Start Node", isNode: true),
+                FoundRelatedItem(id: ep.end, subtitle: "End Node", isNode: true)
+            ]
+            statusMessage = "Found \(kind.rawValue) '\(trimmed)'."
+            isError = false
+        }
+    }
+
+    private func populateSources() {
+        var items: [FoundRelatedItem] = []
+        if state.engineMode == .swmm {
+            for j in state.swmmModel.junctions where j.baseInflow > 0 {
+                items.append(FoundRelatedItem(id: j.id, subtitle: String(format: "Inflow %.2g", j.baseInflow), isNode: true))
+            }
+            for s in state.swmmModel.storages {
+                items.append(FoundRelatedItem(id: s.id, subtitle: "Storage", isNode: true))
+            }
+            for o in state.swmmModel.outfalls {
+                items.append(FoundRelatedItem(id: o.id, subtitle: "Outfall", isNode: true))
             }
         } else {
-            if let k = state.model.linkKind(trimmed) {
-                state.focusOnElement(kind: k, id: trimmed)
-                dismiss()
-                return
+            for r in state.model.reservoirs {
+                let extra = r.sourceType != nil ? "Reservoir • WQ Source" : "Reservoir"
+                items.append(FoundRelatedItem(id: r.id, subtitle: extra, isNode: true))
+            }
+            for t in state.model.tanks {
+                let extra = t.sourceType != nil ? "Tank • WQ Source" : "Tank"
+                items.append(FoundRelatedItem(id: t.id, subtitle: extra, isNode: true))
+            }
+            for j in state.model.junctions {
+                if j.sourceType != nil || (j.sourceQuality ?? 0) != 0 {
+                    items.append(FoundRelatedItem(id: j.id, subtitle: "WQ Source (\(j.sourceType?.rawValue ?? "SRC"))", isNode: true))
+                } else if j.baseDemand < 0 {
+                    items.append(FoundRelatedItem(id: j.id, subtitle: "Inflow Junction", isNode: true))
+                }
             }
         }
-        notFound = true
+        relatedItems = items
+        statusMessage = items.isEmpty ? "No source nodes found." : "Found \(items.count) source node(s). Click any item to focus."
+        isError = items.isEmpty
+        if let first = items.first {
+            focusItem(first)
+        }
+    }
+
+    private func focusItem(_ item: FoundRelatedItem) {
+        if state.engineMode == .swmm {
+            if item.isNode, let k = state.swmmModel.nodeKind(item.id) {
+                state.focusOnSWMMElement(kind: k, id: item.id)
+            } else if !item.isNode, let k = state.swmmModel.linkKind(item.id) {
+                state.focusOnSWMMElement(kind: k, id: item.id)
+            }
+        } else {
+            if item.isNode, let k = state.model.nodeKind(item.id) {
+                state.focusOnElement(kind: k, id: item.id)
+            } else if !item.isNode, let k = state.model.linkKind(item.id) {
+                state.focusOnElement(kind: k, id: item.id)
+            }
+        }
     }
 }
 
@@ -444,46 +687,220 @@ struct QueryDialogSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
 
+    struct QueryMatchRow: Identifiable {
+        let id: String
+        let value: Double
+    }
+
+    @State private var swmmNodeParam: SWMMNodeParameter = .depth
+    @State private var swmmLinkParam: SWMMLinkParameter = .capacity
+    @State private var matchedRows: [QueryMatchRow] = []
+    @State private var hasSubmitted: Bool = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Map Query").font(.headline)
-            Form {
-                Picker("Find", selection: $state.mapQuery.targetIsNodes) {
-                    Text("Nodes").tag(true)
-                    Text("Links").tag(false)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Query").font(.headline)
+                Spacer()
+                Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            // Classic EPANET stacked Query controls
+            Picker("", selection: $state.mapQuery.targetIsNodes) {
+                Text("Find Nodes with").tag(true)
+                Text("Find Links with").tag(false)
+            }
+            .labelsHidden()
+
+            if state.engineMode == .swmm {
                 if state.mapQuery.targetIsNodes {
-                    Picker("With Parameter", selection: $state.mapQuery.nodeParam) {
+                    Picker("", selection: $swmmNodeParam) {
+                        ForEach(SWMMNodeParameter.allCases) { p in Text(p.rawValue).tag(p) }
+                    }
+                    .labelsHidden()
+                } else {
+                    Picker("", selection: $swmmLinkParam) {
+                        ForEach(SWMMLinkParameter.allCases) { p in Text(p.rawValue).tag(p) }
+                    }
+                    .labelsHidden()
+                }
+            } else {
+                if state.mapQuery.targetIsNodes {
+                    Picker("", selection: $state.mapQuery.nodeParam) {
                         ForEach(NodeParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
                     }
+                    .labelsHidden()
                 } else {
-                    Picker("With Parameter", selection: $state.mapQuery.linkParam) {
+                    Picker("", selection: $state.mapQuery.linkParam) {
                         ForEach(LinkParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
                     }
+                    .labelsHidden()
                 }
-                Picker("Condition", selection: $state.mapQuery.op) {
-                    ForEach(QueryOperator.allCases) { o in Text(o.rawValue).tag(o) }
-                }
-                TextField("Value", value: $state.mapQuery.threshold, format: .number)
             }
-            .formStyle(.grouped)
 
-            HStack {
-                Button("Clear Query") {
-                    state.mapQuery.isActive = false
-                    dismiss()
-                }
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            Picker("", selection: $state.mapQuery.op) {
+                ForEach(QueryOperator.allCases) { o in Text(o.rawValue).tag(o) }
+            }
+            .labelsHidden()
+
+            HStack(spacing: 8) {
+                TextField("Value", value: $state.mapQuery.threshold, format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { runQuery() }
                 Button("Submit") {
-                    state.mapQuery.isActive = true
-                    dismiss()
+                    runQuery()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+
+            // Results box (matching EPANET's bottom results box + clickable matches)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(hasSubmitted ? "\(matchedRows.count) item(s) found" : "Submit a query to highlight matching items on the map")
+                        .font(.caption)
+                        .foregroundStyle(hasSubmitted && !matchedRows.isEmpty ? .primary : .secondary)
+                    Spacer()
+                    if state.mapQuery.isActive || hasSubmitted {
+                        Button("Clear Query") {
+                            state.mapQuery.isActive = false
+                            matchedRows = []
+                            hasSubmitted = false
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                GroupBox {
+                    if !hasSubmitted {
+                        Text("Results will appear here.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if matchedRows.isEmpty {
+                        Text("0 items match the criteria.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(matchedRows) { row in
+                                    Button {
+                                        focusMatch(id: row.id)
+                                    } label: {
+                                        HStack {
+                                            Text(row.id)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            Text(String(format: "%.3f", row.value))
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(2)
+                        }
+                    }
+                }
+                .frame(minHeight: 130)
             }
         }
         .padding()
-        .frame(width: 400, height: 310)
+        .frame(width: 340, height: 375)
+        .onAppear {
+            if state.mapQuery.isActive {
+                runQuery()
+            }
+        }
+    }
+
+    private func matches(_ val: Double) -> Bool {
+        switch state.mapQuery.op {
+        case .below: return val < state.mapQuery.threshold
+        case .equalTo: return abs(val - state.mapQuery.threshold) <= max(0.01, abs(state.mapQuery.threshold) * 0.01)
+        case .above: return val > state.mapQuery.threshold
+        }
+    }
+
+    private func runQuery() {
+        hasSubmitted = true
+        state.mapQuery.isActive = true
+        var rows: [QueryMatchRow] = []
+
+        if state.engineMode == .swmm {
+            if state.mapQuery.targetIsNodes {
+                for id in state.swmmModel.allNodeIDs {
+                    if let v = state.swmmResults?.nodeValue(id: id, parameter: swmmNodeParam, period: state.currentPeriod),
+                       matches(v) {
+                        rows.append(QueryMatchRow(id: id, value: v))
+                    }
+                }
+            } else {
+                for id in state.swmmModel.allLinkIDs {
+                    if let raw = state.swmmResults?.linkValue(id: id, parameter: swmmLinkParam, period: state.currentPeriod) {
+                        let v = swmmLinkParam == .flow ? abs(raw) : raw
+                        if matches(v) {
+                            rows.append(QueryMatchRow(id: id, value: raw))
+                        }
+                    }
+                }
+            }
+        } else {
+            if state.mapQuery.targetIsNodes {
+                for id in state.model.allNodeIDs {
+                    let val: Double?
+                    if let res = state.results, res.succeeded {
+                        val = res.nodeValue(id: id, parameter: state.mapQuery.nodeParam, period: state.currentPeriod, model: state.model)
+                    } else {
+                        val = state.staticNodeValue(id: id, param: state.mapQuery.nodeParam)
+                    }
+                    if let v = val, matches(v) {
+                        rows.append(QueryMatchRow(id: id, value: v))
+                    }
+                }
+            } else {
+                for id in state.model.allLinkIDs {
+                    let val: Double?
+                    if let res = state.results, res.succeeded {
+                        val = res.linkValue(id: id, parameter: state.mapQuery.linkParam, period: state.currentPeriod, model: state.model)
+                    } else {
+                        val = state.staticLinkValue(id: id, param: state.mapQuery.linkParam)
+                    }
+                    if let raw = val {
+                        let v = state.mapQuery.linkParam == .flow ? abs(raw) : raw
+                        if matches(v) {
+                            rows.append(QueryMatchRow(id: id, value: raw))
+                        }
+                    }
+                }
+            }
+        }
+
+        matchedRows = rows
+    }
+
+    private func focusMatch(id: String) {
+        if state.engineMode == .swmm {
+            if state.mapQuery.targetIsNodes, let k = state.swmmModel.nodeKind(id) {
+                state.focusOnSWMMElement(kind: k, id: id)
+            } else if !state.mapQuery.targetIsNodes, let k = state.swmmModel.linkKind(id) {
+                state.focusOnSWMMElement(kind: k, id: id)
+            }
+        } else {
+            if state.mapQuery.targetIsNodes, let k = state.model.nodeKind(id) {
+                state.focusOnElement(kind: k, id: id)
+            } else if !state.mapQuery.targetIsNodes, let k = state.model.linkKind(id) {
+                state.focusOnElement(kind: k, id: id)
+            }
+        }
     }
 }
 

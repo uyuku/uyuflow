@@ -70,7 +70,17 @@ struct EPANETSelfTest {
             check(maxPerr < 0.05, "Max round-trip pressure error < 0.05 (got \(maxPerr))")
             check(maxQerr < 0.02, "Max round-trip quality error < 0.02 (got \(maxQerr))")
             check(!fromModel.energySummaries.isEmpty, "Pump energy summaries computed")
+            check(!fromModel.statusReport.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Status report is non-empty (len=\(fromModel.statusReport.count))")
             check(fromModel.statusReport.contains("E P A N E T") || fromModel.statusReport.contains("EPANET"), "Official EPANET status report present (len=\(fromModel.statusReport.count))")
+            check(!fromModel.statusReport.contains("\u{0C}"), "Status report contains no raw form-feed characters")
+            check(fromModel.statusReport.contains("Hydraulic Status"), "Status report includes Hydraulic Status section")
+
+            // Verify Status=No in [REPORT] still produces a populated hydraulic status report
+            var noStatusModel = model
+            noStatusModel.report.status = "No"
+            let noStatusRes = engine.run(model: noStatusModel)
+            check(noStatusRes.succeeded, "Net1 with Status=No succeeded")
+            check(noStatusRes.statusReport.contains("Hydraulic Status"), "Status=No override still populates Hydraulic Status")
             print(String(format: "   -> Net1 OK (25 periods, max ΔP=%.5f, max ΔQ=%.5f, pumps=%d)", maxPerr, maxQerr, fromModel.energySummaries.count))
         } catch {
             check(false, "Net1 threw error: \(error)")
@@ -429,6 +439,107 @@ struct EPANETSelfTest {
             print("   -> Link Reversal, Material Presets & SWMM Export OK")
         } catch {
             check(false, "Section 11 test threw error: \(error)")
+        }
+
+        // 12. OSM Map Area Auto-Network Builder (Rectangle / Circle / Polygon + EPANET & SWMM simulation)
+        print("12. Testing OSM Map Area Auto-Network Builder (EPANET & SWMM)...")
+        do {
+            let rect = MapSelectionArea.rectangle(south: 39.919, west: 32.852, north: 39.923, east: 32.856)
+            let circ = MapSelectionArea.circle(center: GeoCoordinate(latitude: 39.921, longitude: 32.854), radiusMeters: 300)
+            let poly = MapSelectionArea.polygon([
+                GeoCoordinate(latitude: 39.919, longitude: 32.852),
+                GeoCoordinate(latitude: 39.919, longitude: 32.856),
+                GeoCoordinate(latitude: 39.923, longitude: 32.856),
+                GeoCoordinate(latitude: 39.923, longitude: 32.852)
+            ])
+            check(rect.approxAreaSqKm() > 0.1 && rect.approxAreaSqKm() < 0.3, "Rectangle area ~0.15 km² (got \(rect.approxAreaSqKm()))")
+            check(circ.approxAreaSqKm() > 0.25 && circ.approxAreaSqKm() < 0.32, "Circle r=300m area ~0.28 km²")
+            check(poly.contains(GeoCoordinate(latitude: 39.921, longitude: 32.854)), "Polygon contains center point")
+            check(OSMOverpassClient().buildQuery(area: poly, includeServiceRoads: false, includeBuildings: true).contains("poly:"), "Overpass query uses poly filter for polygon")
+
+            // Synthetic Overpass JSON with 2 intersecting roads + 2 buildings
+            let osmJSON = """
+            {
+              "elements": [
+                {
+                  "type": "way", "id": 101,
+                  "tags": { "highway": "residential", "name": "Main St" },
+                  "geometry": [
+                    { "lat": 39.9200, "lon": 32.8530 },
+                    { "lat": 39.9210, "lon": 32.8540 },
+                    { "lat": 39.9220, "lon": 32.8550 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 102,
+                  "tags": { "highway": "secondary", "name": "Cross Ave" },
+                  "geometry": [
+                    { "lat": 39.9220, "lon": 32.8530 },
+                    { "lat": 39.9210, "lon": 32.8540 },
+                    { "lat": 39.9200, "lon": 32.8550 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 201,
+                  "tags": { "building": "apartments", "building:levels": "4" },
+                  "geometry": [
+                    { "lat": 39.9211, "lon": 32.8541 },
+                    { "lat": 39.9211, "lon": 32.8543 },
+                    { "lat": 39.9213, "lon": 32.8543 },
+                    { "lat": 39.9213, "lon": 32.8541 }
+                  ]
+                },
+                {
+                  "type": "way", "id": 202,
+                  "tags": { "building": "house" },
+                  "geometry": [
+                    { "lat": 39.9201, "lon": 32.8531 },
+                    { "lat": 39.9201, "lon": 32.8532 },
+                    { "lat": 39.9202, "lon": 32.8532 },
+                    { "lat": 39.9202, "lon": 32.8531 }
+                  ]
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let extracted = try OSMOverpassClient.parseOverpassJSON(osmJSON)
+            check(extracted.roads.count == 2, "Parsed 2 OSM road ways")
+            check(extracted.buildings.count == 2, "Parsed 2 OSM building polygons")
+
+            // Test EPANET build (aggregated demand) + live EPANET 2.3 simulation
+            var epOpts = OSMNetworkBuildOptions()
+            epOpts.connectionMode = .aggregateOnMains
+            epOpts.fetchElevations = false
+            let epBuilt = try OSMNetworkBuilder().buildEPANET(from: extracted, area: rect, options: epOpts)
+            check(epBuilt.model.junctions.count == 5, "Intersecting roads split into 5 junctions (got \(epBuilt.model.junctions.count))")
+            check(epBuilt.model.reservoirs.count == 1, "Auto-placed 1 supply reservoir")
+            check(epBuilt.model.pipes.count == 5, "4 road pipes + 1 supply feed pipe == 5 (got \(epBuilt.model.pipes.count))")
+            check(epBuilt.connectedBuildings == 2, "Connected 2 buildings to street junctions")
+            let epSim = EpanetEngine().run(model: epBuilt.model)
+            check(epSim.succeeded, "Auto-built EPANET network simulates cleanly: \(epSim.errorMessage ?? "")")
+
+            // Test EPANET build with individual service laterals
+            epOpts.connectionMode = .serviceLaterals
+            let latBuilt = try OSMNetworkBuilder().buildEPANET(from: extracted, area: rect, options: epOpts)
+            check(latBuilt.model.junctions.count == 7, "Service lateral mode adds 2 building nodes (total 7)")
+            check(latBuilt.model.pipes.count == 7, "Service lateral mode adds 2 lateral pipes (total 7)")
+            let latSim = EpanetEngine().run(model: latBuilt.model)
+            check(latSim.succeeded, "Service-lateral EPANET network simulates cleanly: \(latSim.errorMessage ?? "")")
+
+            // Test SWMM build + live SWMM 5.2 simulation
+            var swOpts = OSMNetworkBuildOptions()
+            swOpts.targetEngine = .swmm
+            swOpts.connectionMode = .aggregateOnMains
+            swOpts.fetchElevations = false
+            let swBuilt = try OSMNetworkBuilder().buildSWMM(from: extracted, area: rect, options: swOpts)
+            check(swBuilt.model.outfalls.count == 1, "SWMM auto-assigned 1 outfall")
+            check(swBuilt.model.conduits.count == 4, "SWMM created 4 gravity conduits")
+            let swSim = SWMMEngine().run(model: swBuilt.model)
+            check(swSim.succeeded, "Auto-built SWMM network simulates cleanly: \(swSim.errorMessage ?? "")")
+            print("   -> OSM Auto-Builder OK (EPANET=\(epBuilt.model.pipes.count) pipes, Laterals=\(latBuilt.model.pipes.count) pipes, SWMM=\(swBuilt.model.conduits.count) conduits)")
+        } catch {
+            check(false, "Section 12 OSM Auto-Builder test threw error: \(error)")
         }
 
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")

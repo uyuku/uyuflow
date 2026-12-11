@@ -136,6 +136,7 @@ public enum ActiveSheet: Identifiable {
     case tableDialog
     case kmlImport
     case kmlExport
+    case mapAreaAutoBuild
     case resilienceAnalyzer
     case networkReview
     case helpReference
@@ -161,6 +162,7 @@ public enum ActiveSheet: Identifiable {
         case .tableDialog: return "table"
         case .kmlImport: return "kml-import"
         case .kmlExport: return "kml"
+        case .mapAreaAutoBuild: return "map-area-auto-build"
         case .resilienceAnalyzer: return "resilience"
         case .networkReview: return "network-review"
         case .helpReference: return "help"

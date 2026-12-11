@@ -83,6 +83,8 @@ struct EPANETMacApp: App {
                 Menu("Import") {
                     Button("Network (.inp)...") { state.openPanelAndLoad() }
                     Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
+                    Button("Auto-Build from Map Area (OSM)...") { state.activeSheet = .mapAreaAutoBuild }
+                        .keyboardShortcut("m", modifiers: [.command, .shift])
                     Button("Backdrop Image...") { state.loadBackdropImagePanel() }
                 }
                 Menu("Export") {
@@ -188,6 +190,7 @@ struct EPANETMacApp: App {
                         .disabled(state.activeTrace == nil)
                 }
                 Divider()
+                Button("Auto-Build Network from Map Area...") { state.activeSheet = .mapAreaAutoBuild }
                 Button("Fetch Elevations from Map") { state.fetchAllElevationsFromMap() }
                 Button("Resilience & Pipe Criticality...") { state.activeSheet = .resilienceAnalyzer }
                     .disabled(state.engineMode == .swmm)
@@ -318,6 +321,8 @@ struct MainWorkspaceView: View {
             KMLImportSheet(state: state)
         case .kmlExport:
             KMLExportSheet(state: state)
+        case .mapAreaAutoBuild:
+            MapAreaAutoBuildSheet(state: state)
         case .resilienceAnalyzer:
             ResilienceAnalyzerSheet(state: state)
         case .networkReview:

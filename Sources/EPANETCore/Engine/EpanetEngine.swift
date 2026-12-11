@@ -342,7 +342,8 @@ public final class EpanetEngine: Sendable {
         err = EN_open(project, inpURL.path, rptURL.path, outURL.path)
         if err > 100 {
             let msg = epanetErrorText(code: err)
-            let rpt = (try? String(contentsOf: rptURL, encoding: .utf8)) ?? ""
+            closeIfNeeded()
+            let rpt = Self.readReportFile(at: rptURL)
             return Self.failureResult(model: fallbackModel, message: "EPANET open error (\(err)): \(msg)", statusReport: rpt)
         }
 
@@ -406,16 +407,25 @@ public final class EpanetEngine: Sendable {
         EN_getqualtype(project, &qualCode, &traceNodeIdx)
         let runQuality = (qualCode != Int32(EN_NONE.rawValue))
 
+        // Ensure hydraulic status reporting is enabled so Report -> Status is never blank
+        var currentStatusReportLevel: Double = 0
+        EN_getoption(project, Int32(EN_STATUS_REPORT.rawValue), &currentStatusReportLevel)
+        if Int(currentStatusReportLevel.rounded()) == Int(EN_NO_REPORT.rawValue) {
+            EN_setstatusreport(project, Int32(EN_NORMAL_REPORT.rawValue))
+        }
+
         // Step-by-step Hydraulic Simulation (saved so Water Quality can follow)
         err = EN_openH(project)
         if err > 100 {
-            let rpt = (try? String(contentsOf: rptURL, encoding: .utf8)) ?? ""
+            closeIfNeeded()
+            let rpt = Self.readReportFile(at: rptURL)
             return Self.failureResult(model: fallbackModel, message: "Hydraulic open error (\(err)): \(epanetErrorText(code: err))", statusReport: rpt)
         }
         err = EN_initH(project, Int32(EN_SAVE_AND_INIT.rawValue))
         if err > 100 {
             EN_closeH(project)
-            let rpt = (try? String(contentsOf: rptURL, encoding: .utf8)) ?? ""
+            closeIfNeeded()
+            let rpt = Self.readReportFile(at: rptURL)
             return Self.failureResult(model: fallbackModel, message: "Hydraulic init error (\(err)): \(epanetErrorText(code: err))", statusReport: rpt)
         }
 
@@ -460,7 +470,7 @@ public final class EpanetEngine: Sendable {
             if runErr > 100 {
                 EN_closeH(project)
                 closeIfNeeded()
-                let rpt = (try? String(contentsOf: rptURL, encoding: .utf8)) ?? ""
+                let rpt = Self.readReportFile(at: rptURL)
                 return Self.failureResult(model: fallbackModel, message: "Hydraulic solver failed at \(SimulationResults.formatSeconds(t)) (error \(runErr)): \(epanetErrorText(code: runErr))", statusReport: rpt)
             } else if runErr > 0 {
                 let w = "At \(SimulationResults.formatSeconds(t)): \(epanetErrorText(code: runErr))"
@@ -654,7 +664,16 @@ public final class EpanetEngine: Sendable {
 
         // Flush report by closing first
         closeIfNeeded()
-        let statusReport = (try? String(contentsOf: rptURL, encoding: .utf8)) ?? "Run completed."
+        let rawReport = Self.readReportFile(at: rptURL)
+        let statusReport: String
+        if rawReport.isEmpty {
+            statusReport = """
+            EPANET 2.3 Hydraulic Simulation Completed
+            Nodes: \(nodeIDs.count)   Links: \(linkIDs.count)   Periods: \(timestamps.count)   Units: \(flowUnits.rawValue)
+            """ + (warnings.isEmpty ? "" : "\n\nWarnings:\n" + warnings.joined(separator: "\n"))
+        } else {
+            statusReport = rawReport
+        }
 
         return SimulationResults(
             flowUnits: flowUnits,
@@ -724,6 +743,17 @@ public final class EpanetEngine: Sendable {
         case .imgd: return flowTimesHours * 1.20095 / 24.0
         case .afd: return flowTimesHours * 0.325851 / 24.0
         }
+    }
+
+    private static func readReportFile(at url: URL) -> String {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return "" }
+        let decoded = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? String(decoding: data, as: UTF8.self)
+        return decoded
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\u{0C}", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func failureResult(model: NetworkModel, message: String, statusReport: String = "") -> SimulationResults {

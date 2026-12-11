@@ -3,6 +3,54 @@ import Charts
 import AppKit
 import EPANETCore
 
+// MARK: - Native AppKit Monospaced Report Viewer (Zero SwiftUI Text-Clipping Bugs)
+
+private struct MonospacedReportTextView: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = .textBackgroundColor
+
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 760, height: 480))
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        textView.textColor = .textColor
+        textView.backgroundColor = .textBackgroundColor
+        textView.drawsBackground = true
+        textView.textContainerInset = NSSize(width: 14, height: 12)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = false
+        textView.string = text
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        if textView.string != text {
+            textView.string = text
+            textView.scrollToBeginningOfDocument(nil)
+        }
+    }
+}
+
 // MARK: - Report -> Status
 
 struct StatusReportSheet: View {
@@ -12,8 +60,13 @@ struct StatusReportSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Status Report")
-                    .font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Status Report")
+                        .font(.headline)
+                    Text("\(lineCount) lines • Press ⌘F to search")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Copy") {
                     NSPasteboard.general.clearContents()
@@ -24,23 +77,27 @@ struct StatusReportSheet: View {
             }
             .padding()
             Divider()
-            ScrollView {
-                Text(reportText)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            }
-            .background(Color(nsColor: .textBackgroundColor))
+            MonospacedReportTextView(text: reportText)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 720, height: 520)
+        .frame(width: 760, height: 540)
+    }
+
+    private var lineCount: Int {
+        reportText.components(separatedBy: .newlines).count
     }
 
     private var reportText: String {
         if state.engineMode == .swmm {
-            return state.swmmResults?.statusReport ?? "No SWMM simulation has been run yet.\nChoose Project → Run Analysis (⌘R) to generate a SWMM Status Report."
+            let raw = state.swmmResults?.statusReport.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return raw.isEmpty
+                ? "No SWMM simulation has been run yet.\nChoose Project → Run Analysis (⌘R) to generate a SWMM Status Report."
+                : raw
         }
-        return state.results?.statusReport ?? "No simulation has been run yet.\nChoose Project → Run Analysis (⌘R) to generate a Status Report."
+        let raw = state.results?.statusReport.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty
+            ? "No simulation has been run yet.\nChoose Project → Run Analysis (⌘R) to generate a Status Report."
+            : raw
     }
 }
 
@@ -109,13 +166,15 @@ struct EnergyReportSheet: View {
     }
 }
 
-// MARK: - Report -> Graph (Classic EPANET Graph Selection + Shortest-Path HGL Profile + Native Swift Charts)
+// MARK: - Report -> Graph (Classic EPANET 2.2 Graph Selection + Contour & Frequency Plots + Shortest-Path HGL Profile)
 
 enum GraphTypeChoice: String, CaseIterable, Identifiable {
     case timeSeries = "Time Series"
-    case hglProfile = "HGL Path Profile"
-    case profilePlot = "Custom Profile"
+    case profilePlot = "Profile Plot"
+    case contourPlot = "Contour Plot"
+    case frequencyPlot = "Frequency Plot"
     case systemFlow = "System Flow"
+    case hglProfile = "HGL Path Profile"
 
     var id: String { rawValue }
 }
@@ -128,6 +187,186 @@ private struct ChartPoint: Identifiable {
     let y: Double
 }
 
+private struct ContourSample {
+    let id: String
+    let x: Double
+    let y: Double
+    let value: Double
+}
+
+private struct ContourPlotCanvasView: View {
+    let title: String
+    let subtitle: String
+    let unitLabel: String
+    let samples: [ContourSample]
+    let polylines: [[Point2D]]
+
+    private static func rampColor(_ t: Double) -> Color {
+        let clamped = max(0, min(1, t))
+        let stops: [(Double, Double, Double, Double)] = [
+            (0.00, 0.10, 0.30, 0.85), // Blue
+            (0.25, 0.05, 0.72, 0.82), // Cyan
+            (0.50, 0.16, 0.76, 0.34), // Green
+            (0.75, 0.96, 0.80, 0.12), // Yellow
+            (1.00, 0.88, 0.18, 0.16)  // Red
+        ]
+        for i in 0..<(stops.count - 1) {
+            let a = stops[i], b = stops[i + 1]
+            if clamped >= a.0 && clamped <= b.0 {
+                let f = (clamped - a.0) / max(1e-9, b.0 - a.0)
+                return Color(
+                    red: a.1 + (b.1 - a.1) * f,
+                    green: a.2 + (b.2 - a.2) * f,
+                    blue: a.3 + (b.3 - a.3) * f
+                )
+            }
+        }
+        return Color.red
+    }
+
+    var body: some View {
+        let vals = samples.map(\.value)
+        let minVal = vals.min() ?? 0
+        let maxVal = vals.max() ?? 1
+        let span = max(maxVal - minVal, 1e-6)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(String(format: "Min: %.2f  •  Max: %.2f %@", minVal, maxVal, unitLabel))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            if samples.count < 2 {
+                ContentUnavailableView(
+                    "Insufficient Spatial Data",
+                    systemImage: "map",
+                    description: Text("At least 2 positioned nodes with values are required to render a contour plot.")
+                )
+            } else {
+                GeometryReader { _ in
+                    Canvas { ctx, size in
+                        let pad: CGFloat = 28
+                        let drawW = max(20, size.width - pad * 2)
+                        let drawH = max(20, size.height - pad * 2)
+
+                        let xs = samples.map(\.x)
+                        let ys = samples.map(\.y)
+                        let rawMinX = xs.min() ?? 0
+                        let rawMaxX = xs.max() ?? 1
+                        let rawMinY = ys.min() ?? 0
+                        let rawMaxY = ys.max() ?? 1
+                        let marginX = max((rawMaxX - rawMinX) * 0.08, 1.0)
+                        let marginY = max((rawMaxY - rawMinY) * 0.08, 1.0)
+                        let minX = rawMinX - marginX
+                        let maxX = rawMaxX + marginX
+                        let minY = rawMinY - marginY
+                        let maxY = rawMaxY + marginY
+                        let worldW = max(maxX - minX, 1e-6)
+                        let worldH = max(maxY - minY, 1e-6)
+
+                        let scale = min(drawW / worldW, drawH / worldH)
+                        let offsetX = pad + (drawW - worldW * scale) / 2
+                        let offsetY = pad + (drawH - worldH * scale) / 2
+
+                        func toScreen(_ p: Point2D) -> CGPoint {
+                            CGPoint(
+                                x: offsetX + (p.x - minX) * scale,
+                                y: offsetY + (maxY - p.y) * scale
+                            )
+                        }
+
+                        // Render quantized IDW contour field (72 x 52 grid, 10 contour bands)
+                        let cols = 72
+                        let rows = 52
+                        let cellW = (worldW * scale) / CGFloat(cols)
+                        let cellH = (worldH * scale) / CGFloat(rows)
+                        let bands = 10.0
+
+                        for r in 0..<rows {
+                            let wy = maxY - (Double(r) + 0.5) / Double(rows) * worldH
+                            let sy = offsetY + CGFloat(r) * cellH
+                            for c in 0..<cols {
+                                let wx = minX + (Double(c) + 0.5) / Double(cols) * worldW
+                                var num = 0.0
+                                var den = 0.0
+                                for s in samples {
+                                    let dx = wx - s.x
+                                    let dy = wy - s.y
+                                    let d2 = dx * dx + dy * dy
+                                    if d2 < 1e-12 {
+                                        num = s.value
+                                        den = 1.0
+                                        break
+                                    }
+                                    let w = 1.0 / d2
+                                    num += w * s.value
+                                    den += w
+                                }
+                                let v = den > 0 ? (num / den) : minVal
+                                let norm = max(0, min(1, (v - minVal) / span))
+                                let banded = (norm * bands).rounded(.down) / bands
+                                let rect = CGRect(x: offsetX + CGFloat(c) * cellW, y: sy, width: cellW + 0.6, height: cellH + 0.6)
+                                ctx.fill(Path(rect), with: .color(Self.rampColor(banded).opacity(0.82)))
+                            }
+                        }
+
+                        // Network links overlay
+                        for poly in polylines where poly.count >= 2 {
+                            var path = Path()
+                            path.move(to: toScreen(poly[0]))
+                            for pt in poly.dropFirst() {
+                                path.addLine(to: toScreen(pt))
+                            }
+                            ctx.stroke(path, with: .color(Color.black.opacity(0.45)), lineWidth: 1.4)
+                        }
+
+                        // Node markers
+                        let showLabels = samples.count <= 40
+                        for s in samples {
+                            let pt = toScreen(Point2D(x: s.x, y: s.y))
+                            let dot = CGRect(x: pt.x - 3.2, y: pt.y - 3.2, width: 6.4, height: 6.4)
+                            ctx.fill(Path(ellipseIn: dot), with: .color(.white))
+                            ctx.stroke(Path(ellipseIn: dot), with: .color(.black.opacity(0.8)), lineWidth: 1.0)
+                            if showLabels {
+                                let label = Text(s.id).font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundColor(.black)
+                                ctx.draw(label, at: CGPoint(x: pt.x + 6, y: pt.y - 7), anchor: .leading)
+                            }
+                        }
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+                }
+
+                // Classic 5-stop contour color bar legend
+                HStack(spacing: 8) {
+                    Text(String(format: "%.2f", minVal)).font(.system(size: 11, design: .monospaced))
+                    LinearGradient(
+                        colors: [
+                            Self.rampColor(0.0),
+                            Self.rampColor(0.25),
+                            Self.rampColor(0.5),
+                            Self.rampColor(0.75),
+                            Self.rampColor(1.0)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(height: 12)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    Text(String(format: "%.2f %@", maxVal, unitLabel)).font(.system(size: 11, design: .monospaced))
+                }
+            }
+        }
+    }
+}
+
 struct GraphDialogSheet: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -138,15 +377,30 @@ struct GraphDialogSheet: View {
     @State private var linkParam: LinkParameter = .flow
     @State private var swmmNodeParam: SWMMNodeParameter = .depth
     @State private var swmmLinkParam: SWMMLinkParameter = .flow
+    @State private var selectedPeriod: Int = 0
     @State private var selectedIDs: [String] = []
+    @State private var highlightedID: String? = nil
     @State private var pickerCandidate: String = ""
     @State private var hglStartNode: String = ""
     @State private var hglEndNode: String = ""
 
+    private var needsTimePeriod: Bool {
+        switch graphType {
+        case .profilePlot, .contourPlot, .frequencyPlot, .hglProfile:
+            return true
+        case .timeSeries, .systemFlow:
+            return false
+        }
+    }
+
+    private var needsItemList: Bool {
+        graphType == .timeSeries || graphType == .profilePlot
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Graph — \(graphType.rawValue)")
+                Text("Graph Selection — \(graphType.rawValue)")
                     .font(.headline)
                 Spacer()
                 Button("Close") { dismiss() }
@@ -156,123 +410,153 @@ struct GraphDialogSheet: View {
             Divider()
 
             HStack(spacing: 0) {
-                // Left: Graph Selection Controls
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Graph Type").font(.caption).foregroundStyle(.secondary)
-                    Picker("", selection: $graphType) {
-                        ForEach(availableGraphTypes) { t in Text(t.rawValue).tag(t) }
-                    }
-                    .pickerStyle(.radioGroup)
-                    .labelsHidden()
-                    .onChange(of: graphType) { _, newType in
-                        if newType == .profilePlot && !objectIsNodes {
-                            objectIsNodes = true
-                            resetSelectionForObjectType()
+                // Left: Classic EPANET 2.2 Graph Selection Controls
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Graph Type").font(.caption).foregroundStyle(.secondary)
+                        Picker("", selection: $graphType) {
+                            ForEach(availableGraphTypes) { t in Text(t.rawValue).tag(t) }
                         }
-                    }
-
-                    if graphType == .hglProfile {
-                        Divider()
-                        Text("Shortest-Path HGL Profile").font(.caption).foregroundStyle(.secondary)
-                        let allNodes = state.engineMode == .swmm ? state.swmmModel.allNodeIDs : state.model.allNodeIDs
-                        Text("Start Node").font(.caption2).foregroundStyle(.secondary)
-                        Picker("", selection: $hglStartNode) {
-                            ForEach(allNodes, id: \.self) { id in Text(id).tag(id) }
-                        }
+                        .pickerStyle(.radioGroup)
                         .labelsHidden()
-
-                        Text("End Node").font(.caption2).foregroundStyle(.secondary)
-                        Picker("", selection: $hglEndNode) {
-                            ForEach(allNodes, id: \.self) { id in Text(id).tag(id) }
-                        }
-                        .labelsHidden()
-
-                        Button("Swap Start / End") {
-                            swap(&hglStartNode, &hglEndNode)
-                        }
-                        .controlSize(.small)
-
-                        Text("Automatically computes the shortest path via Dijkstra and plots Ground/Invert Elevation vs. Hydraulic Grade Line (HGL).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 4)
-                    } else if graphType != .systemFlow {
-                        Divider()
-                        Text("Object Type").font(.caption).foregroundStyle(.secondary)
-                        Picker("", selection: $objectIsNodes) {
-                            Text("Nodes").tag(true)
-                            Text("Links").tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(graphType == .profilePlot)
-                        .onChange(of: objectIsNodes) { _, _ in resetSelectionForObjectType() }
-
-                        Text("Parameter").font(.caption).foregroundStyle(.secondary)
-                        if state.engineMode == .swmm {
-                            if objectIsNodes {
-                                Picker("", selection: $swmmNodeParam) {
-                                    ForEach(SWMMNodeParameter.allCases) { p in Text(p.rawValue).tag(p) }
-                                }.labelsHidden()
-                            } else {
-                                Picker("", selection: $swmmLinkParam) {
-                                    ForEach(SWMMLinkParameter.allCases) { p in Text(p.rawValue).tag(p) }
-                                }.labelsHidden()
-                            }
-                        } else {
-                            if objectIsNodes {
-                                Picker("", selection: $nodeParam) {
-                                    ForEach(NodeParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
-                                }.labelsHidden()
-                            } else {
-                                Picker("", selection: $linkParam) {
-                                    ForEach(LinkParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
-                                }.labelsHidden()
+                        .onChange(of: graphType) { _, newType in
+                            if (newType == .profilePlot || newType == .contourPlot) && !objectIsNodes {
+                                objectIsNodes = true
+                                resetSelectionForObjectType()
                             }
                         }
 
-                        Divider()
-                        Text(graphType == .profilePlot ? "Nodes Along Profile" : "Items to Graph")
-                            .font(.caption).foregroundStyle(.secondary)
-
-                        HStack {
-                            Picker("", selection: $pickerCandidate) {
-                                ForEach(availableIDs, id: \.self) { id in Text(id).tag(id) }
+                        if graphType == .hglProfile {
+                            Divider()
+                            Text("Shortest-Path HGL Profile").font(.caption).foregroundStyle(.secondary)
+                            let allNodes = state.engineMode == .swmm ? state.swmmModel.allNodeIDs : state.model.allNodeIDs
+                            Text("Start Node").font(.caption2).foregroundStyle(.secondary)
+                            Picker("", selection: $hglStartNode) {
+                                ForEach(allNodes, id: \.self) { id in Text(id).tag(id) }
                             }
                             .labelsHidden()
-                            Button("Add") {
-                                if !pickerCandidate.isEmpty && !selectedIDs.contains(pickerCandidate) {
-                                    selectedIDs.append(pickerCandidate)
-                                }
+
+                            Text("End Node").font(.caption2).foregroundStyle(.secondary)
+                            Picker("", selection: $hglEndNode) {
+                                ForEach(allNodes, id: \.self) { id in Text(id).tag(id) }
+                            }
+                            .labelsHidden()
+
+                            Button("Swap Start / End") {
+                                swap(&hglStartNode, &hglEndNode)
                             }
                             .controlSize(.small)
-                        }
 
-                        List {
-                            ForEach(selectedIDs, id: \.self) { id in
-                                HStack {
-                                    Text(id).font(.system(size: 12, design: .monospaced))
-                                    Spacer()
-                                    Button {
-                                        selectedIDs.removeAll { $0 == id }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
+                            timePeriodPickerSection
+                        } else if graphType != .systemFlow {
+                            Divider()
+                            Text("Object Type").font(.caption).foregroundStyle(.secondary)
+                            Picker("", selection: $objectIsNodes) {
+                                Text("Nodes").tag(true)
+                                Text("Links").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            .disabled(graphType == .profilePlot || graphType == .contourPlot)
+                            .onChange(of: objectIsNodes) { _, _ in resetSelectionForObjectType() }
+
+                            Text("Parameter").font(.caption).foregroundStyle(.secondary)
+                            if state.engineMode == .swmm {
+                                if objectIsNodes {
+                                    Picker("", selection: $swmmNodeParam) {
+                                        ForEach(SWMMNodeParameter.allCases) { p in Text(p.rawValue).tag(p) }
+                                    }.labelsHidden()
+                                } else {
+                                    Picker("", selection: $swmmLinkParam) {
+                                        ForEach(SWMMLinkParameter.allCases) { p in Text(p.rawValue).tag(p) }
+                                    }.labelsHidden()
+                                }
+                            } else {
+                                if objectIsNodes {
+                                    Picker("", selection: $nodeParam) {
+                                        ForEach(NodeParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
+                                    }.labelsHidden()
+                                } else {
+                                    Picker("", selection: $linkParam) {
+                                        ForEach(LinkParameter.allCases.filter { $0 != .none }) { p in Text(p.rawValue).tag(p) }
+                                    }.labelsHidden()
                                 }
                             }
+
+                            timePeriodPickerSection
+
+                            if needsItemList {
+                                Divider()
+                                Text(objectIsNodes ? "Nodes to Graph" : "Links to Graph")
+                                    .font(.caption).foregroundStyle(.secondary)
+
+                                Picker("", selection: $pickerCandidate) {
+                                    ForEach(availableIDs, id: \.self) { id in Text(id).tag(id) }
+                                }
+                                .labelsHidden()
+
+                                HStack(alignment: .top, spacing: 6) {
+                                    List(selection: $highlightedID) {
+                                        ForEach(selectedIDs, id: \.self) { id in
+                                            Text(id)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .tag(id)
+                                        }
+                                    }
+                                    .listStyle(.bordered)
+                                    .frame(minHeight: 135, maxHeight: 160)
+
+                                    VStack(spacing: 5) {
+                                        Button("Add") {
+                                            if !pickerCandidate.isEmpty && !selectedIDs.contains(pickerCandidate) {
+                                                selectedIDs.append(pickerCandidate)
+                                                highlightedID = pickerCandidate
+                                            }
+                                        }
+                                        .frame(width: 78)
+
+                                        Button("Delete") {
+                                            if let target = highlightedID {
+                                                selectedIDs.removeAll { $0 == target }
+                                                highlightedID = selectedIDs.first
+                                            }
+                                        }
+                                        .frame(width: 78)
+                                        .disabled(highlightedID == nil)
+
+                                        Button("Move Up") {
+                                            moveHighlighted(by: -1)
+                                        }
+                                        .frame(width: 78)
+                                        .disabled(!canMoveHighlighted(by: -1))
+
+                                        Button("Move Down") {
+                                            moveHighlighted(by: 1)
+                                        }
+                                        .frame(width: 78)
+                                        .disabled(!canMoveHighlighted(by: 1))
+                                    }
+                                    .controlSize(.small)
+                                }
+                            } else if graphType == .contourPlot {
+                                Text("Interpolates the selected node parameter across all network coordinates at the chosen Time Period.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else if graphType == .frequencyPlot {
+                                Text("Plots cumulative percentage of all \(objectIsNodes ? "nodes" : "links") with values less than or equal to each level.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .listStyle(.bordered)
-                        .frame(minHeight: 130)
+                        Spacer(minLength: 4)
                     }
-                    Spacer()
+                    .padding(12)
                 }
-                .padding(12)
-                .frame(width: 245)
+                .frame(width: 265)
                 .background(Color(nsColor: .controlBackgroundColor))
 
                 Divider()
 
-                // Right: Native Swift Charts Viewport
+                // Right: Native Swift Charts & Contour Viewport
                 VStack(alignment: .leading, spacing: 8) {
                     if graphType == .hglProfile {
                         hglProfileChartView().padding(16)
@@ -292,8 +576,9 @@ struct GraphDialogSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 920, height: 570)
+        .frame(width: 960, height: 600)
         .onAppear {
+            selectedPeriod = state.currentPeriod
             swmmNodeParam = state.swmmNodeParam
             swmmLinkParam = state.swmmLinkParam
 
@@ -310,6 +595,7 @@ struct GraphDialogSheet: View {
                     objectIsNodes = true
                     selectedIDs = Array(allNodes.prefix(3))
                 }
+                highlightedID = selectedIDs.first
                 pickerCandidate = availableIDs.first ?? ""
                 return
             }
@@ -330,13 +616,53 @@ struct GraphDialogSheet: View {
             if selectedIDs.isEmpty {
                 selectedIDs = Array(state.model.junctions.prefix(3).map(\.id))
             }
+            highlightedID = selectedIDs.first
             pickerCandidate = availableIDs.first ?? ""
         }
     }
 
+    @ViewBuilder
+    private var timePeriodPickerSection: some View {
+        Text("Time Period").font(.caption).foregroundStyle(.secondary)
+        if state.engineMode == .swmm, let sres = state.swmmResults, sres.succeeded, sres.periodCount > 0 {
+            Picker("", selection: $selectedPeriod) {
+                ForEach(0..<sres.periodCount, id: \.self) { p in
+                    Text(sres.formattedTime(at: p)).tag(p)
+                }
+            }
+            .labelsHidden()
+            .disabled(!needsTimePeriod)
+        } else if state.engineMode == .epanet, let res = state.results, res.succeeded, res.periodCount > 0 {
+            Picker("", selection: $selectedPeriod) {
+                ForEach(0..<res.periodCount, id: \.self) { p in
+                    Text("\(res.formattedTime(at: p)) hrs").tag(p)
+                }
+            }
+            .labelsHidden()
+            .disabled(!needsTimePeriod)
+        } else {
+            Text("Run analysis first")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func canMoveHighlighted(by delta: Int) -> Bool {
+        guard let target = highlightedID, let idx = selectedIDs.firstIndex(of: target) else { return false }
+        let dest = idx + delta
+        return dest >= 0 && dest < selectedIDs.count
+    }
+
+    private func moveHighlighted(by delta: Int) {
+        guard let target = highlightedID, let idx = selectedIDs.firstIndex(of: target) else { return }
+        let dest = idx + delta
+        guard dest >= 0 && dest < selectedIDs.count else { return }
+        selectedIDs.swapAt(idx, dest)
+    }
+
     private var availableGraphTypes: [GraphTypeChoice] {
         if state.engineMode == .swmm {
-            return [.timeSeries, .hglProfile, .profilePlot]
+            return [.timeSeries, .profilePlot, .contourPlot, .frequencyPlot, .hglProfile]
         }
         return GraphTypeChoice.allCases
     }
@@ -348,14 +674,14 @@ struct GraphDialogSheet: View {
             ? tracer.shortestPathProfile(
                 swmmModel: state.swmmModel,
                 results: state.swmmResults,
-                period: state.currentPeriod,
+                period: selectedPeriod,
                 from: hglStartNode,
                 to: hglEndNode
             )
             : tracer.shortestPathProfile(
                 model: state.model,
                 results: state.results,
-                period: state.currentPeriod,
+                period: selectedPeriod,
                 from: hglStartNode,
                 to: hglEndNode
             )
@@ -427,10 +753,50 @@ struct GraphDialogSheet: View {
     }
 
     @ViewBuilder
+    private func frequencyPlotView(title: String, xLabel: String, values: [Double], accent: Color) -> some View {
+        let sorted = values.filter(\.isFinite).sorted()
+        if sorted.isEmpty {
+            ContentUnavailableView("No Values Available", systemImage: "chart.bar.xaxis", description: Text("No numeric data found for the selected parameter and time period."))
+        } else {
+            let n = sorted.count
+            let mean = sorted.reduce(0, +) / Double(n)
+            let median = sorted[n / 2]
+            let pts: [ChartPoint] = sorted.enumerated().map { (i, v) in
+                let pct = n == 1 ? 100.0 : (Double(i) / Double(n - 1)) * 100.0
+                return ChartPoint(series: "Cumulative %", x: v, xLabel: String(format: "%.2f", v), y: pct)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(title).font(.headline)
+                    Spacer()
+                    Text(String(format: "N=%d  •  Min %.2f  •  Med %.2f  •  Avg %.2f  •  Max %.2f", n, sorted.first!, median, mean, sorted.last!))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Chart(pts) { pt in
+                    AreaMark(x: .value(xLabel, pt.x), y: .value("Percent Less Than (%)", pt.y))
+                        .foregroundStyle(accent.opacity(0.18))
+                    LineMark(x: .value(xLabel, pt.x), y: .value("Percent Less Than (%)", pt.y))
+                        .foregroundStyle(accent)
+                        .lineStyle(StrokeStyle(lineWidth: 2.2))
+                    PointMark(x: .value(xLabel, pt.x), y: .value("Percent Less Than (%)", pt.y))
+                        .foregroundStyle(accent)
+                        .symbolSize(18)
+                }
+                .chartYScale(domain: 0...100)
+                .chartXAxisLabel(xLabel)
+                .chartYAxisLabel("Percent Less Than (%)")
+            }
+        }
+    }
+
+    @ViewBuilder
     private func swmmChartView(results sres: SWMMSimulationResults) -> some View {
+        let p = min(selectedPeriod, max(0, sres.periodCount - 1))
         let ids = selectedIDs.isEmpty ? Array((objectIsNodes ? sres.nodeIDs : sres.linkIDs).prefix(3)) : selectedIDs
-        if graphType == .profilePlot {
-            let p = min(state.currentPeriod, max(0, sres.periodCount - 1))
+
+        switch graphType {
+        case .profilePlot:
             let pts: [ChartPoint] = ids.enumerated().map { (i, id) in
                 let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) ?? 0
                 return ChartPoint(series: "Profile", x: Double(i), xLabel: id, y: v)
@@ -450,21 +816,52 @@ struct GraphDialogSheet: View {
                 .chartXAxisLabel("Nodes along profile")
                 .chartYAxisLabel(yLabel)
             }
-        } else {
+
+        case .contourPlot:
+            let unit = swmmNodeParam.unit(flowUnits: sres.flowUnits)
+            let samples: [ContourSample] = sres.nodeIDs.compactMap { id in
+                guard let coord = state.swmmModel.nodeCoordinate(id),
+                      let val = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) else { return nil }
+                return ContourSample(id: id, x: coord.x, y: coord.y, value: val)
+            }
+            let polys = state.swmmModel.allLinkIDs.map { state.swmmModel.polyline(for: $0) }
+            ContourPlotCanvasView(
+                title: "SWMM \(swmmNodeParam.rawValue) Contour Plot",
+                subtitle: "Time: \(sres.formattedTime(at: p)) • IDW Spatial Interpolation",
+                unitLabel: unit,
+                samples: samples,
+                polylines: polys
+            )
+
+        case .frequencyPlot:
+            let vals: [Double] = objectIsNodes
+                ? sres.nodeIDs.compactMap { sres.nodeValue(id: $0, parameter: swmmNodeParam, period: p) }
+                : sres.linkIDs.compactMap { sres.linkValue(id: $0, parameter: swmmLinkParam, period: p) }
+            let xLabel = objectIsNodes
+                ? "\(swmmNodeParam.rawValue) (\(swmmNodeParam.unit(flowUnits: sres.flowUnits)))"
+                : "\(swmmLinkParam.rawValue) (\(swmmLinkParam.unit(flowUnits: sres.flowUnits)))"
+            frequencyPlotView(
+                title: "SWMM \(objectIsNodes ? swmmNodeParam.rawValue : swmmLinkParam.rawValue) Frequency at \(sres.formattedTime(at: p))",
+                xLabel: xLabel,
+                values: vals,
+                accent: .teal
+            )
+
+        default:
             let yLabel = objectIsNodes
                 ? "\(swmmNodeParam.rawValue) (\(swmmNodeParam.unit(flowUnits: sres.flowUnits)))"
                 : "\(swmmLinkParam.rawValue) (\(swmmLinkParam.unit(flowUnits: sres.flowUnits)))"
             let pts: [ChartPoint] = {
                 var arr: [ChartPoint] = []
                 for id in ids {
-                    for p in 0..<sres.periodCount {
-                        let hrs = Double(p * sres.reportStepSeconds) / 3600.0
+                    for tp in 0..<sres.periodCount {
+                        let hrs = Double(tp * sres.reportStepSeconds) / 3600.0
                         if objectIsNodes {
-                            if let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: p) {
+                            if let v = sres.nodeValue(id: id, parameter: swmmNodeParam, period: tp) {
                                 arr.append(ChartPoint(series: "Node \(id)", x: hrs, xLabel: id, y: v))
                             }
                         } else {
-                            if let v = sres.linkValue(id: id, parameter: swmmLinkParam, period: p) {
+                            if let v = sres.linkValue(id: id, parameter: swmmLinkParam, period: tp) {
                                 arr.append(ChartPoint(series: "Link \(id)", x: hrs, xLabel: id, y: v))
                             }
                         }
@@ -498,12 +895,15 @@ struct GraphDialogSheet: View {
 
     private func resetSelectionForObjectType() {
         selectedIDs = Array(availableIDs.prefix(3))
+        highlightedID = selectedIDs.first
         pickerCandidate = availableIDs.first ?? ""
     }
 
     @ViewBuilder
     private func chartView(results res: SimulationResults) -> some View {
         let u = state.model.hydraulics.flowUnits
+        let p = min(selectedPeriod, max(0, res.periodCount - 1))
+
         switch graphType {
         case .timeSeries:
             let pts = buildTimeSeriesPoints(res)
@@ -530,10 +930,10 @@ struct GraphDialogSheet: View {
             hglProfileChartView()
 
         case .profilePlot:
-            let pts = buildProfilePoints(res)
+            let pts = buildProfilePoints(res, period: p)
             let yLabel = "\(nodeParam.rawValue) (\(nodeParam.unit(flowUnits: u, quality: state.model.quality)))"
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(nodeParam.rawValue) Profile at \(res.formattedTime(at: state.currentPeriod)) hrs")
+                Text("\(nodeParam.rawValue) Profile at \(res.formattedTime(at: p)) hrs")
                     .font(.headline)
                 Chart(pts) { pt in
                     AreaMark(x: .value("Node", pt.xLabel), y: .value(yLabel, pt.y))
@@ -546,6 +946,36 @@ struct GraphDialogSheet: View {
                 .chartXAxisLabel("Nodes along path")
                 .chartYAxisLabel(yLabel)
             }
+
+        case .contourPlot:
+            let unit = nodeParam.unit(flowUnits: u, quality: state.model.quality)
+            let samples: [ContourSample] = res.nodeIDs.compactMap { id in
+                guard let coord = state.model.nodeCoordinate(id),
+                      let val = res.nodeValue(id: id, parameter: nodeParam, period: p, model: state.model) else { return nil }
+                return ContourSample(id: id, x: coord.x, y: coord.y, value: val)
+            }
+            let polys = state.model.allLinkIDs.map { state.model.polyline(for: $0) }
+            ContourPlotCanvasView(
+                title: "\(nodeParam.rawValue) Contour Plot",
+                subtitle: "Time: \(res.formattedTime(at: p)) hrs • IDW Spatial Interpolation",
+                unitLabel: unit,
+                samples: samples,
+                polylines: polys
+            )
+
+        case .frequencyPlot:
+            let vals: [Double] = objectIsNodes
+                ? res.nodeIDs.compactMap { res.nodeValue(id: $0, parameter: nodeParam, period: p, model: state.model) }
+                : res.linkIDs.compactMap { res.linkValue(id: $0, parameter: linkParam, period: p, model: state.model) }
+            let xLabel = objectIsNodes
+                ? "\(nodeParam.rawValue) (\(nodeParam.unit(flowUnits: u, quality: state.model.quality)))"
+                : "\(linkParam.rawValue) (\(linkParam.unit(flowUnits: u, quality: state.model.quality)))"
+            frequencyPlotView(
+                title: "\(objectIsNodes ? nodeParam.rawValue : linkParam.rawValue) Frequency Distribution at \(res.formattedTime(at: p)) hrs",
+                xLabel: xLabel,
+                values: vals,
+                accent: .accentColor
+            )
 
         case .systemFlow:
             let pts = buildSystemFlowPoints(res)
@@ -579,11 +1009,11 @@ struct GraphDialogSheet: View {
         return pts
     }
 
-    private func buildProfilePoints(_ res: SimulationResults) -> [ChartPoint] {
+    private func buildProfilePoints(_ res: SimulationResults, period: Int) -> [ChartPoint] {
         var pts: [ChartPoint] = []
         let ids = selectedIDs.isEmpty ? state.model.allNodeIDs : selectedIDs
         for (i, id) in ids.enumerated() {
-            let v = res.nodeValue(id: id, parameter: nodeParam, period: state.currentPeriod, model: state.model) ?? 0
+            let v = res.nodeValue(id: id, parameter: nodeParam, period: period, model: state.model) ?? 0
             pts.append(ChartPoint(series: "Profile", x: Double(i), xLabel: id, y: v))
         }
         return pts

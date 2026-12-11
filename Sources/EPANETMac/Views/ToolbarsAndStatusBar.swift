@@ -133,6 +133,22 @@ struct EPANETToolbarsView: View {
                 .fixedSize()
                 .help("Import or Export Google Earth KML / KMZ & GeoJSON")
 
+                Button {
+                    state.activeSheet = .mapAreaAutoBuild
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "wand.and.stars")
+                            .foregroundStyle(.purple)
+                        Text("Auto-Map")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.purple.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Select an area on Apple Maps to auto-detect roads & buildings and build a connected network (⇧⌘M)")
+
                 if state.engineMode == .epanet {
                     Button {
                         state.activeSheet = .resilienceAnalyzer
