@@ -283,7 +283,9 @@ public final class AppState: ObservableObject {
     }
 
     public var hasSelection: Bool {
-        if engineMode == .swmm { return swmmSelection != nil }
+        if engineMode == .swmm {
+            return swmmSelection != nil || !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty
+        }
         return selectedElement != nil || !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty
     }
 
@@ -856,8 +858,15 @@ public final class AppState: ObservableObject {
     }
 
     public func selectAll() {
-        regionSelectedNodes = Set(model.allNodeIDs)
-        regionSelectedLinks = Set(model.allLinkIDs)
+        if engineMode == .swmm {
+            regionSelectedNodes = Set(swmmModel.allNodeIDs)
+            regionSelectedLinks = Set(swmmModel.allLinkIDs)
+            swmmSelection = nil
+        } else {
+            regionSelectedNodes = Set(model.allNodeIDs)
+            regionSelectedLinks = Set(model.allLinkIDs)
+            selectedElement = nil
+        }
     }
 
     public func deleteSelected() {
@@ -865,6 +874,19 @@ public final class AppState: ObservableObject {
             if let sel = swmmSelection {
                 mutateSWMM { $0.deleteElement(sel) }
                 swmmSelection = nil
+            } else if !regionSelectedNodes.isEmpty || !regionSelectedLinks.isEmpty {
+                let nodes = regionSelectedNodes
+                let links = regionSelectedLinks
+                mutateSWMM { m in
+                    for nid in nodes {
+                        if let kind = m.nodeKind(nid) { m.deleteElement(SWMMSelection(kind: kind, id: nid)) }
+                    }
+                    for lid in links {
+                        if let kind = m.linkKind(lid) { m.deleteElement(SWMMSelection(kind: kind, id: lid)) }
+                    }
+                }
+                regionSelectedNodes.removeAll()
+                regionSelectedLinks.removeAll()
             }
             return
         }

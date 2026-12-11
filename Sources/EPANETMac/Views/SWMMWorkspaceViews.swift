@@ -120,6 +120,8 @@ struct SWMMCanvasView: View {
     @State private var viewportSize: CGSize = CGSize(width: 900, height: 600)
     @State private var dragStartOffset: CGSize? = nil
     @State private var draggingNodeID: String? = nil
+    @State private var draggingVertex: (conduitID: String, index: Int)? = nil
+    @State private var regionDragRect: CGRect? = nil
     @State private var hasRecordedDragUndo: Bool = false
     @State private var hoverPoint: CGPoint? = nil
     @State private var hoveredInfo: String? = nil
@@ -254,29 +256,77 @@ struct SWMMCanvasView: View {
             swmmCanvas(size: size, geoProjector: nil, renderTick: 0)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 3).onChanged { v in
-                    if draggingNodeID == nil && dragStartOffset == nil {
-                        if let hit = hitTestNode(at: v.startLocation, size: size, geoProjector: nil), state.activeTool == .selectObject {
-                            draggingNodeID = hit.id
-                            state.swmmSelection = hit
-                            if !hasRecordedDragUndo {
-                                state.swmmUndoStack.append(state.swmmModel)
-                                if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
-                                state.swmmRedoStack.removeAll()
-                                hasRecordedDragUndo = true
+                    switch state.activeTool {
+                    case .pan:
+                        if dragStartOffset == nil { dragStartOffset = state.panOffset }
+                        state.panOffset = CGSize(
+                            width: (dragStartOffset?.width ?? 0) + v.translation.width,
+                            height: (dragStartOffset?.height ?? 0) + v.translation.height
+                        )
+                    case .selectRegion:
+                        let x = min(v.startLocation.x, v.location.x)
+                        let y = min(v.startLocation.y, v.location.y)
+                        regionDragRect = CGRect(x: x, y: y, width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
+                    case .selectVertex:
+                        if draggingVertex == nil, let sel = state.swmmSelection, sel.kind == .conduit,
+                           let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
+                            for (vi, vp) in state.swmmModel.conduits[idx].vertices.enumerated() {
+                                let sp = worldToScreen(vp, size: size)
+                                if hypot(sp.x - v.startLocation.x, sp.y - v.startLocation.y) < 12 {
+                                    draggingVertex = (sel.id, vi)
+                                    if !hasRecordedDragUndo {
+                                        state.swmmUndoStack.append(state.swmmModel)
+                                        if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
+                                        state.swmmRedoStack.removeAll()
+                                        hasRecordedDragUndo = true
+                                    }
+                                    break
+                                }
                             }
-                        } else {
-                            dragStartOffset = state.panOffset
+                        }
+                        if let dv = draggingVertex,
+                           let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == dv.conduitID }),
+                           dv.index < state.swmmModel.conduits[idx].vertices.count {
+                            state.swmmModel.conduits[idx].vertices[dv.index] = screenToWorld(v.location, size: size)
+                            if state.model.defaults.autoLength {
+                                let pts = state.swmmModel.polyline(for: dv.conduitID)
+                                let len = swmmPolylineLength(pts)
+                                if len > 0.1 { state.swmmModel.conduits[idx].length = (len * 100).rounded() / 100.0 }
+                            }
+                            state.isDirty = true
+                        }
+                    default:
+                        if draggingNodeID == nil && dragStartOffset == nil {
+                            if let hit = hitTestNode(at: v.startLocation, size: size, geoProjector: nil), state.activeTool == .selectObject {
+                                draggingNodeID = hit.id
+                                state.swmmSelection = hit
+                                state.regionSelectedNodes.removeAll()
+                                state.regionSelectedLinks.removeAll()
+                                if !hasRecordedDragUndo {
+                                    state.swmmUndoStack.append(state.swmmModel)
+                                    if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
+                                    state.swmmRedoStack.removeAll()
+                                    hasRecordedDragUndo = true
+                                }
+                            } else {
+                                dragStartOffset = state.panOffset
+                            }
+                        }
+                        if let nid = draggingNodeID {
+                            state.swmmModel.setNodeCoordinate(id: nid, to: screenToWorld(v.location, size: size))
+                            state.isDirty = true
+                        } else if let off = dragStartOffset {
+                            state.panOffset = CGSize(width: off.width + v.translation.width, height: off.height + v.translation.height)
                         }
                     }
-                    if let nid = draggingNodeID {
-                        state.swmmModel.setNodeCoordinate(id: nid, to: screenToWorld(v.location, size: size))
-                        state.isDirty = true
-                    } else if let off = dragStartOffset {
-                        state.panOffset = CGSize(width: off.width + v.translation.width, height: off.height + v.translation.height)
-                    }
                 }.onEnded { _ in
+                    if let rect = regionDragRect {
+                        selectSWMMElementsInRect(rect, size: size)
+                        regionDragRect = nil
+                    }
                     dragStartOffset = nil
                     draggingNodeID = nil
+                    draggingVertex = nil
                     hasRecordedDragUndo = false
                 })
                 .simultaneousGesture(
@@ -308,6 +358,17 @@ struct SWMMCanvasView: View {
                     }
                     .allowsHitTesting(false)
                 )
+            if let rect = regionDragRect {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.12))
+                    .overlay(
+                        Rectangle()
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.2, dash: [5, 3]))
+                    )
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -396,6 +457,8 @@ struct SWMMCanvasView: View {
         let period = state.currentPeriod
         let coords = m.nodeCoordinatesMap()
         let sel = state.swmmSelection
+        let regNodes = state.regionSelectedNodes
+        let regLinks = state.regionSelectedLinks
         let trace = state.activeTrace
         let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .hybrid || state.mapUnderlayMode == .satellite
         let nRange = res?.nodeRange(parameter: state.swmmNodeParam, period: period) ?? (min: 0, max: 1)
@@ -426,21 +489,21 @@ struct SWMMCanvasView: View {
                 coordinates: [c1] + c.vertices.compactMap(toCL) + [c2],
                 color: col,
                 width: lw,
-                isSelected: sel == SWMMSelection(kind: .conduit, id: c.id),
+                isSelected: sel == SWMMSelection(kind: .conduit, id: c.id) || regLinks.contains(c.id),
                 isTraced: trace?.linkIDs.contains(c.id) ?? false
             ))
         }
         for p in m.pumps {
             guard let c1 = clNodes[p.fromNode], let c2 = clNodes[p.toNode] else { continue }
-            links.append(GeoSWMMLinkItem(id: "p_\(p.id)", coordinates: [c1, c2], color: .orange, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .pump, id: p.id), isTraced: trace?.linkIDs.contains(p.id) ?? false))
+            links.append(GeoSWMMLinkItem(id: "p_\(p.id)", coordinates: [c1, c2], color: .orange, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .pump, id: p.id) || regLinks.contains(p.id), isTraced: trace?.linkIDs.contains(p.id) ?? false))
         }
         for o in m.orifices {
             guard let c1 = clNodes[o.fromNode], let c2 = clNodes[o.toNode] else { continue }
-            links.append(GeoSWMMLinkItem(id: "o_\(o.id)", coordinates: [c1, c2], color: .purple, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .orifice, id: o.id), isTraced: trace?.linkIDs.contains(o.id) ?? false))
+            links.append(GeoSWMMLinkItem(id: "o_\(o.id)", coordinates: [c1, c2], color: .purple, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .orifice, id: o.id) || regLinks.contains(o.id), isTraced: trace?.linkIDs.contains(o.id) ?? false))
         }
         for w in m.weirs {
             guard let c1 = clNodes[w.fromNode], let c2 = clNodes[w.toNode] else { continue }
-            links.append(GeoSWMMLinkItem(id: "w_\(w.id)", coordinates: [c1, c2], color: .pink, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .weir, id: w.id), isTraced: trace?.linkIDs.contains(w.id) ?? false))
+            links.append(GeoSWMMLinkItem(id: "w_\(w.id)", coordinates: [c1, c2], color: .pink, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .weir, id: w.id) || regLinks.contains(w.id), isTraced: trace?.linkIDs.contains(w.id) ?? false))
         }
 
         var nodes: [GeoSWMMNodeItem] = []
@@ -453,15 +516,15 @@ struct SWMMCanvasView: View {
                 }
                 return .teal
             }()
-            nodes.append(GeoSWMMNodeItem(id: j.id, kind: .junction, coordinate: c, color: col, isSelected: sel == SWMMSelection(kind: .junction, id: j.id), isTraced: trace?.nodeIDs.contains(j.id) ?? false, labelText: opts.showNodeIDs ? j.id : nil))
+            nodes.append(GeoSWMMNodeItem(id: j.id, kind: .junction, coordinate: c, color: col, isSelected: sel == SWMMSelection(kind: .junction, id: j.id) || regNodes.contains(j.id), isTraced: trace?.nodeIDs.contains(j.id) ?? false, labelText: opts.showNodeIDs ? j.id : nil))
         }
         for st in m.storages {
             guard let c = clNodes[st.id] else { continue }
-            nodes.append(GeoSWMMNodeItem(id: st.id, kind: .storage, coordinate: c, color: .indigo, isSelected: sel == SWMMSelection(kind: .storage, id: st.id), isTraced: trace?.nodeIDs.contains(st.id) ?? false, labelText: opts.showNodeIDs ? st.id : nil))
+            nodes.append(GeoSWMMNodeItem(id: st.id, kind: .storage, coordinate: c, color: .indigo, isSelected: sel == SWMMSelection(kind: .storage, id: st.id) || regNodes.contains(st.id), isTraced: trace?.nodeIDs.contains(st.id) ?? false, labelText: opts.showNodeIDs ? st.id : nil))
         }
         for o in m.outfalls {
             guard let c = clNodes[o.id] else { continue }
-            nodes.append(GeoSWMMNodeItem(id: o.id, kind: .outfall, coordinate: c, color: .orange, isSelected: sel == SWMMSelection(kind: .outfall, id: o.id), isTraced: trace?.nodeIDs.contains(o.id) ?? false, labelText: opts.showNodeIDs ? o.id : nil))
+            nodes.append(GeoSWMMNodeItem(id: o.id, kind: .outfall, coordinate: c, color: .orange, isSelected: sel == SWMMSelection(kind: .outfall, id: o.id) || regNodes.contains(o.id), isTraced: trace?.nodeIDs.contains(o.id) ?? false, labelText: opts.showNodeIDs ? o.id : nil))
         }
         return (links, nodes)
     }
@@ -571,6 +634,36 @@ struct SWMMCanvasView: View {
                     handleTap(at: value.location, size: size, worldPt: tf.fromWGS84(g), geo: g, geoProjector: projector)
                 })
 
+                if state.activeTool == .selectRegion {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 3)
+                                .onChanged { v in
+                                    let x = min(v.startLocation.x, v.location.x)
+                                    let y = min(v.startLocation.y, v.location.y)
+                                    regionDragRect = CGRect(x: x, y: y, width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
+                                }
+                                .onEnded { _ in
+                                    if let rect = regionDragRect {
+                                        selectSWMMElementsInRect(rect, size: size, geoProjector: projector)
+                                        regionDragRect = nil
+                                    }
+                                }
+                        )
+                }
+                if let rect = regionDragRect {
+                    Rectangle()
+                        .fill(Color.accentColor.opacity(0.14))
+                        .overlay(
+                            Rectangle()
+                                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                        )
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                        .allowsHitTesting(false)
+                }
+
                 VStack {
                     Spacer()
                     HStack(spacing: 8) {
@@ -660,6 +753,9 @@ struct SWMMCanvasView: View {
         let period = state.currentPeriod
         let coords = m.nodeCoordinatesMap()
         let sel = state.swmmSelection
+        let regNodes = state.regionSelectedNodes
+        let regLinks = state.regionSelectedLinks
+        let activeTool = state.activeTool
         let trace = state.activeTrace
         let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .hybrid || state.mapUnderlayMode == .satellite
         let isGeo = geoProjector != nil
@@ -692,6 +788,7 @@ struct SWMMCanvasView: View {
                     ? (projVerts[c.id] ?? [])
                     : c.vertices.map { CGPoint(x: t.ox + $0.x * t.s, y: t.oy - $0.y * t.s) }
                 let allPts = [p1] + verts + [p2]
+                let isSel = (sel == SWMMSelection(kind: .conduit, id: c.id)) || regLinks.contains(c.id)
                 var path = Path()
                 path.move(to: allPts[0])
                 for p in allPts.dropFirst() { path.addLine(to: p) }
@@ -705,10 +802,19 @@ struct SWMMCanvasView: View {
                 if let trace, trace.linkIDs.contains(c.id) {
                     ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
                 }
-                if sel == SWMMSelection(kind: .conduit, id: c.id) {
+                if isSel {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: lw + 6)
                 }
                 ctx.stroke(path, with: .color(col), lineWidth: lw + 0.5)
+
+                if !isGeo && activeTool == .selectVertex && sel == SWMMSelection(kind: .conduit, id: c.id) {
+                    for vPt in verts {
+                        let r: CGFloat = 4.5
+                        let rect = CGRect(x: vPt.x - r, y: vPt.y - r, width: r * 2, height: r * 2)
+                        ctx.fill(Path(rect), with: .color(.white))
+                        ctx.stroke(Path(rect), with: .color(.accentColor), lineWidth: 1.5)
+                    }
+                }
 
                 let midSegIdx = max(0, (allPts.count - 1) / 2)
                 let a = allPts[midSegIdx]
@@ -742,7 +848,7 @@ struct SWMMCanvasView: View {
                 if let trace, trace.linkIDs.contains(p.id) {
                     ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
                 }
-                if sel == SWMMSelection(kind: .pump, id: p.id) {
+                if sel == SWMMSelection(kind: .pump, id: p.id) || regLinks.contains(p.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: 8)
                 }
                 ctx.stroke(path, with: .color(.orange), lineWidth: lw + 0.8)
@@ -759,7 +865,7 @@ struct SWMMCanvasView: View {
                 if let trace, trace.linkIDs.contains(o.id) {
                     ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
                 }
-                if sel == SWMMSelection(kind: .orifice, id: o.id) {
+                if sel == SWMMSelection(kind: .orifice, id: o.id) || regLinks.contains(o.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: 8)
                 }
                 ctx.stroke(path, with: .color(.purple), lineWidth: lw + 0.8)
@@ -770,7 +876,7 @@ struct SWMMCanvasView: View {
                 if let trace, trace.linkIDs.contains(w.id) {
                     ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
                 }
-                if sel == SWMMSelection(kind: .weir, id: w.id) {
+                if sel == SWMMSelection(kind: .weir, id: w.id) || regLinks.contains(w.id) {
                     ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: 8)
                 }
                 ctx.stroke(path, with: .color(.pink), lineWidth: lw + 0.8)
@@ -799,7 +905,7 @@ struct SWMMCanvasView: View {
                     let tr = nodeR + 5
                     ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - tr, y: sp.y - tr, width: tr * 2, height: tr * 2)), with: .color(.cyan), lineWidth: 2.5)
                 }
-                if sel == SWMMSelection(kind: .junction, id: j.id) {
+                if sel == SWMMSelection(kind: .junction, id: j.id) || regNodes.contains(j.id) {
                     let rr = nodeR + 4
                     ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - rr, y: sp.y - rr, width: rr * 2, height: rr * 2)), with: .color(.accentColor), lineWidth: 2.2)
                 }
@@ -824,7 +930,7 @@ struct SWMMCanvasView: View {
                 if let trace, trace.nodeIDs.contains(st.id) {
                     ctx.stroke(Path(roundedRect: rect.insetBy(dx: -5, dy: -5), cornerRadius: 5), with: .color(.cyan), lineWidth: 2.5)
                 }
-                if sel == SWMMSelection(kind: .storage, id: st.id) {
+                if sel == SWMMSelection(kind: .storage, id: st.id) || regNodes.contains(st.id) {
                     ctx.stroke(Path(roundedRect: rect.insetBy(dx: -4, dy: -4), cornerRadius: 4), with: .color(.accentColor), lineWidth: 2.2)
                 }
                 let p = Path(roundedRect: rect, cornerRadius: 3)
@@ -847,7 +953,7 @@ struct SWMMCanvasView: View {
                 if let trace, trace.nodeIDs.contains(o.id) {
                     ctx.stroke(tri, with: .color(.cyan), lineWidth: 5)
                 }
-                if sel == SWMMSelection(kind: .outfall, id: o.id) {
+                if sel == SWMMSelection(kind: .outfall, id: o.id) || regNodes.contains(o.id) {
                     ctx.stroke(tri, with: .color(.accentColor), lineWidth: 4.5)
                 }
                 ctx.fill(tri, with: .color(.orange))
@@ -862,12 +968,41 @@ struct SWMMCanvasView: View {
     private func handleTap(at loc: CGPoint, size: CGSize, worldPt: Point2D, geo: GeoCoordinate?, geoProjector: ((Point2D) -> CGPoint?)?) {
         switch state.activeTool {
         case .selectObject, .selectVertex, .selectRegion, .pan:
+            if geoProjector == nil, state.activeTool == .selectVertex, let sel = state.swmmSelection, sel.kind == .conduit,
+               let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
+                // Shift+Click removes an existing conduit vertex
+                if NSEvent.modifierFlags.contains(.shift) {
+                    for (vi, vp) in state.swmmModel.conduits[idx].vertices.enumerated() {
+                        let sp = worldToScreen(vp, size: size)
+                        if hypot(sp.x - loc.x, sp.y - loc.y) < 12 {
+                            state.mutateSWMM { $0.conduits[idx].vertices.remove(at: vi) }
+                            return
+                        }
+                    }
+                }
+                // Option+Click inserts a vertex on the nearest conduit segment
+                if NSEvent.modifierFlags.contains(.option) {
+                    let poly = state.swmmModel.polyline(for: sel.id).map { worldToScreen($0, size: size) }
+                    let insertIdx = nearestSWMMSegmentIndex(point: loc, polyline: poly)
+                    state.mutateSWMM { m in
+                        let clamped = max(0, min(m.conduits[idx].vertices.count, insertIdx))
+                        m.conduits[idx].vertices.insert(worldPt, at: clamped)
+                    }
+                    return
+                }
+            }
             if let hit = hitTestNode(at: loc, size: size, geoProjector: geoProjector) {
                 state.swmmSelection = hit
+                state.regionSelectedNodes.removeAll()
+                state.regionSelectedLinks.removeAll()
             } else if let hitL = hitTestLink(at: loc, size: size, geoProjector: geoProjector) {
                 state.swmmSelection = hitL
+                state.regionSelectedNodes.removeAll()
+                state.regionSelectedLinks.removeAll()
             } else {
                 state.swmmSelection = nil
+                state.regionSelectedNodes.removeAll()
+                state.regionSelectedLinks.removeAll()
             }
         case .addJunction:
             let id = state.swmmModel.nextID(for: .junction)
@@ -970,6 +1105,45 @@ struct SWMMCanvasView: View {
             }
         default: break
         }
+    }
+
+    private func selectSWMMElementsInRect(_ rect: CGRect, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)? = nil) {
+        var nodes: Set<String> = []
+        var links: Set<String> = []
+        for (id, pt) in state.swmmModel.nodeCoordinatesMap() {
+            let sp = geoProjector != nil ? geoProjector?(pt) : worldToScreen(pt, size: size)
+            if let sp, rect.contains(sp) { nodes.insert(id) }
+        }
+        for c in state.swmmModel.conduits where nodes.contains(c.fromNode) && nodes.contains(c.toNode) { links.insert(c.id) }
+        for p in state.swmmModel.pumps where nodes.contains(p.fromNode) && nodes.contains(p.toNode) { links.insert(p.id) }
+        for o in state.swmmModel.orifices where nodes.contains(o.fromNode) && nodes.contains(o.toNode) { links.insert(o.id) }
+        for w in state.swmmModel.weirs where nodes.contains(w.fromNode) && nodes.contains(w.toNode) { links.insert(w.id) }
+        state.regionSelectedNodes = nodes
+        state.regionSelectedLinks = links
+        state.swmmSelection = nil
+    }
+
+    private func swmmPolylineLength(_ pts: [Point2D]) -> Double {
+        guard pts.count >= 2 else { return 0 }
+        var total = 0.0
+        for i in 0..<(pts.count - 1) {
+            total += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+        }
+        return total
+    }
+
+    private func nearestSWMMSegmentIndex(point p: CGPoint, polyline pts: [CGPoint]) -> Int {
+        guard pts.count >= 2 else { return 0 }
+        var bestIdx = 0
+        var bestDist = CGFloat.infinity
+        for i in 0..<(pts.count - 1) {
+            let a = pts[i], b = pts[i + 1]
+            let dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy
+            let t = len2 > 1e-6 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0
+            let d = hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+            if d < bestDist { bestDist = d; bestIdx = i }
+        }
+        return bestIdx
     }
 
     private func hitTestNode(at pt: CGPoint, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)?) -> SWMMSelection? {

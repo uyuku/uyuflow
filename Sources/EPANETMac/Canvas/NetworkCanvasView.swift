@@ -630,6 +630,36 @@ struct NetworkCanvasView: View {
                     }
                 )
 
+                if state.activeTool == .selectRegion {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 3)
+                                .onChanged { v in
+                                    let x = min(v.startLocation.x, v.location.x)
+                                    let y = min(v.startLocation.y, v.location.y)
+                                    regionDragRect = CGRect(x: x, y: y, width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
+                                }
+                                .onEnded { _ in
+                                    if let rect = regionDragRect {
+                                        selectElementsInRect(rect, size: size, geoProjector: projector)
+                                        regionDragRect = nil
+                                    }
+                                }
+                        )
+                }
+                if let rect = regionDragRect {
+                    Rectangle()
+                        .fill(Color.accentColor.opacity(0.14))
+                        .overlay(
+                            Rectangle()
+                                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                        )
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                        .allowsHitTesting(false)
+                }
+
                 // Floating MapKit Control Pill (Location Search + CRS Picker + Fit)
                 VStack {
                     Spacer()
@@ -1603,15 +1633,21 @@ struct NetworkCanvasView: View {
         }
     }
 
-    private func selectElementsInRect(_ rect: CGRect, size: CGSize) {
+    private func selectElementsInRect(_ rect: CGRect, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)? = nil) {
         var nodes: Set<String> = []
         var links: Set<String> = []
         let coords = state.model.nodeCoordinatesMap()
         for (id, pt) in coords {
-            if rect.contains(worldToScreen(pt, size: size)) { nodes.insert(id) }
+            if let sp = projectPoint(pt, size: size, geoProjector: geoProjector), rect.contains(sp) { nodes.insert(id) }
         }
         for p in state.model.pipes {
             if nodes.contains(p.startNode) && nodes.contains(p.endNode) { links.insert(p.id) }
+        }
+        for p in state.model.pumps {
+            if nodes.contains(p.startNode) && nodes.contains(p.endNode) { links.insert(p.id) }
+        }
+        for v in state.model.valves {
+            if nodes.contains(v.startNode) && nodes.contains(v.endNode) { links.insert(v.id) }
         }
         state.regionSelectedNodes = nodes
         state.regionSelectedLinks = links
