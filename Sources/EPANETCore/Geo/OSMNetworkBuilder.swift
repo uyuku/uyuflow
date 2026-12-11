@@ -561,9 +561,21 @@ public struct OSMNetworkBuilder: Sendable {
         }
         if let elevated = try? await ElevationService().populateNodeElevations(swmmModel: result.model, crs: result.crs) {
             var updated = elevated
+            // Convert terrain ground elevation to realistic buried sewer invert (2.5 m cover) so rim sits at terrain.
+            let buryDepth = updated.options.flowUnits.isSI ? 2.5 : 8.0
+            for i in updated.junctions.indices {
+                updated.junctions[i].invertElev = ((updated.junctions[i].invertElev - buryDepth) * 100).rounded() / 100.0
+                updated.junctions[i].maxDepth = max(updated.junctions[i].maxDepth, buryDepth)
+            }
+            for i in updated.storages.indices {
+                updated.storages[i].invertElev = ((updated.storages[i].invertElev - buryDepth) * 100).rounded() / 100.0
+            }
+            if options.autoPlaceBoundaryNode {
+                Self.reanchorSWMMOutfallToLowestManhole(&updated)
+            }
             Self.orientSWMMConduitsDownhill(&updated)
             var notes = result.notes
-            notes.append("Populated terrain invert elevations and oriented conduits downhill.")
+            notes.append("Populated Copernicus DEM invert elevations (2.5 m cover), anchored Outfall OF-1 at lowest manhole, and oriented conduits downhill.")
             result = OSMSWMMBuildResult(
                 model: updated,
                 crs: result.crs,
@@ -691,68 +703,62 @@ public struct OSMNetworkBuilder: Sendable {
         var swmm = SWMMModel()
         swmm.title = ["Auto-Generated SWMM Gravity Network from OpenStreetMap (\(area.displayName))"]
         swmm.options.flowUnits = .lps
-        swmm.options.routingModel = .kinwave
+        // Dynamic Wave natively solves looped street grids, backwater, surcharging, and mild/adverse slopes without ERROR 133.
+        swmm.options.routingModel = .dynwave
+        swmm.options.routingStep = "00:00:15"
+        swmm.options.minSlope = 0.0
 
-        // Pick a boundary node (degree 1 preferred) to be the gravity outfall
+        // Pick a boundary street manhole (degree 1 preferred) as the initial outfall anchor (re-evaluated after DEM fetch).
         var degree: [String: Int] = [:]
         for e in edges {
             degree[e.startNode, default: 0] += 1
             degree[e.endNode, default: 0] += 1
         }
-        let outfallNodeID: String? = options.autoPlaceBoundaryNode
-            ? (nodes.first(where: { !($0.isBuildingNode) && (degree[$0.id] ?? 0) == 1 })?.id ?? nodes.last?.id)
+        let streetNodes = nodes.filter { !$0.isBuildingNode }
+        let anchorNodeID: String? = options.autoPlaceBoundaryNode
+            ? (streetNodes.first(where: { (degree[$0.id] ?? 0) == 1 })?.id ?? streetNodes.last?.id ?? nodes.last?.id)
             : nil
 
-        // Compute BFS hop distance from outfall so even without DEM, inverts slope smoothly toward the outfall
-        var distFromOutfall: [String: Int] = [:]
-        if let outID = outfallNodeID {
+        // Compute BFS hop distance from anchor so even without DEM, synthetic inverts slope smoothly toward the outfall.
+        var distFromAnchor: [String: Int] = [:]
+        if let aID = anchorNodeID {
             var adj: [String: [String]] = [:]
             for e in edges {
                 adj[e.startNode, default: []].append(e.endNode)
                 adj[e.endNode, default: []].append(e.startNode)
             }
-            var queue: [String] = [outID]
-            distFromOutfall[outID] = 0
+            var queue: [String] = [aID]
+            distFromAnchor[aID] = 0
             var qi = 0
             while qi < queue.count {
                 let u = queue[qi]; qi += 1
-                let d = distFromOutfall[u] ?? 0
-                for v in adj[u] ?? [] where distFromOutfall[v] == nil {
-                    distFromOutfall[v] = d + 1
+                let d = distFromAnchor[u] ?? 0
+                for v in adj[u] ?? [] where distFromAnchor[v] == nil {
+                    distFromAnchor[v] = d + 1
                     queue.append(v)
                 }
             }
         }
 
         for n in nodes {
-            let hops = Double(distFromOutfall[n.id] ?? 1)
+            let hops = Double(distFromAnchor[n.id] ?? 1)
             let synthInvert = 100.0 + hops * 0.5
-            if n.id == outfallNodeID {
-                swmm.outfalls.append(SWMMOutfall(
-                    id: n.id,
-                    x: (n.point.x * 100).rounded() / 100.0,
-                    y: (n.point.y * 100).rounded() / 100.0,
-                    invertElev: synthInvert,
-                    outfallType: .free
-                ))
-            } else {
-                let inflow = n.demandLPS > 0 ? n.demandLPS : 0.15
-                swmm.junctions.append(SWMMJunction(
-                    id: n.id,
-                    x: (n.point.x * 100).rounded() / 100.0,
-                    y: (n.point.y * 100).rounded() / 100.0,
-                    invertElev: synthInvert,
-                    maxDepth: 3.0,
-                    baseInflow: (inflow * 1000).rounded() / 1000.0
-                ))
-            }
+            let inflow = n.demandLPS > 0 ? n.demandLPS : 0.15
+            swmm.junctions.append(SWMMJunction(
+                id: n.id,
+                x: (n.point.x * 100).rounded() / 100.0,
+                y: (n.point.y * 100).rounded() / 100.0,
+                invertElev: synthInvert,
+                maxDepth: 3.0,
+                baseInflow: (inflow * 1000).rounded() / 1000.0
+            ))
         }
 
-        let manningN = options.roughness > 1.0 ? 0.013 : max(0.008, options.roughness)
+        let manningN = options.roughness > 1.0 ? 0.013 : min(0.1, max(0.008, options.roughness))
         for e in edges {
             let diamMeters = max(0.15, (e.isLateral ? options.lateralDiameterMM : max(200.0, options.mainDiameterMM)) / 1000.0)
-            let dStart = distFromOutfall[e.startNode] ?? 1
-            let dEnd = distFromOutfall[e.endNode] ?? 0
+            let dStart = distFromAnchor[e.startNode] ?? 1
+            let dEnd = distFromAnchor[e.endNode] ?? 0
             let fromN = dStart >= dEnd ? e.startNode : e.endNode
             let toN = dStart >= dEnd ? e.endNode : e.startNode
             let verts = dStart >= dEnd ? e.vertices : e.vertices.reversed()
@@ -761,10 +767,33 @@ public struct OSMNetworkBuilder: Sendable {
                 fromNode: fromN,
                 toNode: toN,
                 vertices: verts,
-                length: max(1.0, (e.lengthMeters * 10).rounded() / 10.0),
+                length: max(5.0, (e.lengthMeters * 10).rounded() / 10.0),
                 roughness: manningN,
                 shape: .circular,
                 geom1: diamMeters
+            ))
+        }
+
+        // Attach a dedicated Outfall OF-1 via a single discharge conduit C-OUT so OF-1 NEVER violates SWMM ERROR 141.
+        if options.autoPlaceBoundaryNode, let aID = anchorNodeID,
+           let anchor = swmm.junctions.first(where: { $0.id == aID }) {
+            let totalInflowLPS = swmm.junctions.reduce(0.0) { $0 + max(0, $1.baseInflow) }
+            let outDiamM = Self.recommendedSWMMOutfallDiameterMeters(totalInflowLPS: totalInflowLPS, manningN: manningN, minDiamM: max(0.3, options.mainDiameterMM / 1000.0))
+            swmm.outfalls.append(SWMMOutfall(
+                id: "OF-1",
+                x: ((anchor.x + 15.0) * 100).rounded() / 100.0,
+                y: ((anchor.y - 15.0) * 100).rounded() / 100.0,
+                invertElev: ((anchor.invertElev - 0.15) * 100).rounded() / 100.0,
+                outfallType: .free
+            ))
+            swmm.conduits.append(SWMMConduit(
+                id: "C-OUT",
+                fromNode: anchor.id,
+                toNode: "OF-1",
+                length: 15.0,
+                roughness: manningN,
+                shape: .circular,
+                geom1: outDiamM
             ))
         }
 
@@ -1007,19 +1036,79 @@ public struct OSMNetworkBuilder: Sendable {
         return (nodes, edges, connectedBuildings, notes)
     }
 
+    private static func recommendedSWMMOutfallDiameterMeters(totalInflowLPS: Double, manningN: Double, minDiamM: Double) -> Double {
+        let qM3s = max(0.01, (totalInflowLPS / 1000.0) * 1.25)
+        let slope = 0.01
+        let n = max(0.008, manningN)
+        // Manning full circular pipe: Q = (0.3117 / n) * D^(8/3) * S^(1/2)
+        let reqD = pow((qM3s * n) / (0.3117 * sqrt(slope)), 3.0 / 8.0)
+        let standardDiams: [Double] = [0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 1.8, 2.0]
+        let target = max(minDiamM, reqD)
+        return standardDiams.first(where: { $0 >= target }) ?? ceil(target * 5.0) / 5.0
+    }
+
+    private static func reanchorSWMMOutfallToLowestManhole(_ model: inout SWMMModel) {
+        guard let ofIdx = model.outfalls.firstIndex(where: { $0.id == "OF-1" }),
+              let outConduitIdx = model.conduits.firstIndex(where: { $0.id == "C-OUT" }) else { return }
+        let streetJunctions = model.junctions.filter { !$0.id.hasPrefix("B-") }
+        guard let lowest = (streetJunctions.isEmpty ? model.junctions : streetJunctions).min(by: { $0.invertElev < $1.invertElev }) else { return }
+        model.outfalls[ofIdx].x = ((lowest.x + 15.0) * 100).rounded() / 100.0
+        model.outfalls[ofIdx].y = ((lowest.y - 15.0) * 100).rounded() / 100.0
+        model.outfalls[ofIdx].invertElev = ((lowest.invertElev - 0.15) * 100).rounded() / 100.0
+        model.conduits[outConduitIdx].fromNode = lowest.id
+        model.conduits[outConduitIdx].toNode = "OF-1"
+        model.conduits[outConduitIdx].vertices = []
+    }
+
     private static func orientSWMMConduitsDownhill(_ model: inout SWMMModel) {
         var elevMap: [String: Double] = [:]
         for j in model.junctions { elevMap[j.id] = j.invertElev }
         for o in model.outfalls { elevMap[o.id] = o.invertElev }
         for s in model.storages { elevMap[s.id] = s.invertElev }
+        let outfallSet = Set(model.outfalls.map(\.id))
+
+        // Compute BFS hop distance from outfalls to break equal-elevation DEM ties toward the outfall.
+        var adj: [String: [String]] = [:]
+        for c in model.conduits {
+            adj[c.fromNode, default: []].append(c.toNode)
+            adj[c.toNode, default: []].append(c.fromNode)
+        }
+        var hopDist: [String: Int] = [:]
+        var queue = Array(outfallSet)
+        for o in outfallSet { hopDist[o] = 0 }
+        var qi = 0
+        while qi < queue.count {
+            let u = queue[qi]; qi += 1
+            let d = hopDist[u] ?? 0
+            for v in adj[u] ?? [] where hopDist[v] == nil {
+                hopDist[v] = d + 1
+                queue.append(v)
+            }
+        }
 
         for i in model.conduits.indices {
-            let eFrom = elevMap[model.conduits[i].fromNode] ?? 0
-            let eTo = elevMap[model.conduits[i].toNode] ?? 0
-            if eFrom < eTo {
-                let tmp = model.conduits[i].fromNode
-                model.conduits[i].fromNode = model.conduits[i].toNode
-                model.conduits[i].toNode = tmp
+            let fromID = model.conduits[i].fromNode
+            let toID = model.conduits[i].toNode
+            // Never orient a link OUT of an outfall
+            if outfallSet.contains(fromID) && !outfallSet.contains(toID) {
+                model.conduits[i].fromNode = toID
+                model.conduits[i].toNode = fromID
+                model.conduits[i].vertices.reverse()
+                continue
+            }
+            if outfallSet.contains(toID) { continue }
+
+            let eFrom = elevMap[fromID] ?? 0
+            let eTo = elevMap[toID] ?? 0
+            let shouldFlip: Bool
+            if abs(eFrom - eTo) > 1e-4 {
+                shouldFlip = eFrom < eTo
+            } else {
+                shouldFlip = (hopDist[fromID] ?? Int.max) < (hopDist[toID] ?? Int.max)
+            }
+            if shouldFlip {
+                model.conduits[i].fromNode = toID
+                model.conduits[i].toNode = fromID
                 model.conduits[i].vertices.reverse()
             }
         }

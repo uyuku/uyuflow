@@ -275,6 +275,11 @@ public struct SWMMINPCodec {
         out.append("WET_STEP\t\(model.options.wetStep)")
         out.append("DRY_STEP\t\(model.options.dryStep)")
         out.append("ROUTING_STEP\t\(model.options.routingStep)")
+        if model.options.routingModel == .dynwave {
+            out.append("VARIABLE_STEP\t0.75")
+            out.append("INERTIAL_DAMPING\tPARTIAL")
+            out.append("NORMAL_FLOW_LIMITED\tBOTH")
+        }
         out.append("REPORT_STEP\t\(model.options.reportStep)")
         out.append("HEAD_TOLERANCE\t\(fmt(model.options.headTolerance))")
         out.append("")

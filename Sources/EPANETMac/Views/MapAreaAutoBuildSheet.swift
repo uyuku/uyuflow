@@ -766,6 +766,17 @@ struct MapAreaAutoBuildSheet: View {
                 }
             }
         }
+        .onChange(of: options.targetEngine) { _, newEngine in
+            if newEngine == .swmm {
+                options.mainDiameterMM = 300
+                options.lateralDiameterMM = 150
+                options.roughness = 0.013
+            } else {
+                options.mainDiameterMM = 150
+                options.lateralDiameterMM = 50
+                options.roughness = 130.0
+            }
+        }
     }
 
     private var mapControlBar: some View {

@@ -533,11 +533,50 @@ struct EPANETSelfTest {
             swOpts.connectionMode = .aggregateOnMains
             swOpts.fetchElevations = false
             let swBuilt = try OSMNetworkBuilder().buildSWMM(from: extracted, area: rect, options: swOpts)
-            check(swBuilt.model.outfalls.count == 1, "SWMM auto-assigned 1 outfall")
-            check(swBuilt.model.conduits.count == 4, "SWMM created 4 gravity conduits")
+            check(swBuilt.model.options.routingModel == .dynwave, "Auto-built SWMM defaults to Dynamic Wave (DYNWAVE)")
+            check(swBuilt.model.outfalls.count == 1 && swBuilt.model.outfalls[0].id == "OF-1", "SWMM attached dedicated outfall OF-1")
+            check(swBuilt.model.conduits.count == 5, "SWMM created 4 road conduits + 1 discharge conduit C-OUT == 5 (got \(swBuilt.model.conduits.count))")
             let swSim = SWMMEngine().run(model: swBuilt.model)
             check(swSim.succeeded, "Auto-built SWMM network simulates cleanly: \(swSim.errorMessage ?? "")")
-            print("   -> OSM Auto-Builder OK (EPANET=\(epBuilt.model.pipes.count) pipes, Laterals=\(latBuilt.model.pipes.count) pipes, SWMM=\(swBuilt.model.conduits.count) conduits)")
+
+            // Test looped 2x2 city-block grid (every street node degree >= 2) -> must NOT hit SWMM Error 133 or Error 141
+            let loopedGridJSON = """
+            {
+              "elements": [
+                { "type": "way", "id": 501, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9200, "lon": 32.8530 }, { "lat": 39.9200, "lon": 32.8540 }, { "lat": 39.9200, "lon": 32.8550 }
+                ]},
+                { "type": "way", "id": 502, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9210, "lon": 32.8530 }, { "lat": 39.9210, "lon": 32.8540 }, { "lat": 39.9210, "lon": 32.8550 }
+                ]},
+                { "type": "way", "id": 503, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9200, "lon": 32.8530 }, { "lat": 39.9210, "lon": 32.8530 }
+                ]},
+                { "type": "way", "id": 504, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9200, "lon": 32.8540 }, { "lat": 39.9210, "lon": 32.8540 }
+                ]},
+                { "type": "way", "id": 505, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9200, "lon": 32.8550 }, { "lat": 39.9210, "lon": 32.8550 }
+                ]}
+              ]
+            }
+            """.data(using: .utf8)!
+            let loopedData = try OSMOverpassClient.parseOverpassJSON(loopedGridJSON)
+            let loopedSWMM = try OSMNetworkBuilder().buildSWMM(from: loopedData, area: rect, options: swOpts)
+            let ofLinks = loopedSWMM.model.conduits.filter { $0.fromNode == "OF-1" || $0.toNode == "OF-1" }
+            check(ofLinks.count == 1 && ofLinks[0].toNode == "OF-1", "Looped grid SWMM Outfall OF-1 has strictly 1 incoming link (no Error 141)")
+            let loopedSim = SWMMEngine().run(model: loopedSWMM.model)
+            check(loopedSim.succeeded, "Looped city-grid SWMM simulates cleanly without Error 133/141: \(loopedSim.errorMessage ?? "")")
+            let loopedReview = NetworkReviewer().review(swmmModel: loopedSWMM.model)
+            check(loopedReview.errorCount == 0, "Looped city-grid SWMM has 0 NetworkReviewer errors (got \(loopedReview.errorCount))")
+
+            // Verify NetworkReviewer catches Error 133 when switched to KINWAVE on a looped grid
+            var kinwaveLoop = loopedSWMM.model
+            kinwaveLoop.options.routingModel = .kinwave
+            let kwReview = NetworkReviewer().review(swmmModel: kinwaveLoop)
+            check(kwReview.issues.contains { $0.title.contains("Error 133") }, "NetworkReviewer catches SWMM Error 133 under KINWAVE")
+
+            print("   -> OSM Auto-Builder OK (EPANET=\(epBuilt.model.pipes.count) pipes, Laterals=\(latBuilt.model.pipes.count) pipes, SWMM=\(swBuilt.model.conduits.count) conduits, Looped SWMM=\(loopedSWMM.model.conduits.count) conduits)")
         } catch {
             check(false, "Section 12 OSM Auto-Builder test threw error: \(error)")
         }

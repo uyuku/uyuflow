@@ -372,6 +372,52 @@ public struct NetworkReviewer: Sendable {
             ))
         }
 
+        // 2b. SWMM-specific Outfall & Routing-Model Topology Validation (ERROR 141 & ERROR 133)
+        var outLinksByNode: [String: [String]] = [:]
+        var inLinksByNode: [String: [String]] = [:]
+        for l in links {
+            outLinksByNode[l.from, default: []].append(l.id)
+            inLinksByNode[l.to, default: []].append(l.id)
+        }
+        for o in model.outfalls {
+            let outL = outLinksByNode[o.id] ?? []
+            let inL = inLinksByNode[o.id] ?? []
+            if outL.count + inL.count > 1 {
+                issues.append(NetworkReviewIssue(
+                    severity: .error,
+                    category: .topology,
+                    title: "Outfall \(o.id) has \(outL.count + inL.count) connected links (SWMM Error 141)",
+                    detail: "SWMM allows at most 1 link connected to an Outfall. Connect all converging pipes to an upstream manhole, then run a single discharge conduit to \(o.id).",
+                    nodeIDs: [o.id],
+                    linkIDs: inL + outL
+                ))
+            } else if !outL.isEmpty && model.options.routingModel != .dynwave {
+                issues.append(NetworkReviewIssue(
+                    severity: .error,
+                    category: .topology,
+                    title: "Outfall \(o.id) has an outgoing link (SWMM Error 141)",
+                    detail: "Reverse conduit \(outL[0]) so flow enters Outfall \(o.id).",
+                    nodeIDs: [o.id],
+                    linkIDs: outL
+                ))
+            }
+        }
+        if model.options.routingModel != .dynwave {
+            for j in model.junctions {
+                let outL = outLinksByNode[j.id] ?? []
+                if outL.count > 1 {
+                    issues.append(NetworkReviewIssue(
+                        severity: .error,
+                        category: .topology,
+                        title: "Manhole \(j.id) has \(outL.count) outlet links under \(model.options.routingModel.rawValue) (SWMM Error 133)",
+                        detail: "\(model.options.routingModel.displayName) routing only allows 1 outlet link per manhole. Switch Flow Routing to Dynamic Wave (DYNWAVE) in SWMM Options, or remove/reverse extra outlet links.",
+                        nodeIDs: [j.id],
+                        linkIDs: outL
+                    ))
+                }
+            }
+        }
+
         // 3. Attribute & Adverse-Slope Validation
         for c in model.conduits {
             if c.length <= 0 {
