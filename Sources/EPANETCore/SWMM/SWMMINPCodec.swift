@@ -32,6 +32,7 @@ public struct SWMMINPCodec {
         var orIdx: [String: Int] = [:]
         var wIdx: [String: Int] = [:]
         var tsIdx: [String: Int] = [:]
+        var scIdx: [String: Int] = [:]
 
         let cleanedText = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         let lines = cleanedText.replacingOccurrences(of: "\r\n", with: "\n")
@@ -80,6 +81,51 @@ public struct SWMMINPCodec {
                 case "MIN_SLOPE": model.options.minSlope = Double(val) ?? 0.0
                 default: break
                 }
+
+            case "RAINGAGES":
+                guard tokens.count >= 6 else { continue }
+                model.rainGages.append(SWMMRainGage(
+                    id: tokens[0],
+                    format: tokens[1].uppercased(),
+                    interval: tokens[2],
+                    scf: Double(tokens[3]) ?? 1.0,
+                    seriesName: tokens[5]
+                ))
+
+            case "SUBCATCHMENTS":
+                guard tokens.count >= 7 else { continue }
+                let id = tokens[0]
+                scIdx[id] = model.subcatchments.count
+                model.subcatchments.append(SWMMSubcatchment(
+                    id: id,
+                    rainGage: tokens[1],
+                    outlet: tokens[2],
+                    area: Double(tokens[3]) ?? 0.25,
+                    impervPct: Double(tokens[4]) ?? 50.0,
+                    width: Double(tokens[5]) ?? 50.0,
+                    slopePct: Double(tokens[6]) ?? 2.0,
+                    curbLength: tokens.count > 7 ? (Double(tokens[7]) ?? 0.0) : 0.0
+                ))
+
+            case "SUBAREAS":
+                guard tokens.count >= 6, let i = scIdx[tokens[0]] else { continue }
+                model.subcatchments[i].nImperv = Double(tokens[1]) ?? 0.012
+                model.subcatchments[i].nPerv = Double(tokens[2]) ?? 0.10
+                model.subcatchments[i].sImperv = Double(tokens[3]) ?? 1.5
+                model.subcatchments[i].sPerv = Double(tokens[4]) ?? 4.0
+                model.subcatchments[i].pctZero = Double(tokens[5]) ?? 25.0
+
+            case "INFILTRATION":
+                guard tokens.count >= 5, let i = scIdx[tokens[0]] else { continue }
+                model.subcatchments[i].maxRate = Double(tokens[1]) ?? 75.0
+                model.subcatchments[i].minRate = Double(tokens[2]) ?? 10.0
+                model.subcatchments[i].decay = Double(tokens[3]) ?? 4.0
+                model.subcatchments[i].dryTime = Double(tokens[4]) ?? 7.0
+                model.subcatchments[i].maxInfil = tokens.count > 5 ? (Double(tokens[5]) ?? 0.0) : 0.0
+
+            case "POLYGONS":
+                guard tokens.count >= 3, let x = Double(tokens[1]), let y = Double(tokens[2]), let i = scIdx[tokens[0]] else { continue }
+                model.subcatchments[i].polygon.append(Point2D(x: x, y: y))
 
             case "JUNCTIONS":
                 let id = tokens[0]
@@ -284,6 +330,38 @@ public struct SWMMINPCodec {
         out.append("HEAD_TOLERANCE\t\(fmt(model.options.headTolerance))")
         out.append("")
 
+        if !model.rainGages.isEmpty {
+            out.append("[RAINGAGES]")
+            out.append(";;Name\tFormat\tInterval\tSCF\tSource")
+            for rg in model.rainGages {
+                out.append("\(rg.id)\t\(rg.format)\t\(rg.interval)\t\(fmt(rg.scf))\tTIMESERIES\t\(rg.seriesName)")
+            }
+            out.append("")
+        }
+
+        if !model.subcatchments.isEmpty {
+            out.append("[SUBCATCHMENTS]")
+            out.append(";;Name\tRainGage\tOutlet\tArea\t%Imperv\tWidth\t%Slope\tCurbLen")
+            for sc in model.subcatchments {
+                out.append("\(sc.id)\t\(sc.rainGage)\t\(sc.outlet)\t\(fmt(sc.area))\t\(fmt(sc.impervPct))\t\(fmt(sc.width))\t\(fmt(sc.slopePct))\t\(fmt(sc.curbLength))")
+            }
+            out.append("")
+
+            out.append("[SUBAREAS]")
+            out.append(";;Subcatchment\tN-Imperv\tN-Perv\tS-Imperv\tS-Perv\tPctZero\tRouteTo")
+            for sc in model.subcatchments {
+                out.append("\(sc.id)\t\(fmt(sc.nImperv))\t\(fmt(sc.nPerv))\t\(fmt(sc.sImperv))\t\(fmt(sc.sPerv))\t\(fmt(sc.pctZero))\tOUTLET")
+            }
+            out.append("")
+
+            out.append("[INFILTRATION]")
+            out.append(";;Subcatchment\tMaxRate\tMinRate\tDecay\tDryTime\tMaxInfil")
+            for sc in model.subcatchments {
+                out.append("\(sc.id)\t\(fmt(sc.maxRate))\t\(fmt(sc.minRate))\t\(fmt(sc.decay))\t\(fmt(sc.dryTime))\t\(fmt(sc.maxInfil))")
+            }
+            out.append("")
+        }
+
         out.append("[JUNCTIONS]")
         out.append(";;Name\tElevation\tMaxDepth\tInitDepth\tSurDepth\tAponded")
         for j in model.junctions {
@@ -395,6 +473,15 @@ public struct SWMMINPCodec {
             for v in c.vertices { out.append("\(c.id)\t\(fmt(v.x))\t\(fmt(v.y))") }
         }
         out.append("")
+
+        let polySubcatchments = model.subcatchments.filter { !$0.polygon.isEmpty }
+        if !polySubcatchments.isEmpty {
+            out.append("[Polygons]")
+            for sc in polySubcatchments {
+                for pt in sc.polygon { out.append("\(sc.id)\t\(fmt(pt.x))\t\(fmt(pt.y))") }
+            }
+            out.append("")
+        }
 
         for (sec, secLines) in model.extraSections.sorted(by: { $0.key < $1.key }) {
             out.append("[\(sec)]")

@@ -197,6 +197,9 @@ struct EPANETMacApp: App {
                     .keyboardShortcut("r", modifiers: .command)
                 Button("Network Review & Checks...") { state.activeSheet = .networkReview }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
+                Button("Auto-Design Network (\(state.designStandard.shortName))") { state.runAutoDesign(showPopup: true) }
+                    .keyboardShortcut("d", modifiers: [.command, .option])
+                    .disabled(!state.hasAnyNodes || state.isAutoDesigning)
                 Menu("Flow & Topology Trace") {
                     Button("Trace Upstream") { state.runTrace(direction: .upstream) }
                     Button("Trace Downstream") { state.runTrace(direction: .downstream) }

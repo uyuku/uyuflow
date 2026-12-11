@@ -493,6 +493,7 @@ struct MapAreaAutoBuildSheet: View {
     @State private var selectionRedoStack: [SelectionSnapshot] = []
 
     @State private var options = OSMNetworkBuildOptions()
+    @State private var autoDesignEnabled: Bool = true
     @State private var autoRunAfterBuild: Bool = true
 
     @State private var previewData: OSMExtractedData? = nil
@@ -685,6 +686,15 @@ struct MapAreaAutoBuildSheet: View {
                                     Toggle("Keep largest connected network", isOn: $options.keepLargestComponentOnly)
                                     Toggle(options.targetEngine == .swmm ? "Auto-assign lowest node as Outfall" : "Auto-place preliminary Reservoir", isOn: $options.autoPlaceBoundaryNode)
                                     Toggle("Fetch Copernicus DEM elevations", isOn: $options.fetchElevations)
+                                    Toggle("Auto-design pipes, slopes & PRVs", isOn: $autoDesignEnabled)
+                                    if autoDesignEnabled {
+                                        Picker("Standard", selection: $state.designStandard) {
+                                            ForEach(DesignStandard.allCases) { std in
+                                                Text(std.rawValue).tag(std)
+                                            }
+                                        }
+                                        .controlSize(.small)
+                                    }
                                     Toggle("Run hydraulic simulation after build", isOn: $autoRunAfterBuild)
                                 }
                                 .font(.caption)
@@ -970,6 +980,8 @@ struct MapAreaAutoBuildSheet: View {
         statusText = previewData == nil ? "Fetching roads, buildings & elevations..." : "Generating connected hydraulic network & fetching elevations..."
         let existingPreview = previewData
         let opts = options
+        let shouldAutoDesign = autoDesignEnabled
+        let chosenStandard = state.designStandard
         let shouldAutoRun = autoRunAfterBuild
 
         Task.detached {
@@ -988,43 +1000,51 @@ struct MapAreaAutoBuildSheet: View {
                 let builder = OSMNetworkBuilder()
                 if opts.targetEngine == .swmm {
                     let built = try await builder.buildSWMMAsync(from: extracted, area: area, options: opts)
+                    let designed = shouldAutoDesign ? NetworkAutoDesigner().autoDesignSWMM(model: built.model, standard: chosenStandard) : nil
+                    let finalModel = designed?.model ?? built.model
+                    let finalResults = designed?.results
+                    let summaryMsg = designed?.summary ?? "Auto-built SWMM: \(finalModel.allNodeIDs.count) nodes, \(finalModel.conduits.count) conduits (\(built.connectedBuildings) buildings)"
                     await MainActor.run {
                         self.state.engineMode = .swmm
                         self.state.swmmUndoStack.append(self.state.swmmModel)
-                        self.state.swmmModel = built.model
+                        self.state.swmmModel = finalModel
                         self.state.projectCRS = built.crs
                         self.state.lastExtractedOSMData = extracted
-                        self.state.swmmResults = nil
+                        self.state.swmmResults = finalResults
                         self.state.swmmSelection = nil
                         self.state.currentFileURL = nil
                         self.state.isDirty = true
                         self.state.mapUnderlayMode = .hybrid
                         self.state.requestFullExtent()
-                        self.state.lastRunMessage = "Auto-built SWMM: \(built.model.allNodeIDs.count) nodes, \(built.model.conduits.count) conduits (\(built.connectedBuildings) buildings)"
+                        self.state.lastRunMessage = summaryMsg
                         self.isBuilding = false
                         self.dismiss()
-                        if shouldAutoRun {
+                        if shouldAutoRun && finalResults == nil {
                             self.state.runAnalysis(showPopup: false)
                         }
                     }
                 } else {
                     let built = try await builder.buildEPANETAsync(from: extracted, area: area, options: opts)
+                    let designed = shouldAutoDesign ? NetworkAutoDesigner().autoDesignEPANET(model: built.model, standard: chosenStandard) : nil
+                    let finalModel = designed?.model ?? built.model
+                    let finalResults = designed?.results
+                    let summaryMsg = designed?.summary ?? "Auto-built EPANET: \(finalModel.allNodeIDs.count) nodes, \(finalModel.pipes.count) pipes (\(built.connectedBuildings) buildings)"
                     await MainActor.run {
                         self.state.engineMode = .epanet
                         self.state.undoStack.append(self.state.model)
-                        self.state.model = built.model
+                        self.state.model = finalModel
                         self.state.projectCRS = built.crs
                         self.state.lastExtractedOSMData = extracted
-                        self.state.results = nil
+                        self.state.results = finalResults
                         self.state.selectedElement = nil
                         self.state.currentFileURL = nil
                         self.state.isDirty = true
                         self.state.mapUnderlayMode = .hybrid
                         self.state.requestFullExtent()
-                        self.state.lastRunMessage = "Auto-built EPANET: \(built.model.allNodeIDs.count) nodes, \(built.model.pipes.count) pipes (\(built.connectedBuildings) buildings)"
+                        self.state.lastRunMessage = summaryMsg
                         self.isBuilding = false
                         self.dismiss()
-                        if shouldAutoRun {
+                        if shouldAutoRun && finalResults == nil {
                             self.state.runAnalysis(showPopup: false)
                         }
                     }

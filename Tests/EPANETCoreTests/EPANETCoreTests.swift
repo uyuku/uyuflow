@@ -840,6 +840,72 @@ struct EPANETSelfTest {
             check(false, "Section 15 .net parser test threw error: \(error)")
         }
 
+        // 16. Multi-Standard Automated Hydraulic Design Engine (İLBANK, AWWA, EN 805/752, WHO)
+        print("16. Testing Multi-Standard Auto-Design Engine (EPANET & SWMM)...")
+        do {
+            // 16a. Looped steep-valley EPANET network (2 parallel feeds into a valley > 90 mSS)
+            var ep = NetworkModel()
+            ep.hydraulics.flowUnits = .lps
+            ep.hydraulics.headlossFormula = .hw
+            ep.reservoirs = [Reservoir(id: "R-SRC", x: 0, y: 0, totalHead: 165.0)]
+            ep.junctions = [
+                Junction(id: "J-HIGH", x: 100, y: 0, elevation: 140.0, baseDemand: 25.0),
+                Junction(id: "J-MID1", x: 250, y: 50, elevation: 120.0, baseDemand: 20.0),
+                Junction(id: "J-MID2", x: 250, y: -50, elevation: 120.0, baseDemand: 20.0),
+                Junction(id: "J-VALLEY", x: 400, y: 0, elevation: 70.0, baseDemand: 35.0)
+            ]
+            ep.pipes = [
+                Pipe(id: "P-SRC", startNode: "R-SRC", endNode: "J-HIGH", length: 50, diameter: 100, roughness: 100),
+                Pipe(id: "P-1", startNode: "J-HIGH", endNode: "J-MID1", length: 150, diameter: 100, roughness: 100),
+                Pipe(id: "P-2", startNode: "J-HIGH", endNode: "J-MID2", length: 150, diameter: 100, roughness: 100),
+                Pipe(id: "P-3", startNode: "J-MID1", endNode: "J-VALLEY", length: 150, diameter: 100, roughness: 100),
+                Pipe(id: "P-4", startNode: "J-MID2", endNode: "J-VALLEY", length: 150, diameter: 100, roughness: 100)
+            ]
+            let epDesigned = NetworkAutoDesigner().autoDesignEPANET(model: ep, standard: .ilbank)
+            check(epDesigned.results.succeeded, "İLBANK looped EPANET Auto-Design converged: \(epDesigned.results.errorMessage ?? "")")
+            check(epDesigned.pipesUpsized > 0, "İLBANK EPANET upsized high-velocity pipes (got \(epDesigned.pipesUpsized))")
+            check(epDesigned.maxVelocity <= 2.05, "İLBANK EPANET peak velocity <= 2.0 m/s (got \(epDesigned.maxVelocity))")
+            check(epDesigned.prvsAdded == 2, "İLBANK EPANET placed PRVs across BOTH parallel valley feeds (cut-set == 2, got \(epDesigned.prvsAdded))")
+            check(epDesigned.maxPressure <= 66.0, "İLBANK EPANET regulated looped valley pressure <= 65 mSS (got \(epDesigned.maxPressure))")
+
+            // Verify AWWA standard enforces >= DN150 min main and <= 56.3 m (80 psi) max static pressure
+            let awwaDesigned = NetworkAutoDesigner().autoDesignEPANET(model: ep, standard: .awwa)
+            check(awwaDesigned.results.succeeded, "AWWA EPANET Auto-Design converged")
+            check(awwaDesigned.model.pipes.allSatisfy { $0.diameter >= 150.0 }, "AWWA enforced >= DN150 minimum main")
+            check(awwaDesigned.maxPressure <= 57.5, "AWWA regulated max pressure <= 56.3 m / 80 psi (got \(awwaDesigned.maxPressure))")
+
+            // 16b. SWMM: flat 0.00% + adverse + 22 m steep cliff + heavy 160 L/s inflow
+            var sw = SWMMModel()
+            sw.options.flowUnits = .lps
+            sw.options.routingModel = .kinwave
+            sw.junctions = [
+                SWMMJunction(id: "J-1", x: 0, y: 0, invertElev: 100.0, maxDepth: 3.0, baseInflow: 40.0),
+                SWMMJunction(id: "J-2", x: 80, y: 0, invertElev: 100.0, maxDepth: 3.0, baseInflow: 40.0),
+                SWMMJunction(id: "J-3", x: 160, y: 0, invertElev: 102.0, maxDepth: 3.0, baseInflow: 40.0),
+                SWMMJunction(id: "J-4", x: 240, y: 0, invertElev: 80.0, maxDepth: 3.0, baseInflow: 40.0)
+            ]
+            sw.outfalls = [SWMMOutfall(id: "OF-1", x: 260, y: 0, invertElev: 80.0, outfallType: .free)]
+            sw.conduits = [
+                SWMMConduit(id: "C-1", fromNode: "J-1", toNode: "J-2", length: 80, roughness: 0.013, geom1: 0.2),
+                SWMMConduit(id: "C-2", fromNode: "J-2", toNode: "J-3", length: 80, roughness: 0.013, geom1: 0.2),
+                SWMMConduit(id: "C-3", fromNode: "J-3", toNode: "J-4", length: 80, roughness: 0.013, geom1: 0.2),
+                SWMMConduit(id: "C-OUT", fromNode: "J-4", toNode: "OF-1", length: 20, roughness: 0.013, geom1: 0.2)
+            ]
+            let swDesigned = NetworkAutoDesigner().autoDesignSWMM(model: sw, standard: .ilbank)
+            check(swDesigned.results.succeeded, "İLBANK SWMM Auto-Design converged: \(swDesigned.results.errorMessage ?? "")")
+            check(swDesigned.model.options.routingModel == .dynwave, "İLBANK SWMM enforced Dynamic Wave routing")
+            check(swDesigned.invertsGraded > 0, "İLBANK SWMM graded flat/adverse inverts (got \(swDesigned.invertsGraded))")
+            check(swDesigned.dropManholesAdded >= 2, "İLBANK SWMM inserted cascading drop manholes on 22 m cliff (got \(swDesigned.dropManholesAdded))")
+            check(swDesigned.conduitsUpsized > 0, "İLBANK SWMM upsized surcharged conduits (got \(swDesigned.conduitsUpsized))")
+            check(swDesigned.maxFullness <= 0.78, "İLBANK SWMM eliminated surcharging (max d/D <= 0.78, got \(swDesigned.maxFullness))")
+            check(swDesigned.maxVelocity <= 3.15, "İLBANK SWMM kept steep-cliff velocity <= 3.1 m/s (got \(swDesigned.maxVelocity))")
+            let postReview = NetworkReviewer().review(swmmModel: swDesigned.model)
+            check(postReview.errorCount == 0, "İLBANK SWMM post-design has 0 Review errors (got \(postReview.errorCount))")
+            let flatWarnings = postReview.issues.filter { $0.title.contains("Flat slope") || $0.title.contains("Adverse slope") }
+            check(flatWarnings.isEmpty, "İLBANK SWMM eliminated all flat & adverse slope warnings (remaining: \(flatWarnings.count))")
+            print("   -> Multi-Standard Auto-Design OK (\(epDesigned.summary) | \(swDesigned.summary))")
+        }
+
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")
         if failures > 0 { exit(1) }
     }

@@ -201,6 +201,8 @@ public final class AppState: ObservableObject {
     // Simulation
     @Published public var results: SimulationResults? = nil
     @Published public var isRunningSimulation: Bool = false
+    @Published public var isAutoDesigning: Bool = false
+    @Published public var designStandard: DesignStandard = .ilbank
     @Published public var currentPeriod: Int = 0
     @Published public var isPlaying: Bool = false
     @Published public var playbackInterval: Double = 0.6
@@ -798,6 +800,63 @@ public final class AppState: ObservableObject {
                         title: "Run Was Unsuccessful",
                         message: simResults.errorMessage ?? "Check Report → Status for details."
                     )
+                }
+            }
+        }
+    }
+
+    // MARK: - Automated İLBANK Hydraulic Design (EPANET + SWMM)
+
+    public func runAutoDesign(standard: DesignStandard? = nil, showPopup: Bool = true, onComplete: (() -> Void)? = nil) {
+        guard !isAutoDesigning && !isRunningSimulation else { return }
+        guard hasAnyNodes else {
+            presentAlert(title: "Auto-Design", message: "Create or import a network first.")
+            return
+        }
+        let chosen = standard ?? designStandard
+        designStandard = chosen
+        stopPlayback()
+        isAutoDesigning = true
+        lastRunMessage = "Running \(chosen.shortName) Auto-Design..."
+
+        if engineMode == .swmm {
+            let snapshot = swmmModel
+            Task.detached(priority: .userInitiated) {
+                let res = NetworkAutoDesigner().autoDesignSWMM(model: snapshot, standard: chosen)
+                await MainActor.run {
+                    self.isAutoDesigning = false
+                    self.swmmUndoStack.append(self.swmmModel)
+                    if self.swmmUndoStack.count > 60 { self.swmmUndoStack.removeFirst() }
+                    self.swmmRedoStack.removeAll()
+                    self.swmmModel = res.model
+                    self.swmmResults = res.results
+                    self.currentPeriod = 0
+                    self.isDirty = true
+                    self.lastRunMessage = res.summary
+                    if showPopup {
+                        self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Complete", message: res.summary)
+                    }
+                    onComplete?()
+                }
+            }
+        } else {
+            let snapshot = model
+            Task.detached(priority: .userInitiated) {
+                let res = NetworkAutoDesigner().autoDesignEPANET(model: snapshot, standard: chosen)
+                await MainActor.run {
+                    self.isAutoDesigning = false
+                    self.undoStack.append(self.model)
+                    if self.undoStack.count > 60 { self.undoStack.removeFirst() }
+                    self.redoStack.removeAll()
+                    self.model = res.model
+                    self.results = res.results
+                    self.currentPeriod = 0
+                    self.isDirty = true
+                    self.lastRunMessage = res.summary
+                    if showPopup {
+                        self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Complete", message: res.summary)
+                    }
+                    onComplete?()
                 }
             }
         }

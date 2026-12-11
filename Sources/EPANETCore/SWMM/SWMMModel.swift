@@ -381,9 +381,91 @@ public struct SWMMOptions: Hashable, Codable, Sendable {
     public init() {}
 }
 
+public struct SWMMRainGage: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var format: String // INTENSITY | VOLUME | CUMULATIVE
+    public var interval: String // e.g. "0:05"
+    public var scf: Double // Snow catch factor
+    public var seriesName: String
+
+    public init(id: String, format: String = "INTENSITY", interval: String = "0:05", scf: Double = 1.0, seriesName: String) {
+        self.id = id
+        self.format = format
+        self.interval = interval
+        self.scf = scf
+        self.seriesName = seriesName
+    }
+}
+
+public struct SWMMSubcatchment: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var rainGage: String
+    public var outlet: String
+    public var area: Double // ha (SI) or acres (US)
+    public var impervPct: Double // 0..100
+    public var width: Double // m (SI) or ft (US)
+    public var slopePct: Double // %
+    public var curbLength: Double
+    public var nImperv: Double
+    public var nPerv: Double
+    public var sImperv: Double // mm (SI) or in (US)
+    public var sPerv: Double   // mm (SI) or in (US)
+    public var pctZero: Double
+    public var maxRate: Double // Horton f0 (mm/hr or in/hr)
+    public var minRate: Double // Horton f_inf (mm/hr or in/hr)
+    public var decay: Double   // Horton decay (1/hr)
+    public var dryTime: Double // days
+    public var maxInfil: Double
+    public var polygon: [Point2D]
+
+    public init(
+        id: String,
+        rainGage: String,
+        outlet: String,
+        area: Double,
+        impervPct: Double = 60.0,
+        width: Double = 50.0,
+        slopePct: Double = 2.0,
+        curbLength: Double = 0.0,
+        nImperv: Double = 0.012,
+        nPerv: Double = 0.10,
+        sImperv: Double = 1.5,
+        sPerv: Double = 4.0,
+        pctZero: Double = 25.0,
+        maxRate: Double = 75.0,
+        minRate: Double = 10.0,
+        decay: Double = 4.0,
+        dryTime: Double = 7.0,
+        maxInfil: Double = 0.0,
+        polygon: [Point2D] = []
+    ) {
+        self.id = id
+        self.rainGage = rainGage
+        self.outlet = outlet
+        self.area = area
+        self.impervPct = impervPct
+        self.width = width
+        self.slopePct = slopePct
+        self.curbLength = curbLength
+        self.nImperv = nImperv
+        self.nPerv = nPerv
+        self.sImperv = sImperv
+        self.sPerv = sPerv
+        self.pctZero = pctZero
+        self.maxRate = maxRate
+        self.minRate = minRate
+        self.decay = decay
+        self.dryTime = dryTime
+        self.maxInfil = maxInfil
+        self.polygon = polygon
+    }
+}
+
 public struct SWMMModel: Hashable, Codable, Sendable {
     public var title: [String] = []
     public var options: SWMMOptions = SWMMOptions()
+    public var rainGages: [SWMMRainGage] = []
+    public var subcatchments: [SWMMSubcatchment] = []
     public var junctions: [SWMMJunction] = []
     public var outfalls: [SWMMOutfall] = []
     public var storages: [SWMMStorage] = []

@@ -24,6 +24,29 @@ struct NetworkReviewSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Menu {
+                    ForEach(DesignStandard.allCases) { std in
+                        Button {
+                            state.runAutoDesign(standard: std, showPopup: false) {
+                                refreshReport()
+                            }
+                        } label: {
+                            Text(std.rawValue)
+                        }
+                    }
+                } label: {
+                    if state.isAutoDesigning {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Auto-Design (\(state.designStandard.shortName))", systemImage: "wand.and.stars")
+                    }
+                } primaryAction: {
+                    state.runAutoDesign(showPopup: false) {
+                        refreshReport()
+                    }
+                }
+                .disabled(state.isAutoDesigning || !state.hasAnyNodes)
+                .help("Auto-size pipes/conduits, grade slopes, add drop manholes & PRVs (click arrow to change standard)")
                 Button {
                     refreshReport()
                 } label: {
