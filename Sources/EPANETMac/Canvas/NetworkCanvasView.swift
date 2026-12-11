@@ -148,7 +148,48 @@ struct NetworkCanvasView: View {
         }
     }
 
-    // MARK: - Mode 2: Pixel-Locked Apple MapKit Mode (MapReader + Continuous Sync + Web-Mercator Fallback)
+    // MARK: - Mode 2: Native Apple MapKit Mode (MapPolyline + Annotation — 120 FPS & Zero Metal Occlusion)
+
+    private struct GeoPipeRenderItem: Identifiable {
+        let id: String
+        let coordinates: [CLLocationCoordinate2D]
+        let color: Color
+        let width: CGFloat
+        let isClosed: Bool
+        let isSelected: Bool
+        let isQueryHit: Bool
+        let isTraced: Bool
+        let midpoint: CLLocationCoordinate2D?
+        let labelText: String?
+    }
+
+    private struct GeoSpecialLinkRenderItem: Identifiable {
+        let id: String
+        let isPump: Bool
+        let coordinates: [CLLocationCoordinate2D]
+        let midpoint: CLLocationCoordinate2D
+        let isSelected: Bool
+        let isTraced: Bool
+    }
+
+    private struct GeoNodeRenderItem: Identifiable {
+        let id: String
+        let kind: ElementKind
+        let coordinate: CLLocationCoordinate2D
+        let color: Color
+        let isSelected: Bool
+        let isQueryHit: Bool
+        let isTraced: Bool
+        let labelText: String?
+        let tankFillRatio: Double
+    }
+
+    private struct GeoMapLabelRenderItem: Identifiable {
+        let id: UUID
+        let coordinate: CLLocationCoordinate2D
+        let text: String
+        let isSelected: Bool
+    }
 
     private func computedNetworkRegion() -> MKCoordinateRegion {
         let tf = CoordinateTransform(crs: state.projectCRS)
@@ -209,6 +250,208 @@ struct NetworkCanvasView: View {
         return GeoCoordinate(latitude: lat, longitude: lon)
     }
 
+    private func buildGeoRenderData(transform: CoordinateTransform) -> (
+        pipes: [GeoPipeRenderItem],
+        specialLinks: [GeoSpecialLinkRenderItem],
+        nodes: [GeoNodeRenderItem],
+        labels: [GeoMapLabelRenderItem],
+        pendingCoords: [CLLocationCoordinate2D]
+    ) {
+        let model = state.model
+        let opts = state.mapOptions
+        let coords = model.nodeCoordinatesMap()
+        let nodeRange = state.currentNodeRange()
+        let linkRange = state.currentLinkRange()
+        let queryMatch = state.queryMatchingIDs()
+        let nodeParam = state.nodeMapParameter
+        let linkParam = state.linkMapParameter
+        let selectedElement = state.selectedElement
+        let regionNodes = state.regionSelectedNodes
+        let regionLinks = state.regionSelectedLinks
+        let traceNodes = state.activeTrace?.nodeIDs ?? []
+        let traceLinks = state.activeTrace?.linkIDs ?? []
+        let results = state.results
+        let currentPeriod = state.currentPeriod
+        let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .satellite || state.mapUnderlayMode == .hybrid
+        let defaultLinkColor = dark ? Color(red: 0.35, green: 0.85, blue: 1.0) : Color(red: 0.12, green: 0.36, blue: 0.78)
+        let defaultNodeColor = dark ? Color(red: 0.30, green: 0.72, blue: 1.0) : Color(red: 0.15, green: 0.42, blue: 0.75)
+
+        func toCL(_ pt: Point2D) -> CLLocationCoordinate2D? {
+            let g = transform.toWGS84(pt)
+            guard g.latitude.isFinite, g.longitude.isFinite, abs(g.latitude) <= 85.0, abs(g.longitude) <= 180.0 else { return nil }
+            return CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude)
+        }
+
+        var clNodes: [String: CLLocationCoordinate2D] = [:]
+        clNodes.reserveCapacity(coords.count)
+        for (id, pt) in coords {
+            if let c = toCL(pt) { clNodes[id] = c }
+        }
+
+        var pipeItems: [GeoPipeRenderItem] = []
+        pipeItems.reserveCapacity(model.pipes.count)
+        for pipe in model.pipes {
+            guard let c1 = clNodes[pipe.startNode], let c2 = clNodes[pipe.endNode] else { continue }
+            let verts = pipe.vertices.compactMap(toCL)
+            let pts = [c1] + verts + [c2]
+            let isSelected = (selectedElement == ElementSelection(kind: .pipe, id: pipe.id)) || regionLinks.contains(pipe.id)
+            let isQueryHit = queryMatch.links.contains(pipe.id)
+            let isTraced = traceLinks.contains(pipe.id)
+            let isClosed = (pipe.initialStatus == .closed) || (results?.linkStatus[safe: currentPeriod]?[safe: results?.linkIndex[pipe.id] ?? -1] == 0)
+
+            let color: Color = {
+                if isClosed { return .gray }
+                if linkParam == .none { return defaultLinkColor }
+                guard let v = state.currentLinkValue(id: pipe.id), v.isFinite else { return defaultLinkColor }
+                let av = linkParam == .flow ? abs(v) : v
+                let rgb = RGBColor.colorForValue(av, min: linkRange.min, max: linkRange.max)
+                return Color(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255)
+            }()
+
+            var labelText: String? = nil
+            var midpoint: CLLocationCoordinate2D? = nil
+            if opts.showLinkIDs || opts.showLinkValues {
+                var parts: [String] = []
+                if opts.showLinkIDs { parts.append(pipe.id) }
+                if opts.showLinkValues, let v = state.currentLinkValue(id: pipe.id) {
+                    parts.append(String(format: "%.2f", v))
+                }
+                if !parts.isEmpty {
+                    labelText = parts.joined(separator: " ")
+                    let midIdx = max(0, (pts.count - 1) / 2)
+                    let a = pts[midIdx]
+                    let b = pts[min(midIdx + 1, pts.count - 1)]
+                    midpoint = CLLocationCoordinate2D(latitude: (a.latitude + b.latitude) * 0.5, longitude: (a.longitude + b.longitude) * 0.5)
+                }
+            }
+
+            pipeItems.append(GeoPipeRenderItem(
+                id: pipe.id,
+                coordinates: pts,
+                color: color,
+                width: CGFloat(opts.linkWidth) + 1.2 + (isSelected ? 1.8 : 0),
+                isClosed: isClosed,
+                isSelected: isSelected,
+                isQueryHit: isQueryHit,
+                isTraced: isTraced,
+                midpoint: midpoint,
+                labelText: labelText
+            ))
+        }
+
+        var specialItems: [GeoSpecialLinkRenderItem] = []
+        for pump in model.pumps {
+            guard let c1 = clNodes[pump.startNode], let c2 = clNodes[pump.endNode] else { continue }
+            let mid = CLLocationCoordinate2D(latitude: (c1.latitude + c2.latitude) * 0.5, longitude: (c1.longitude + c2.longitude) * 0.5)
+            specialItems.append(GeoSpecialLinkRenderItem(
+                id: "pump_\(pump.id)",
+                isPump: true,
+                coordinates: [c1, c2],
+                midpoint: mid,
+                isSelected: selectedElement == ElementSelection(kind: .pump, id: pump.id),
+                isTraced: traceLinks.contains(pump.id)
+            ))
+        }
+        for valve in model.valves {
+            guard let c1 = clNodes[valve.startNode], let c2 = clNodes[valve.endNode] else { continue }
+            let mid = CLLocationCoordinate2D(latitude: (c1.latitude + c2.latitude) * 0.5, longitude: (c1.longitude + c2.longitude) * 0.5)
+            specialItems.append(GeoSpecialLinkRenderItem(
+                id: "valve_\(valve.id)",
+                isPump: false,
+                coordinates: [c1, c2],
+                midpoint: mid,
+                isSelected: selectedElement == ElementSelection(kind: .valve, id: valve.id),
+                isTraced: traceLinks.contains(valve.id)
+            ))
+        }
+
+        var nodeItems: [GeoNodeRenderItem] = []
+        nodeItems.reserveCapacity(model.junctions.count + model.reservoirs.count + model.tanks.count)
+        for j in model.junctions {
+            guard let c = clNodes[j.id] else { continue }
+            let col: Color = {
+                if nodeParam == .none { return defaultNodeColor }
+                guard let v = state.currentNodeValue(id: j.id), v.isFinite else { return defaultNodeColor }
+                let rgb = RGBColor.colorForValue(v, min: nodeRange.min, max: nodeRange.max)
+                return Color(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255)
+            }()
+            var lbl: String? = nil
+            if opts.showNodeIDs || opts.showNodeValues {
+                var parts: [String] = []
+                if opts.showNodeIDs { parts.append(j.id) }
+                if opts.showNodeValues, let v = state.currentNodeValue(id: j.id) { parts.append(String(format: "%.1f", v)) }
+                if !parts.isEmpty { lbl = parts.joined(separator: ":") }
+            }
+            nodeItems.append(GeoNodeRenderItem(
+                id: j.id,
+                kind: .junction,
+                coordinate: c,
+                color: col,
+                isSelected: (selectedElement == ElementSelection(kind: .junction, id: j.id)) || regionNodes.contains(j.id),
+                isQueryHit: queryMatch.nodes.contains(j.id),
+                isTraced: traceNodes.contains(j.id),
+                labelText: lbl,
+                tankFillRatio: 0
+            ))
+        }
+        for r in model.reservoirs {
+            guard let c = clNodes[r.id] else { continue }
+            nodeItems.append(GeoNodeRenderItem(
+                id: r.id,
+                kind: .reservoir,
+                coordinate: c,
+                color: Color(red: 0.08, green: 0.56, blue: 0.90),
+                isSelected: (selectedElement == ElementSelection(kind: .reservoir, id: r.id)) || regionNodes.contains(r.id),
+                isQueryHit: queryMatch.nodes.contains(r.id),
+                isTraced: traceNodes.contains(r.id),
+                labelText: opts.showNodeIDs ? r.id : nil,
+                tankFillRatio: 1.0
+            ))
+        }
+        for t in model.tanks {
+            guard let c = clNodes[t.id] else { continue }
+            var fillRatio = (t.maxLevel > t.minLevel) ? (t.initLevel - t.minLevel) / (t.maxLevel - t.minLevel) : 0.5
+            if let res = results, res.succeeded,
+               let p = res.nodeValue(id: t.id, parameter: .pressure, period: currentPeriod, model: model),
+               t.maxLevel > t.minLevel {
+                fillRatio = (p - t.minLevel) / (t.maxLevel - t.minLevel)
+            }
+            nodeItems.append(GeoNodeRenderItem(
+                id: t.id,
+                kind: .tank,
+                coordinate: c,
+                color: .teal,
+                isSelected: (selectedElement == ElementSelection(kind: .tank, id: t.id)) || regionNodes.contains(t.id),
+                isQueryHit: queryMatch.nodes.contains(t.id),
+                isTraced: traceNodes.contains(t.id),
+                labelText: opts.showNodeIDs ? t.id : nil,
+                tankFillRatio: max(0.05, min(1.0, fillRatio))
+            ))
+        }
+
+        var labelItems: [GeoMapLabelRenderItem] = []
+        if opts.showMapLabels {
+            for lbl in model.labels {
+                if let c = toCL(Point2D(x: lbl.x, y: lbl.y)) {
+                    labelItems.append(GeoMapLabelRenderItem(
+                        id: lbl.id,
+                        coordinate: c,
+                        text: lbl.text,
+                        isSelected: selectedElement == ElementSelection(kind: .label, id: lbl.id.uuidString)
+                    ))
+                }
+            }
+        }
+
+        var pendingCoords: [CLLocationCoordinate2D] = []
+        if let startID = state.pendingLinkStartNode, let startCL = clNodes[startID] {
+            pendingCoords.append(startCL)
+            pendingCoords.append(contentsOf: state.pendingLinkVertices.compactMap(toCL))
+        }
+
+        return (pipeItems, specialItems, nodeItems, labelItems, pendingCoords)
+    }
+
     private func geoMapModeView(size: CGSize) -> some View {
         let style: MapStyle = {
             switch state.mapUnderlayMode {
@@ -220,6 +463,9 @@ struct NetworkCanvasView: View {
         }()
         let transform = CoordinateTransform(crs: state.projectCRS)
         let fallbackRegion = latestMapRegion ?? computedNetworkRegion()
+        let renderData = buildGeoRenderData(transform: transform)
+        let opts = state.mapOptions
+        let nodeD = max(8.0, CGFloat(opts.nodeSize) * 2.0)
 
         return MapReader { mapProxy in
             let projector: (Point2D) -> CGPoint? = { worldPt in
@@ -235,40 +481,154 @@ struct NetworkCanvasView: View {
             }
 
             ZStack {
-                Map(position: $mapPosition, interactionModes: .all) {}
-                    .mapStyle(style)
-                    .onMapCameraChange(frequency: .continuous) { ctx in
-                        latestMapRegion = ctx.region
-                        mapCameraTick &+= 1
+                Map(position: $mapPosition, interactionModes: .all) {
+                    // 1. Highlight halos for traced / selected / query-matched pipes
+                    ForEach(renderData.pipes.filter { $0.isTraced || $0.isSelected || $0.isQueryHit }) { p in
+                        MapPolyline(coordinates: p.coordinates)
+                            .stroke(
+                                p.isTraced ? Color.cyan.opacity(0.75) : (p.isQueryHit ? Color.purple.opacity(0.6) : Color.accentColor.opacity(0.6)),
+                                style: StrokeStyle(lineWidth: p.width + 6, lineCap: .round, lineJoin: .round)
+                            )
                     }
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let pt):
-                            hoverPoint = pt
-                            if let geoCoord = mapProxy.convert(pt, from: .local) {
-                                let w = transform.fromWGS84(GeoCoordinate(latitude: geoCoord.latitude, longitude: geoCoord.longitude))
-                                state.cursorWorldCoord = w
-                            } else {
-                                let g = Self.webMercatorUnproject(pt, region: fallbackRegion, size: size)
-                                state.cursorWorldCoord = transform.fromWGS84(g)
+
+                    // 2. Pressurized Water Mains (native MapKit polylines — 100% visible over Metal map!)
+                    ForEach(renderData.pipes) { p in
+                        MapPolyline(coordinates: p.coordinates)
+                            .stroke(
+                                p.color,
+                                style: StrokeStyle(lineWidth: p.width, lineCap: .round, lineJoin: .round, dash: p.isClosed ? [6, 5] : [])
+                            )
+                    }
+
+                    // 3. Optional Pipe Labels
+                    if opts.showLinkIDs || opts.showLinkValues {
+                        ForEach(renderData.pipes.filter { $0.labelText != nil && $0.midpoint != nil }) { p in
+                            if let mid = p.midpoint, let txt = p.labelText {
+                                Annotation("", coordinate: mid, anchor: .center) {
+                                    Text(txt)
+                                        .font(.system(size: max(8, opts.fontSize - 1.5), weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 3)
+                                        .padding(.vertical, 1)
+                                        .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 3))
+                                        .allowsHitTesting(false)
+                                }
+                                .annotationTitles(.hidden)
                             }
-                            hoveredInfo = computeHoverTooltip(at: pt, size: size, geoProjector: projector)
-                        case .ended:
-                            hoverPoint = nil
-                            hoveredInfo = nil
                         }
                     }
-                    .simultaneousGesture(
-                        SpatialTapGesture().onEnded { value in
-                            handleGeoMapTap(at: value.location, size: size, mapProxy: mapProxy, fallbackRegion: fallbackRegion, projector: projector, transform: transform)
-                        }
-                    )
-                    // Composite strictly above MKMapView's Metal layer on macOS
-                    .overlay {
-                        networkCanvas(size: size, geoProjector: projector, renderTick: mapCameraTick)
-                            .compositingGroup()
+
+                    // 4. Pumps & Control Valves
+                    ForEach(renderData.specialLinks) { link in
+                        MapPolyline(coordinates: link.coordinates)
+                            .stroke(link.isPump ? Color.orange : Color.purple, lineWidth: CGFloat(opts.linkWidth) + 1.5)
+                        Annotation("", coordinate: link.midpoint, anchor: .center) {
+                            ZStack {
+                                Circle()
+                                    .fill(link.isPump ? Color.orange : Color.purple)
+                                    .frame(width: 15, height: 15)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 1.3))
+                                Text(link.isPump ? "P" : "V")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
                             .allowsHitTesting(false)
+                        }
+                        .annotationTitles(.hidden)
                     }
+
+                    // 5. Pending Pipe Draft Preview
+                    if renderData.pendingCoords.count >= 2 {
+                        MapPolyline(coordinates: renderData.pendingCoords)
+                            .stroke(Color.orange, style: StrokeStyle(lineWidth: 2.5, dash: [5, 4]))
+                    }
+
+                    // 6. Junctions, Reservoirs & Tanks (native MapKit Annotations)
+                    ForEach(renderData.nodes) { node in
+                        Annotation("", coordinate: node.coordinate, anchor: .center) {
+                            VStack(spacing: 1) {
+                                ZStack {
+                                    if node.isTraced {
+                                        Circle()
+                                            .stroke(Color.cyan, lineWidth: 2.5)
+                                            .frame(width: nodeD + 10, height: nodeD + 10)
+                                    }
+                                    if node.isSelected || node.isQueryHit {
+                                        Circle()
+                                            .stroke(node.isQueryHit ? Color.purple : Color.accentColor, lineWidth: 2.2)
+                                            .frame(width: nodeD + 7, height: nodeD + 7)
+                                    }
+                                    if node.kind == .reservoir {
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(node.color)
+                                            .frame(width: nodeD + 6, height: nodeD + 2)
+                                            .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.white, lineWidth: 1.4))
+                                    } else if node.kind == .tank {
+                                        RoundedRectangle(cornerRadius: 3)
+                                            .fill(Color.teal)
+                                            .frame(width: nodeD + 5, height: nodeD + 7)
+                                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.white, lineWidth: 1.4))
+                                    } else {
+                                        Circle()
+                                            .fill(node.color)
+                                            .frame(width: nodeD, height: nodeD)
+                                            .overlay(Circle().stroke(Color.white.opacity(0.95), lineWidth: opts.nodeBorder ? 1.2 : 0))
+                                    }
+                                }
+                                if let lbl = node.labelText {
+                                    Text(lbl)
+                                        .font(.system(size: max(8.5, opts.fontSize - 1), weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 3)
+                                        .padding(.vertical, 0.5)
+                                        .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 3))
+                                }
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        .annotationTitles(.hidden)
+                    }
+
+                    // 7. Map Labels
+                    ForEach(renderData.labels) { lbl in
+                        Annotation("", coordinate: lbl.coordinate, anchor: .center) {
+                            Text(lbl.text)
+                                .font(.system(size: opts.fontSize + 1, weight: .semibold))
+                                .foregroundStyle(lbl.isSelected ? Color.accentColor : Color.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 3))
+                                .allowsHitTesting(false)
+                        }
+                        .annotationTitles(.hidden)
+                    }
+                }
+                .mapStyle(style)
+                .onMapCameraChange(frequency: .continuous) { ctx in
+                    latestMapRegion = ctx.region
+                }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let pt):
+                        hoverPoint = pt
+                        if let geoCoord = mapProxy.convert(pt, from: .local) {
+                            let w = transform.fromWGS84(GeoCoordinate(latitude: geoCoord.latitude, longitude: geoCoord.longitude))
+                            state.cursorWorldCoord = w
+                        } else {
+                            let g = Self.webMercatorUnproject(pt, region: fallbackRegion, size: size)
+                            state.cursorWorldCoord = transform.fromWGS84(g)
+                        }
+                        hoveredInfo = computeHoverTooltip(at: pt, size: size, geoProjector: projector)
+                    case .ended:
+                        hoverPoint = nil
+                        hoveredInfo = nil
+                    }
+                }
+                .simultaneousGesture(
+                    SpatialTapGesture().onEnded { value in
+                        handleGeoMapTap(at: value.location, size: size, mapProxy: mapProxy, fallbackRegion: fallbackRegion, projector: projector, transform: transform)
+                    }
+                )
 
                 // Floating MapKit Control Pill (Location Search + CRS Picker + Fit)
                 VStack {

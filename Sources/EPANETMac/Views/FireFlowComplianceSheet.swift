@@ -106,7 +106,7 @@ struct FireFlowComplianceSheet: View {
                             .background((row.passed ? Color.green : Color.red).opacity(0.18), in: Capsule())
                             .foregroundStyle(row.passed ? .green : .red)
                     }
-                    .width(56)
+                    .width(50)
 
                     TableColumn("Node") { row in
                         Button(row.target.nodeID) {
@@ -115,55 +115,56 @@ struct FireFlowComplianceSheet: View {
                         .buttonStyle(.link)
                         .font(.caption.monospaced())
                     }
-                    .width(70)
+                    .width(62)
 
                     TableColumn("Facility / Location") { row in
                         Text(row.target.facilityName)
                             .font(.caption)
                             .lineLimit(1)
                     }
-                    .width(min: 140, ideal: 180)
+                    .width(min: 130, ideal: 165)
 
                     TableColumn("Fire Flow") { row in
                         Text(String(format: "%.0f %@", row.target.requiredFireFlow, qUnit))
                             .font(.caption.monospacedDigit())
                     }
-                    .width(80)
+                    .width(72)
 
                     TableColumn("Base P") { row in
                         Text(String(format: "%.1f %@", row.baselinePressure, pUnit))
                             .font(.caption.monospacedDigit())
                     }
-                    .width(70)
+                    .width(62)
 
                     TableColumn("Fire Residual") { row in
                         Text(String(format: "%.1f %@", row.fireNodePressure, pUnit))
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(row.fireNodePressure < r.minResidualPressure ? .red : .green)
                     }
-                    .width(90)
+                    .width(78)
 
                     TableColumn("Min Sys P") { row in
                         Text(String(format: "%.1f (%@)", row.minSystemPressure, row.worstNodeID))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(row.minSystemPressure < r.minResidualPressure ? .red : .primary)
                     }
-                    .width(100)
+                    .width(92)
 
                     TableColumn("Max Vel") { row in
                         Text(String(format: "%.2f %@", row.maxSystemVelocity, vUnit))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(row.maxSystemVelocity > r.maxVelocity ? .orange : .primary)
                     }
-                    .width(80)
+                    .width(70)
 
                     TableColumn("Compliance Notes") { row in
                         Text(row.failureReason)
                             .font(.caption2)
                             .foregroundStyle(row.passed ? Color.secondary : Color.red)
                             .lineLimit(2)
+                            .help(row.failureReason)
                     }
-                    .width(min: 150, ideal: 220)
+                    .width(min: 205, ideal: 280)
                 }
             } else {
                 VStack(spacing: 12) {
@@ -183,7 +184,7 @@ struct FireFlowComplianceSheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .frame(width: 980, height: 600)
+        .frame(width: 1060, height: 600)
         .onAppear {
             if !isSI {
                 minResidualPressure = 20.0   // 20 psi NFPA standard

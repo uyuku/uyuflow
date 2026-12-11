@@ -370,6 +370,102 @@ struct SWMMCanvasView: View {
         return GeoCoordinate(latitude: lat, longitude: lon)
     }
 
+    private struct GeoSWMMLinkItem: Identifiable {
+        let id: String
+        let coordinates: [CLLocationCoordinate2D]
+        let color: Color
+        let width: CGFloat
+        let isSelected: Bool
+        let isTraced: Bool
+    }
+
+    private struct GeoSWMMNodeItem: Identifiable {
+        let id: String
+        let kind: SWMMElementKind
+        let coordinate: CLLocationCoordinate2D
+        let color: Color
+        let isSelected: Bool
+        let isTraced: Bool
+        let labelText: String?
+    }
+
+    private func buildSWMMGeoData(tf: CoordinateTransform) -> (links: [GeoSWMMLinkItem], nodes: [GeoSWMMNodeItem]) {
+        let m = state.swmmModel
+        let opts = state.mapOptions
+        let res = state.swmmResults
+        let period = state.currentPeriod
+        let coords = m.nodeCoordinatesMap()
+        let sel = state.swmmSelection
+        let trace = state.activeTrace
+        let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .hybrid || state.mapUnderlayMode == .satellite
+        let nRange = res?.nodeRange(parameter: state.swmmNodeParam, period: period) ?? (min: 0, max: 1)
+        let lRange = res?.linkRange(parameter: state.swmmLinkParam, period: period) ?? (min: 0, max: 1)
+
+        func toCL(_ pt: Point2D) -> CLLocationCoordinate2D? {
+            let g = tf.toWGS84(pt)
+            guard g.latitude.isFinite, g.longitude.isFinite, abs(g.latitude) <= 85.0, abs(g.longitude) <= 180.0 else { return nil }
+            return CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude)
+        }
+
+        var clNodes: [String: CLLocationCoordinate2D] = [:]
+        for (id, p) in coords { if let c = toCL(p) { clNodes[id] = c } }
+
+        var links: [GeoSWMMLinkItem] = []
+        let lw = CGFloat(opts.linkWidth) + 1.2
+        for c in m.conduits {
+            guard let c1 = clNodes[c.fromNode], let c2 = clNodes[c.toNode] else { continue }
+            let col: Color = {
+                if let res, res.succeeded, let v = res.linkValue(id: c.id, parameter: state.swmmLinkParam, period: period) {
+                    let rgb = RGBColor.colorForValue(state.swmmLinkParam == .flow ? abs(v) : v, min: lRange.min, max: lRange.max)
+                    return Color(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255)
+                }
+                return dark ? .teal : Color(red: 0.12, green: 0.50, blue: 0.50)
+            }()
+            links.append(GeoSWMMLinkItem(
+                id: "c_\(c.id)",
+                coordinates: [c1] + c.vertices.compactMap(toCL) + [c2],
+                color: col,
+                width: lw,
+                isSelected: sel == SWMMSelection(kind: .conduit, id: c.id),
+                isTraced: trace?.linkIDs.contains(c.id) ?? false
+            ))
+        }
+        for p in m.pumps {
+            guard let c1 = clNodes[p.fromNode], let c2 = clNodes[p.toNode] else { continue }
+            links.append(GeoSWMMLinkItem(id: "p_\(p.id)", coordinates: [c1, c2], color: .orange, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .pump, id: p.id), isTraced: trace?.linkIDs.contains(p.id) ?? false))
+        }
+        for o in m.orifices {
+            guard let c1 = clNodes[o.fromNode], let c2 = clNodes[o.toNode] else { continue }
+            links.append(GeoSWMMLinkItem(id: "o_\(o.id)", coordinates: [c1, c2], color: .purple, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .orifice, id: o.id), isTraced: trace?.linkIDs.contains(o.id) ?? false))
+        }
+        for w in m.weirs {
+            guard let c1 = clNodes[w.fromNode], let c2 = clNodes[w.toNode] else { continue }
+            links.append(GeoSWMMLinkItem(id: "w_\(w.id)", coordinates: [c1, c2], color: .pink, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .weir, id: w.id), isTraced: trace?.linkIDs.contains(w.id) ?? false))
+        }
+
+        var nodes: [GeoSWMMNodeItem] = []
+        for j in m.junctions {
+            guard let c = clNodes[j.id] else { continue }
+            let col: Color = {
+                if let res, res.succeeded, let v = res.nodeValue(id: j.id, parameter: state.swmmNodeParam, period: period) {
+                    let rgb = RGBColor.colorForValue(v, min: nRange.min, max: nRange.max)
+                    return Color(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255)
+                }
+                return .teal
+            }()
+            nodes.append(GeoSWMMNodeItem(id: j.id, kind: .junction, coordinate: c, color: col, isSelected: sel == SWMMSelection(kind: .junction, id: j.id), isTraced: trace?.nodeIDs.contains(j.id) ?? false, labelText: opts.showNodeIDs ? j.id : nil))
+        }
+        for st in m.storages {
+            guard let c = clNodes[st.id] else { continue }
+            nodes.append(GeoSWMMNodeItem(id: st.id, kind: .storage, coordinate: c, color: .indigo, isSelected: sel == SWMMSelection(kind: .storage, id: st.id), isTraced: trace?.nodeIDs.contains(st.id) ?? false, labelText: opts.showNodeIDs ? st.id : nil))
+        }
+        for o in m.outfalls {
+            guard let c = clNodes[o.id] else { continue }
+            nodes.append(GeoSWMMNodeItem(id: o.id, kind: .outfall, coordinate: c, color: .orange, isSelected: sel == SWMMSelection(kind: .outfall, id: o.id), isTraced: trace?.nodeIDs.contains(o.id) ?? false, labelText: opts.showNodeIDs ? o.id : nil))
+        }
+        return (links, nodes)
+    }
+
     private func geoMapView(size: CGSize) -> some View {
         let style: MapStyle = {
             switch state.mapUnderlayMode {
@@ -381,6 +477,9 @@ struct SWMMCanvasView: View {
         }()
         let tf = CoordinateTransform(crs: state.projectCRS)
         let fallbackRegion = latestMapRegion ?? computedSWMMRegion()
+        let renderData = buildSWMMGeoData(tf: tf)
+        let opts = state.mapOptions
+        let nodeD = max(8.0, CGFloat(opts.nodeSize) * 2.0)
 
         return MapReader { mapProxy in
             let projector: (Point2D) -> CGPoint? = { w in
@@ -393,42 +492,84 @@ struct SWMMCanvasView: View {
                 return Self.webMercatorProject(g, region: fallbackRegion, size: size)
             }
             ZStack {
-                Map(position: $mapPosition, interactionModes: .all) {}
-                    .mapStyle(style)
-                    .onMapCameraChange(frequency: .continuous) { ctx in
-                        latestMapRegion = ctx.region
-                        mapCameraTick &+= 1
+                Map(position: $mapPosition, interactionModes: .all) {
+                    ForEach(renderData.links.filter { $0.isTraced || $0.isSelected }) { l in
+                        MapPolyline(coordinates: l.coordinates)
+                            .stroke(l.isTraced ? Color.cyan.opacity(0.75) : Color.accentColor.opacity(0.6), lineWidth: l.width + 6)
                     }
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let pt):
-                            hoverPoint = pt
-                            if let cl = mapProxy.convert(pt, from: .local) {
-                                state.cursorWorldCoord = tf.fromWGS84(GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude))
-                            } else {
-                                let g = Self.webMercatorUnproject(pt, region: fallbackRegion, size: size)
-                                state.cursorWorldCoord = tf.fromWGS84(g)
+                    ForEach(renderData.links) { l in
+                        MapPolyline(coordinates: l.coordinates)
+                            .stroke(l.color, style: StrokeStyle(lineWidth: l.width, lineCap: .round, lineJoin: .round))
+                    }
+                    ForEach(renderData.nodes) { n in
+                        Annotation("", coordinate: n.coordinate, anchor: .center) {
+                            VStack(spacing: 1) {
+                                ZStack {
+                                    if n.isTraced {
+                                        Circle().stroke(Color.cyan, lineWidth: 2.5).frame(width: nodeD + 10, height: nodeD + 10)
+                                    }
+                                    if n.isSelected {
+                                        Circle().stroke(Color.accentColor, lineWidth: 2.2).frame(width: nodeD + 7, height: nodeD + 7)
+                                    }
+                                    if n.kind == .storage {
+                                        RoundedRectangle(cornerRadius: 3)
+                                            .fill(n.color)
+                                            .frame(width: nodeD + 5, height: nodeD + 5)
+                                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.white, lineWidth: 1.4))
+                                    } else if n.kind == .outfall {
+                                        Image(systemName: "arrowtriangle.down.fill")
+                                            .font(.system(size: nodeD + 3))
+                                            .foregroundStyle(n.color)
+                                    } else {
+                                        Circle()
+                                            .fill(n.color)
+                                            .frame(width: nodeD, height: nodeD)
+                                            .overlay(Circle().stroke(Color.white, lineWidth: opts.nodeBorder ? 1.2 : 0))
+                                    }
+                                }
+                                if let lbl = n.labelText {
+                                    Text(lbl)
+                                        .font(.system(size: max(8.5, opts.fontSize - 1), weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 3)
+                                        .padding(.vertical, 0.5)
+                                        .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 3))
+                                }
                             }
-                            hoveredInfo = hoverText(at: pt, size: size, geoProjector: projector)
-                        case .ended:
-                            hoverPoint = nil
-                            hoveredInfo = nil
-                        }
-                    }
-                    .simultaneousGesture(SpatialTapGesture().onEnded { value in
-                        let g: GeoCoordinate
-                        if let cl = mapProxy.convert(value.location, from: .local) {
-                            g = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
-                        } else {
-                            g = Self.webMercatorUnproject(value.location, region: fallbackRegion, size: size)
-                        }
-                        handleTap(at: value.location, size: size, worldPt: tf.fromWGS84(g), geo: g, geoProjector: projector)
-                    })
-                    .overlay {
-                        swmmCanvas(size: size, geoProjector: projector, renderTick: mapCameraTick)
-                            .compositingGroup()
                             .allowsHitTesting(false)
+                        }
+                        .annotationTitles(.hidden)
                     }
+                }
+                .mapStyle(style)
+                .onMapCameraChange(frequency: .continuous) { ctx in
+                    latestMapRegion = ctx.region
+                }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let pt):
+                        hoverPoint = pt
+                        if let cl = mapProxy.convert(pt, from: .local) {
+                            state.cursorWorldCoord = tf.fromWGS84(GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude))
+                        } else {
+                            let g = Self.webMercatorUnproject(pt, region: fallbackRegion, size: size)
+                            state.cursorWorldCoord = tf.fromWGS84(g)
+                        }
+                        hoveredInfo = hoverText(at: pt, size: size, geoProjector: projector)
+                    case .ended:
+                        hoverPoint = nil
+                        hoveredInfo = nil
+                    }
+                }
+                .simultaneousGesture(SpatialTapGesture().onEnded { value in
+                    let g: GeoCoordinate
+                    if let cl = mapProxy.convert(value.location, from: .local) {
+                        g = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
+                    } else {
+                        g = Self.webMercatorUnproject(value.location, region: fallbackRegion, size: size)
+                    }
+                    handleTap(at: value.location, size: size, worldPt: tf.fromWGS84(g), geo: g, geoProjector: projector)
+                })
 
                 VStack {
                     Spacer()

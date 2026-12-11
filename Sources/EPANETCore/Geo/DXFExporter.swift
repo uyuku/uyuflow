@@ -275,7 +275,6 @@ public struct DXFExporter: Sendable {
         let diamToMM = isSI ? 1.0 : 25.4
         let pUnit = isSI ? "m" : "psi"
         let qUnit = model.hydraulics.flowUnits.rawValue
-        let vUnit = isSI ? "m/s" : "ft/s"
 
         var segments: [MainSegment] = []
         var byDN: [Double: Double] = [:]
@@ -325,10 +324,11 @@ public struct DXFExporter: Sendable {
             buildingCountsByCategory: bldgCounts
         )
 
-        let bounds = computeWorldBounds(nodeCoords: Array(coords.values), buildings: projectedBuildings)
-        let scaleUnit = max(1.0, min(8.0, max(bounds.width, bounds.height) / 280.0))
-        let textH = max(1.4, scaleUnit * 1.15)
-        let nodeR = max(1.2, scaleUnit * 0.85)
+        let bounds = computeWorldBounds(nodeCoords: Array(coords.values), buildings: projectedBuildings, roads: osmData?.roads ?? [], crs: crs)
+        let baseScale = max(0.85, min(1.8, max(bounds.width, bounds.height) / 750.0))
+        let textH = 1.45 * baseScale
+        let pipeTextH = 1.25 * baseScale
+        let nodeR = 1.45 * baseScale
 
         var w = DXFWriter(bounds: bounds)
         w.writeHeaderAndTables()
@@ -336,17 +336,17 @@ public struct DXFExporter: Sendable {
 
         // 1. Roads & Street Names
         if options.includeRoads, let osm = osmData {
-            drawOSMRoads(writer: &w, roads: osm.roads, crs: crs, includeNames: options.includeRoadNames, textHeight: textH * 1.15)
+            drawOSMRoads(writer: &w, roads: osm.roads, crs: crs, includeNames: options.includeRoadNames, textHeight: 1.85 * baseScale)
         }
 
         // 2. Classified Buildings (Schools, Hospitals, Hotels, Commercial, Civic, Industrial, Residential)
         if options.includeBuildings && !projectedBuildings.isEmpty {
-            drawBuildings(writer: &w, buildings: projectedBuildings, includeLabels: options.includeBuildingLabels, textHeight: textH * 0.9)
+            drawBuildings(writer: &w, buildings: projectedBuildings, includeLabels: options.includeBuildingLabels, textHeight: 1.4 * baseScale)
         }
 
         // 3. Perpendicular Pipe-to-Building Service Laterals & Meter/Curb-Stop Boxes
         if options.includeServiceLaterals && !laterals.isEmpty {
-            drawServiceLaterals(writer: &w, laterals: laterals, isSWMM: false, symbolScale: nodeR * 0.75)
+            drawServiceLaterals(writer: &w, laterals: laterals, isSWMM: false, symbolScale: nodeR * 0.55)
         }
 
         // 4. Pressurized Water Mains & Rotated Engineering Pipe Labels
@@ -356,24 +356,22 @@ public struct DXFExporter: Sendable {
                 let pts = [a] + p.vertices + [b]
                 w.addPolyline(pts, layer: "UYU_PIPES_MAINS", closed: false)
 
-                if options.includePipeLabels {
+                let lenM = p.length * lenToM
+                if options.includePipeLabels && lenM >= 22.0 {
                     let midIdx = max(0, (pts.count - 1) / 2)
                     let p1 = pts[midIdx]
                     let p2 = pts[min(midIdx + 1, pts.count - 1)]
                     let mid = Point2D(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
                     let angleDeg = normalizedTextAngleDeg(from: p1, to: p2)
                     let dn = (p.diameter * diamToMM).rounded()
-                    let lenM = p.length * lenToM
                     var label = String(format: "%@ DN%.0f L=%.0fm", locale: Self.posix, p.id, dn, lenM)
-                    if options.includeHydraulicResults, let res = results, res.succeeded {
-                        if let q = res.linkValue(id: p.id, parameter: .flow, period: options.period, model: model),
-                           let v = res.linkValue(id: p.id, parameter: .velocity, period: options.period, model: model) {
-                            label += String(format: " Q=%.1f%@ V=%.2f%@", locale: Self.posix, abs(q), qUnit, v, vUnit)
-                        }
+                    if options.includeHydraulicResults, let res = results, res.succeeded,
+                       let q = res.linkValue(id: p.id, parameter: .flow, period: options.period, model: model) {
+                        label += String(format: " %.1f%@", locale: Self.posix, abs(q), qUnit)
                     }
                     let rad = angleDeg * .pi / 180.0
-                    let offset = Point2D(x: mid.x - sin(rad) * textH * 0.85, y: mid.y + cos(rad) * textH * 0.85)
-                    w.addText(label, at: offset, height: textH * 0.82, rotationDeg: angleDeg, layer: "UYU_LABELS_PIPES")
+                    let offset = Point2D(x: mid.x - sin(rad) * pipeTextH * 1.25, y: mid.y + cos(rad) * pipeTextH * 1.25)
+                    w.addText(label, at: offset, height: pipeTextH, rotationDeg: angleDeg, layer: "UYU_LABELS_PIPES")
                 }
             }
         }
@@ -397,12 +395,14 @@ public struct DXFExporter: Sendable {
 
         // 6. Fire Hydrants & N-1 Intersection Isolation Gate Valves
         if options.includeFireHydrants && !hydrants.isEmpty {
-            drawFireHydrants(writer: &w, hydrants: hydrants, radius: nodeR * 0.95, textHeight: textH * 0.82)
+            drawFireHydrants(writer: &w, hydrants: hydrants, radius: nodeR * 0.95, textHeight: 1.05 * baseScale)
         }
         if options.includeIsolationValves && !isoValves.isEmpty {
             for gv in isoValves {
-                drawValveSymbol(writer: &w, center: gv.point, angle: gv.angleRad, size: nodeR * 0.85, layer: "UYU_ISOLATION_VALVES")
-                w.addText(gv.id, at: Point2D(x: gv.point.x + nodeR * 1.1, y: gv.point.y + nodeR * 0.5), height: textH * 0.72, rotationDeg: 0, layer: "UYU_ISOLATION_VALVES")
+                drawValveSymbol(writer: &w, center: gv.point, angle: gv.angleRad, size: nodeR * 0.82, layer: "UYU_ISOLATION_VALVES")
+                let gx = gv.point.x - sin(gv.angleRad) * nodeR * 1.25
+                let gy = gv.point.y + cos(gv.angleRad) * nodeR * 1.25
+                w.addText(gv.id, at: Point2D(x: gx, y: gy), height: 0.85 * baseScale, rotationDeg: 0, layer: "UYU_ISOLATION_VALVES")
             }
         }
 
@@ -411,12 +411,12 @@ public struct DXFExporter: Sendable {
             let pt = Point2D(x: j.x, y: j.y)
             w.addCircle(center: pt, radius: nodeR, layer: "UYU_JUNCTIONS")
             if options.includeNodeLabels {
-                var lbl = String(format: "%@ El:%.1f", locale: Self.posix, j.id, j.elevation)
+                var lbl = String(format: "%@ E:%.0f", locale: Self.posix, j.id, j.elevation)
                 if options.includeHydraulicResults, let res = results, res.succeeded,
                    let p = res.nodeValue(id: j.id, parameter: .pressure, period: options.period, model: model) {
                     lbl += String(format: " P:%.1f%@", locale: Self.posix, p, pUnit)
                 }
-                w.addText(lbl, at: Point2D(x: pt.x + nodeR * 1.35, y: pt.y + nodeR * 0.6), height: textH * 0.85, layer: "UYU_LABELS_NODES")
+                w.addText(lbl, at: Point2D(x: pt.x + nodeR * 1.45, y: pt.y + nodeR * 0.85), height: 1.35 * baseScale, layer: "UYU_LABELS_NODES")
             }
         }
 
@@ -513,23 +513,24 @@ public struct DXFExporter: Sendable {
             buildingCountsByCategory: bldgCounts
         )
 
-        let bounds = computeWorldBounds(nodeCoords: Array(coords.values), buildings: projectedBuildings)
-        let scaleUnit = max(1.0, min(8.0, max(bounds.width, bounds.height) / 280.0))
-        let textH = max(1.4, scaleUnit * 1.15)
-        let nodeR = max(1.2, scaleUnit * 0.85)
+        let bounds = computeWorldBounds(nodeCoords: Array(coords.values), buildings: projectedBuildings, roads: osmData?.roads ?? [], crs: crs)
+        let baseScale = max(0.85, min(1.8, max(bounds.width, bounds.height) / 750.0))
+        let textH = 1.45 * baseScale
+        let pipeTextH = 1.25 * baseScale
+        let nodeR = 1.45 * baseScale
 
         var w = DXFWriter(bounds: bounds)
         w.writeHeaderAndTables()
         w.beginEntities()
 
         if options.includeRoads, let osm = osmData {
-            drawOSMRoads(writer: &w, roads: osm.roads, crs: crs, includeNames: options.includeRoadNames, textHeight: textH * 1.15)
+            drawOSMRoads(writer: &w, roads: osm.roads, crs: crs, includeNames: options.includeRoadNames, textHeight: 1.85 * baseScale)
         }
         if options.includeBuildings && !projectedBuildings.isEmpty {
-            drawBuildings(writer: &w, buildings: projectedBuildings, includeLabels: options.includeBuildingLabels, textHeight: textH * 0.9)
+            drawBuildings(writer: &w, buildings: projectedBuildings, includeLabels: options.includeBuildingLabels, textHeight: 1.4 * baseScale)
         }
         if options.includeServiceLaterals && !laterals.isEmpty {
-            drawServiceLaterals(writer: &w, laterals: laterals, isSWMM: true, symbolScale: nodeR * 0.75)
+            drawServiceLaterals(writer: &w, laterals: laterals, isSWMM: true, symbolScale: nodeR * 0.55)
         }
 
         if options.includeMains {
@@ -538,22 +539,22 @@ public struct DXFExporter: Sendable {
                 let pts = [a] + c.vertices + [b]
                 w.addPolyline(pts, layer: "UYU_PIPES_MAINS", closed: false)
 
-                if options.includePipeLabels {
+                let lenM = c.length * lenToM
+                if options.includePipeLabels && lenM >= 22.0 {
                     let midIdx = max(0, (pts.count - 1) / 2)
                     let p1 = pts[midIdx]
                     let p2 = pts[min(midIdx + 1, pts.count - 1)]
                     let mid = Point2D(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
                     let angleDeg = normalizedTextAngleDeg(from: p1, to: p2)
                     let dn = (c.geom1 * diamToMM).rounded()
-                    let lenM = c.length * lenToM
                     var label = String(format: "%@ DN%.0f L=%.0fm", locale: Self.posix, c.id, dn, lenM)
                     if options.includeHydraulicResults, let res = results, res.succeeded,
                        let q = res.linkValue(id: c.id, parameter: .flow, period: options.period) {
-                        label += String(format: " Q=%.1f%@", locale: Self.posix, abs(q), qUnit)
+                        label += String(format: " %.1f%@", locale: Self.posix, abs(q), qUnit)
                     }
                     let rad = angleDeg * .pi / 180.0
-                    let offset = Point2D(x: mid.x - sin(rad) * textH * 0.85, y: mid.y + cos(rad) * textH * 0.85)
-                    w.addText(label, at: offset, height: textH * 0.82, rotationDeg: angleDeg, layer: "UYU_LABELS_PIPES")
+                    let offset = Point2D(x: mid.x - sin(rad) * pipeTextH * 1.25, y: mid.y + cos(rad) * pipeTextH * 1.25)
+                    w.addText(label, at: offset, height: pipeTextH, rotationDeg: angleDeg, layer: "UYU_LABELS_PIPES")
                 }
             }
         }
@@ -763,7 +764,7 @@ public struct DXFExporter: Sendable {
         return deg
     }
 
-    private func computeWorldBounds(nodeCoords: [Point2D], buildings: [ProjectedBuilding]) -> BoundingBox {
+    private func computeWorldBounds(nodeCoords: [Point2D], buildings: [ProjectedBuilding], roads: [OSMRoadWay], crs: CRSDefinition) -> BoundingBox {
         var minX = Double.infinity, minY = Double.infinity
         var maxX = -Double.infinity, maxY = -Double.infinity
         for p in nodeCoords {
@@ -776,10 +777,20 @@ public struct DXFExporter: Sendable {
                 maxX = max(maxX, p.x); maxY = max(maxY, p.y)
             }
         }
+        if !roads.isEmpty {
+            let tf = CoordinateTransform(crs: crs)
+            for road in roads {
+                for c in road.coordinates {
+                    let p = tf.fromWGS84(c)
+                    minX = min(minX, p.x); minY = min(minY, p.y)
+                    maxX = max(maxX, p.x); maxY = max(maxY, p.y)
+                }
+            }
+        }
         if !minX.isFinite {
             return BoundingBox(minX: 0, minY: 0, maxX: 100, maxY: 100)
         }
-        let pad = max(12.0, max(maxX - minX, maxY - minY) * 0.06)
+        let pad = max(20.0, max(maxX - minX, maxY - minY) * 0.10)
         return BoundingBox(minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad)
     }
 
@@ -902,42 +913,6 @@ public struct DXFExporter: Sendable {
         engineLabel: String,
         options: DXFExportOptions
     ) {
-        let panelW = max(140.0, b.width * 0.38)
-        let x0 = b.maxX + max(20.0, b.width * 0.06)
-        let x1 = x0 + panelW
-        let rowH = max(5.5, b.height / 48.0)
-        let titleH = rowH * 0.62
-        let bodyH = rowH * 0.45
-        let layer = "UYU_TITLE_BLOCK"
-
-        var curY = b.maxY
-
-        // 1. North Arrow & Graphic Scale Bar at top of sidebar
-        let northCenter = Point2D(x: x0 + panelW * 0.16, y: curY - rowH * 2.2)
-        let naR = rowH * 1.4
-        w.addCircle(center: northCenter, radius: naR, layer: layer)
-        w.addPolyline([
-            Point2D(x: northCenter.x, y: northCenter.y + naR * 1.2),
-            Point2D(x: northCenter.x - naR * 0.45, y: northCenter.y - naR * 0.6),
-            Point2D(x: northCenter.x, y: northCenter.y - naR * 0.2),
-            Point2D(x: northCenter.x + naR * 0.45, y: northCenter.y - naR * 0.6)
-        ], layer: layer, closed: true)
-        w.addText("N", at: Point2D(x: northCenter.x - bodyH * 0.35, y: northCenter.y + naR * 1.35), height: titleH, rotationDeg: 0, layer: layer)
-
-        // Graphic Scale Bar (100 m or 50 m)
-        let barLen: Double = panelW >= 220 ? 100.0 : 50.0
-        let barX = x0 + panelW * 0.38
-        let barY = curY - rowH * 2.6
-        w.addRect(minX: barX, minY: barY, maxX: barX + barLen, maxY: barY + rowH * 0.55, layer: layer)
-        w.addLine(from: Point2D(x: barX + barLen * 0.5, y: barY), to: Point2D(x: barX + barLen * 0.5, y: barY + rowH * 0.55), layer: layer)
-        w.addText("0", at: Point2D(x: barX, y: barY + rowH * 0.8), height: bodyH, rotationDeg: 0, layer: layer)
-        w.addText(String(format: "%.0fm", locale: Self.posix, barLen * 0.5), at: Point2D(x: barX + barLen * 0.44, y: barY + rowH * 0.8), height: bodyH, rotationDeg: 0, layer: layer)
-        w.addText(String(format: "%.0fm (1:1 METERS)", locale: Self.posix, barLen), at: Point2D(x: barX + barLen * 0.88, y: barY + rowH * 0.8), height: bodyH, rotationDeg: 0, layer: layer)
-
-        curY -= rowH * 4.5
-
-        // 2. Title Block Box
-        let tbTop = curY
         let dateStr = ISO8601DateFormatter().string(from: Date()).prefix(10)
         let tbRows: [(String, String)] = [
             ("PROJECT", options.projectName),
@@ -947,24 +922,6 @@ public struct DXFExporter: Sendable {
             ("ENGINEER", options.engineerName.isEmpty ? "uyuflow CAD Export" : options.engineerName),
             ("DATE", String(dateStr))
         ]
-        w.addText("ENGINEERING TITLE BLOCK", at: Point2D(x: x0 + rowH * 0.4, y: curY - rowH * 0.8), height: titleH, rotationDeg: 0, layer: layer)
-        curY -= rowH * 1.3
-        w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
-
-        for (k, v) in tbRows {
-            curY -= rowH
-            w.addText("\(k): \(v)", at: Point2D(x: x0 + rowH * 0.4, y: curY + rowH * 0.25), height: bodyH, rotationDeg: 0, layer: layer)
-            w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
-        }
-        w.addRect(minX: x0, minY: curY, maxX: x1, maxY: tbTop, layer: layer)
-
-        curY -= rowH * 1.4
-
-        // 3. Bill of Quantities (BOQ) Schedule Table
-        let boqTop = curY
-        w.addText("BILL OF QUANTITIES (BOQ)", at: Point2D(x: x0 + rowH * 0.4, y: curY - rowH * 0.8), height: titleH, rotationDeg: 0, layer: layer)
-        curY -= rowH * 1.3
-        w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
 
         var boqRows: [String] = []
         for dn in boq.sortedDiameters {
@@ -989,9 +946,71 @@ public struct DXFExporter: Sendable {
             boqRows.append("Buildings: \(boq.totalBuildings) (Hosp:\(hosp) Sch:\(sch) Hotel:\(hot))")
         }
 
+        // Dynamically size panel width to the longest text row so zero lines overflow the right border
+        let rowH = max(5.5, min(14.0, b.height / 52.0))
+        let titleH = rowH * 0.56
+        let bodyH = rowH * 0.42
+        let maxRowChars = max(
+            28,
+            (tbRows.map { "\($0.0): \($0.1)".count } + boqRows.map { $0.count }).max() ?? 36
+        )
+        let panelW = max(210.0, Double(maxRowChars) * bodyH * 0.88 + rowH * 2.4)
+        let x0 = b.maxX + max(22.0, b.width * 0.06)
+        let x1 = x0 + panelW
+        let layer = "UYU_TITLE_BLOCK"
+
+        var curY = b.maxY
+
+        // 1. North Arrow & Graphic Scale Bar at top of sidebar
+        let northCenter = Point2D(x: x0 + rowH * 2.2, y: curY - rowH * 2.2)
+        let naR = rowH * 1.35
+        w.addCircle(center: northCenter, radius: naR, layer: layer)
+        w.addPolyline([
+            Point2D(x: northCenter.x, y: northCenter.y + naR * 1.2),
+            Point2D(x: northCenter.x - naR * 0.45, y: northCenter.y - naR * 0.6),
+            Point2D(x: northCenter.x, y: northCenter.y - naR * 0.2),
+            Point2D(x: northCenter.x + naR * 0.45, y: northCenter.y - naR * 0.6)
+        ], layer: layer, closed: true)
+        w.addText("N", at: Point2D(x: northCenter.x - bodyH * 0.35, y: northCenter.y + naR * 1.35), height: titleH, rotationDeg: 0, layer: layer)
+
+        // Graphic Scale Bar (100 m) with non-overlapping labels
+        let barLen: Double = 100.0
+        let barX = northCenter.x + naR * 2.1
+        let barY = curY - rowH * 2.55
+        let scaleLabelH = bodyH * 0.80
+        w.addRect(minX: barX, minY: barY, maxX: barX + barLen, maxY: barY + rowH * 0.55, layer: layer)
+        w.addLine(from: Point2D(x: barX + barLen * 0.5, y: barY), to: Point2D(x: barX + barLen * 0.5, y: barY + rowH * 0.55), layer: layer)
+        w.addText("0", at: Point2D(x: barX, y: barY + rowH * 0.82), height: scaleLabelH, rotationDeg: 0, layer: layer)
+        w.addText("50m", at: Point2D(x: barX + barLen * 0.44, y: barY + rowH * 0.82), height: scaleLabelH, rotationDeg: 0, layer: layer)
+        w.addText("100m", at: Point2D(x: barX + barLen * 0.90, y: barY + rowH * 0.82), height: scaleLabelH, rotationDeg: 0, layer: layer)
+        w.addText("SCALE 1:1 (METERS)", at: Point2D(x: barX, y: barY - rowH * 0.72), height: scaleLabelH * 0.92, rotationDeg: 0, layer: layer)
+
+        curY -= rowH * 4.8
+
+        // 2. Title Block Box
+        let tbTop = curY
+        w.addText("ENGINEERING TITLE BLOCK", at: Point2D(x: x0 + rowH * 0.45, y: curY - rowH * 0.82), height: titleH, rotationDeg: 0, layer: layer)
+        curY -= rowH * 1.3
+        w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
+
+        for (k, v) in tbRows {
+            curY -= rowH
+            w.addText("\(k): \(v)", at: Point2D(x: x0 + rowH * 0.45, y: curY + rowH * 0.28), height: bodyH, rotationDeg: 0, layer: layer)
+            w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
+        }
+        w.addRect(minX: x0, minY: curY, maxX: x1, maxY: tbTop, layer: layer)
+
+        curY -= rowH * 1.4
+
+        // 3. Bill of Quantities (BOQ) Schedule Table
+        let boqTop = curY
+        w.addText("BILL OF QUANTITIES (BOQ)", at: Point2D(x: x0 + rowH * 0.45, y: curY - rowH * 0.82), height: titleH, rotationDeg: 0, layer: layer)
+        curY -= rowH * 1.3
+        w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
+
         for row in boqRows {
             curY -= rowH
-            w.addText(row, at: Point2D(x: x0 + rowH * 0.4, y: curY + rowH * 0.25), height: bodyH, rotationDeg: 0, layer: layer)
+            w.addText(row, at: Point2D(x: x0 + rowH * 0.45, y: curY + rowH * 0.28), height: bodyH, rotationDeg: 0, layer: layer)
             w.addLine(from: Point2D(x: x0, y: curY), to: Point2D(x: x1, y: curY), layer: layer)
         }
         w.addRect(minX: x0, minY: curY, maxX: x1, maxY: boqTop, layer: layer)
