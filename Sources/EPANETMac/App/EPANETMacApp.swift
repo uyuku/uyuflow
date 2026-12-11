@@ -21,6 +21,20 @@ final class EPANETAppDelegate: NSObject, NSApplicationDelegate {
                     return nil
                 }
             }
+            if event.keyCode == 51 || event.keyCode == 117 { // Backspace (⌫) or Forward Delete (⌦)
+                let mods = event.modifierFlags.intersection([.command, .option, .control])
+                if mods.isEmpty,
+                   let state = self?.appState,
+                   !(NSApp.keyWindow?.firstResponder is NSTextView),
+                   !(NSApp.keyWindow?.firstResponder is NSTextField) {
+                    let handled = MainActor.assumeIsolated { () -> Bool in
+                        guard state.activeSheet == nil, state.hasSelection else { return false }
+                        state.deleteSelected()
+                        return true
+                    }
+                    if handled { return nil }
+                }
+            }
             return event
         }
     }
@@ -81,7 +95,7 @@ struct EPANETMacApp: App {
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                 Divider()
                 Menu("Import") {
-                    Button("Network (.inp)...") { state.openPanelAndLoad() }
+                    Button("Network (.inp / .net)...") { state.openPanelAndLoad() }
                     Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
                     Button("Auto-Build from Map Area (OSM)...") { state.activeSheet = .mapAreaAutoBuild }
                         .keyboardShortcut("m", modifiers: [.command, .shift])

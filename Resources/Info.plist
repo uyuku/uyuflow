@@ -44,6 +44,22 @@
                 <string>org.epanet.inp</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>EPANET 2 Binary Project File</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>net</string>
+            </array>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Owner</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.epanet.net</string>
+            </array>
+        </dict>
     </array>
     <key>UTExportedTypeDeclarations</key>
     <array>
@@ -61,6 +77,23 @@
                 <key>public.filename-extension</key>
                 <array>
                     <string>inp</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.epanet.net</string>
+            <key>UTTypeDescription</key>
+            <string>EPANET 2 Binary Project File</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>net</string>
                 </array>
             </dict>
         </dict>

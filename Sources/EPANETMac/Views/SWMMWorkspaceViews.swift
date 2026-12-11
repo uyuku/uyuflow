@@ -58,7 +58,7 @@ struct NewProjectChooserSheet: View {
                         dismiss()
                     }
                 }
-                Button("Open .inp File...") {
+                Button("Open .inp / .net File...") {
                     dismiss()
                     state.openPanelAndLoad()
                 }

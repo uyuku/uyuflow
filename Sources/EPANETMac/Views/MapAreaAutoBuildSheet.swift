@@ -41,6 +41,10 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
     @Binding var draftPolygonPoints: [GeoCoordinate]
     @Binding var searchTargetRegion: MKCoordinateRegion?
     var previewData: OSMExtractedData?
+    var onBeforeSelectionMutate: () -> Void
+    var onUndo: () -> Void
+    var onRedo: () -> Void
+    var onBackspace: () -> Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -69,6 +73,9 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
         container.onPolygonClick = { pt, clickCount in
             context.coordinator.handlePolygonClick(at: pt, clickCount: clickCount, in: container.mapView)
         }
+        container.onUndo = { context.coordinator.parent.onUndo() }
+        container.onRedo = { context.coordinator.parent.onRedo() }
+        container.onBackspace = { context.coordinator.parent.onBackspace() }
 
         return container
     }
@@ -76,6 +83,9 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
     func updateNSView(_ container: AreaSelectionContainerView, context: Context) {
         context.coordinator.parent = self
         container.activeDrawTool = drawTool
+        container.onUndo = { context.coordinator.parent.onUndo() }
+        container.onRedo = { context.coordinator.parent.onRedo() }
+        container.onBackspace = { context.coordinator.parent.onBackspace() }
 
         if container.mapView.mapType != mapType {
             container.mapView.mapType = mapType
@@ -110,6 +120,7 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
             let west = min(c1.longitude, c2.longitude)
             let east = max(c1.longitude, c2.longitude)
             guard (north - south) > 1e-6 && (east - west) > 1e-6 else { return }
+            parent.onBeforeSelectionMutate()
             parent.draftPolygonPoints = []
             parent.selectionArea = .rectangle(south: south, west: west, north: north, east: east)
         }
@@ -120,6 +131,7 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
             let centerGeo = GeoCoordinate(latitude: c1.latitude, longitude: c1.longitude)
             let edgeGeo = GeoCoordinate(latitude: c2.latitude, longitude: c2.longitude)
             let r = max(25.0, MapSelectionArea.haversineMeters(centerGeo, edgeGeo))
+            parent.onBeforeSelectionMutate()
             parent.draftPolygonPoints = []
             parent.selectionArea = .circle(center: centerGeo, radiusMeters: r)
         }
@@ -128,10 +140,12 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
             let cl = mapView.convert(pt, toCoordinateFrom: mapView)
             let geo = GeoCoordinate(latitude: cl.latitude, longitude: cl.longitude)
             if clickCount >= 2 && parent.draftPolygonPoints.count >= 3 {
+                parent.onBeforeSelectionMutate()
                 parent.selectionArea = .polygon(parent.draftPolygonPoints)
                 parent.drawTool = .navigate
                 return
             }
+            parent.onBeforeSelectionMutate()
             parent.draftPolygonPoints.append(geo)
             if parent.draftPolygonPoints.count >= 3 {
                 parent.selectionArea = .polygon(parent.draftPolygonPoints)
@@ -266,6 +280,7 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
 private final class AreaSelectionContainerView: NSView {
     let mapView = MKMapView()
     private let captureView = DrawCaptureOverlayView()
+    private var keyMonitor: Any?
 
     var activeDrawTool: AreaDrawTool = .navigate {
         didSet {
@@ -284,6 +299,9 @@ private final class AreaSelectionContainerView: NSView {
     var onPolygonClick: ((CGPoint, Int) -> Void)? {
         didSet { captureView.onPolygonClick = onPolygonClick }
     }
+    var onUndo: (() -> Void)?
+    var onRedo: (() -> Void)?
+    var onBackspace: (() -> Bool)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -308,6 +326,45 @@ private final class AreaSelectionContainerView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeKeyMonitor()
+        guard window != nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let win = self.window, event.window === win else { return event }
+            if win.firstResponder is NSTextView || win.firstResponder is NSTextField {
+                return event
+            }
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let chars = event.charactersIgnoringModifiers?.lowercased()
+            if chars == "z" && (mods == .command || mods == .control) {
+                self.onUndo?()
+                return nil
+            }
+            if chars == "z" && (mods == [.command, .shift] || mods == [.control, .shift]) {
+                self.onRedo?()
+                return nil
+            }
+            if event.keyCode == 51 && mods.isEmpty {
+                if self.onBackspace?() == true {
+                    return nil
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let m = keyMonitor {
+            NSEvent.removeMonitor(m)
+            keyMonitor = nil
+        }
+    }
+
+    deinit {
+        removeKeyMonitor()
     }
 }
 
@@ -425,8 +482,15 @@ struct MapAreaAutoBuildSheet: View {
     @State private var searchTargetRegion: MKCoordinateRegion? = nil
     @State private var isSearchingPlace: Bool = false
 
+    private struct SelectionSnapshot: Equatable {
+        var area: MapSelectionArea?
+        var draftPolygonPoints: [GeoCoordinate]
+    }
+
     @State private var selectionArea: MapSelectionArea? = nil
     @State private var draftPolygonPoints: [GeoCoordinate] = []
+    @State private var selectionUndoStack: [SelectionSnapshot] = []
+    @State private var selectionRedoStack: [SelectionSnapshot] = []
 
     @State private var options = OSMNetworkBuildOptions()
     @State private var autoRunAfterBuild: Bool = true
@@ -494,7 +558,11 @@ struct MapAreaAutoBuildSheet: View {
                             selectionArea: $selectionArea,
                             draftPolygonPoints: $draftPolygonPoints,
                             searchTargetRegion: $searchTargetRegion,
-                            previewData: previewData
+                            previewData: previewData,
+                            onBeforeSelectionMutate: recordSelectionUndo,
+                            onUndo: undoSelection,
+                            onRedo: redoSelection,
+                            onBackspace: handleSelectionBackspace
                         )
 
                         // Top-right floating map style selector (keeps top toolbar spacious with zero clipping)
@@ -741,8 +809,18 @@ struct MapAreaAutoBuildSheet: View {
 
             Spacer(minLength: 4)
 
+            Button {
+                undoSelection()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+            }
+            .controlSize(.small)
+            .disabled(selectionUndoStack.isEmpty)
+            .help("Undo selection change (⌘Z / ⌃Z)")
+
             if drawTool == .polygon && draftPolygonPoints.count >= 3 {
                 Button("Finish") {
+                    recordSelectionUndo()
                     selectionArea = .polygon(draftPolygonPoints)
                     drawTool = .navigate
                 }
@@ -753,6 +831,7 @@ struct MapAreaAutoBuildSheet: View {
 
             if selectionArea != nil || !draftPolygonPoints.isEmpty {
                 Button("Clear") {
+                    recordSelectionUndo()
                     selectionArea = nil
                     draftPolygonPoints = []
                     previewData = nil
@@ -766,6 +845,39 @@ struct MapAreaAutoBuildSheet: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private func recordSelectionUndo() {
+        selectionUndoStack.append(SelectionSnapshot(area: selectionArea, draftPolygonPoints: draftPolygonPoints))
+        if selectionUndoStack.count > 100 { selectionUndoStack.removeFirst() }
+        selectionRedoStack.removeAll()
+    }
+
+    private func undoSelection() {
+        guard let prev = selectionUndoStack.popLast() else { return }
+        selectionRedoStack.append(SelectionSnapshot(area: selectionArea, draftPolygonPoints: draftPolygonPoints))
+        selectionArea = prev.area
+        draftPolygonPoints = prev.draftPolygonPoints
+        previewData = nil
+        errorText = nil
+    }
+
+    private func redoSelection() {
+        guard let next = selectionRedoStack.popLast() else { return }
+        selectionUndoStack.append(SelectionSnapshot(area: selectionArea, draftPolygonPoints: draftPolygonPoints))
+        selectionArea = next.area
+        draftPolygonPoints = next.draftPolygonPoints
+        previewData = nil
+        errorText = nil
+    }
+
+    private func handleSelectionBackspace() -> Bool {
+        guard !draftPolygonPoints.isEmpty else { return false }
+        recordSelectionUndo()
+        draftPolygonPoints.removeLast()
+        selectionArea = draftPolygonPoints.count >= 3 ? .polygon(draftPolygonPoints) : nil
+        previewData = nil
+        return true
     }
 
     private var toolInstruction: String {

@@ -428,8 +428,16 @@ public final class AppState: ObservableObject {
 
     public func openPanelAndLoad() {
         let panel = NSOpenPanel()
-        panel.title = "Open EPANET or SWMM Network (.inp)"
-        panel.allowedContentTypes = [UTType(filenameExtension: "inp") ?? .plainText, .plainText]
+        panel.title = "Open EPANET (.inp / .net) or SWMM (.inp) Network"
+        var types: [UTType] = [
+            UTType(filenameExtension: "inp") ?? .plainText,
+            UTType(filenameExtension: "net") ?? .data,
+            .plainText
+        ]
+        if let dataType = UTType(filenameExtension: "net") {
+            types.append(dataType)
+        }
+        panel.allowedContentTypes = types
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             openFile(url: url, autoRun: false)
@@ -442,7 +450,8 @@ public final class AppState: ObservableObject {
             activeSheet = nil
         }
         do {
-            if SWMMINPCodec.isSWMMINP(url: url) {
+            let isBinaryNET = url.pathExtension.lowercased() == "net" || NETParser.isNETFile(url: url)
+            if !isBinaryNET && SWMMINPCodec.isSWMMINP(url: url) {
                 let parsed = try SWMMINPCodec().parse(url: url)
                 engineMode = .swmm
                 swmmUndoStack.removeAll()
@@ -465,7 +474,7 @@ public final class AppState: ObservableObject {
                 return
             }
 
-            let parsed = try INPParser().parse(url: url)
+            let parsed = isBinaryNET ? try NETParser().parse(url: url) : try INPParser().parse(url: url)
             engineMode = .epanet
             backdropImage = nil
             undoStack.removeAll()
@@ -483,7 +492,9 @@ public final class AppState: ObservableObject {
             pendingLinkVertices.removeAll()
             currentPeriod = 0
             isDirty = false
-            lastRunMessage = "Loaded \(url.lastPathComponent) — Ready to Run"
+            lastRunMessage = isBinaryNET
+                ? "Imported EPANET binary \(url.lastPathComponent) — Ready to Run"
+                : "Loaded \(url.lastPathComponent) — Ready to Run"
             projectCRS = CoordinateTransform.guessCRS(for: parsed)
             requestFullExtent()
             if autoRun {
@@ -495,7 +506,7 @@ public final class AppState: ObservableObject {
     }
 
     public func saveProject() {
-        if let url = currentFileURL {
+        if let url = currentFileURL, url.pathExtension.lowercased() != "net" {
             do {
                 if engineMode == .swmm {
                     try SWMMINPCodec().write(swmmModel, to: url)
@@ -514,8 +525,13 @@ public final class AppState: ObservableObject {
 
     public func saveProjectAs() {
         let panel = NSSavePanel()
-        panel.title = engineMode == .swmm ? "Save SWMM Network As" : "Save EPANET Network As"
-        panel.nameFieldStringValue = currentFileURL?.lastPathComponent ?? (engineMode == .swmm ? "SewerNetwork.inp" : "Network.inp")
+        panel.title = engineMode == .swmm ? "Save SWMM Network As" : "Save EPANET Network As (.inp)"
+        if let url = currentFileURL {
+            let base = url.deletingPathExtension().lastPathComponent
+            panel.nameFieldStringValue = "\(base).inp"
+        } else {
+            panel.nameFieldStringValue = engineMode == .swmm ? "SewerNetwork.inp" : "Network.inp"
+        }
         panel.allowedContentTypes = [UTType(filenameExtension: "inp") ?? .plainText]
         if panel.runModal() == .OK, let url = panel.url {
             do {
