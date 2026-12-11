@@ -594,7 +594,8 @@ struct NetworkCanvasView: View {
                 if opts.flowArrowStyle != .none,
                    let res = results, res.succeeded,
                    let flow = res.linkValue(id: pipe.id, parameter: .flow, period: currentPeriod, model: model),
-                   abs(flow) > 1e-4 {
+                   let vel = res.linkValue(id: pipe.id, parameter: .velocity, period: currentPeriod, model: model),
+                   abs(flow) > 1e-3 && abs(vel) > 1e-3 {
                     let arrowAngle = flow >= 0 ? segAngle : (segAngle + .pi)
                     drawArrow(ctx: &ctx, at: mid, angle: arrowAngle, size: CGFloat(opts.flowArrowSize), color: colorForLink(pipe.id), style: opts.flowArrowStyle)
                 }
