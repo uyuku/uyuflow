@@ -165,6 +165,126 @@ public struct HydraulicDesignCriteria: Sendable {
 
 public typealias ILBANKDesignCriteria = HydraulicDesignCriteria
 
+// MARK: - Municipal Pipe & Excavation Cost Catalog (BOQ Cost Optimization)
+
+public struct NetworkCostEstimate: Sendable {
+    public let pipeCostUSD: Double
+    public let excavationCostUSD: Double
+    public let appurtenanceCostUSD: Double
+    public let totalLengthMeters: Double
+    public var totalCostUSD: Double { pipeCostUSD + excavationCostUSD + appurtenanceCostUSD }
+}
+
+public struct PipeUnitCostCatalog: Sendable {
+    public init() {}
+
+    /// Installed water pipe cost (USD per meter) by nominal diameter in mm (PE100 / DI / Steel).
+    public func waterPipeUSDPerMeter(diameterMM d: Double) -> Double {
+        let table: [(Double, Double)] = [
+            (50, 26), (63, 30), (100, 55), (125, 68), (150, 82),
+            (200, 112), (250, 155), (300, 198), (350, 245), (400, 298),
+            (500, 415), (600, 545), (700, 685), (800, 840), (1000, 1160)
+        ]
+        return Self.interpolate(d, table: table, fallbackSlope: 1.25)
+    }
+
+    /// Supplied & laid gravity sewer pipe cost (USD per meter, excluding deep trench excavation).
+    public func sewerPipeUSDPerMeter(diameterMM d: Double) -> Double {
+        let table: [(Double, Double)] = [
+            (150, 44), (200, 64), (250, 84), (300, 110), (350, 140),
+            (400, 175), (500, 248), (600, 332), (800, 515), (1000, 725),
+            (1200, 960), (1500, 1380)
+        ]
+        return Self.interpolate(d, table: table, fallbackSlope: 1.05)
+    }
+
+    /// Trench excavation & backfill cost (USD per cubic meter, increasing slightly for deep shored trenches).
+    public func excavationUSDPerCubicMeter(depthMeters depth: Double) -> Double {
+        if depth <= 2.5 { return 28.0 }
+        if depth <= 4.0 { return 38.0 }
+        return 52.0
+    }
+
+    public var prvChamberCostUSD: Double { 14_000.0 }
+    public var boosterPumpStationCostUSD: Double { 45_000.0 }
+    public var elevatedTankCostUSD: Double { 120_000.0 }
+    public var dropManholeCostUSD: Double { 3_500.0 }
+
+    private static func interpolate(_ x: Double, table: [(Double, Double)], fallbackSlope: Double) -> Double {
+        guard let first = table.first, let last = table.last else { return max(20.0, x * fallbackSlope) }
+        if x <= first.0 { return first.1 }
+        if x >= last.0 { return last.1 + (x - last.0) * fallbackSlope }
+        for i in 0..<(table.count - 1) {
+            let (x0, y0) = table[i]
+            let (x1, y1) = table[i + 1]
+            if x >= x0 && x <= x1 {
+                let t = (x - x0) / max(1e-6, x1 - x0)
+                return y0 + t * (y1 - y0)
+            }
+        }
+        return last.1
+    }
+
+    public func estimateEPANETCost(model: NetworkModel) -> NetworkCostEstimate {
+        let isSI = model.hydraulics.flowUnits.isSI
+        let lenToM = isSI ? 1.0 : 0.3048
+        let diamToMM = isSI ? 1.0 : 25.4
+
+        var pipeCost = 0.0
+        var excCost = 0.0
+        var totalLen = 0.0
+        for p in model.pipes {
+            let lenM = max(0, p.length * lenToM)
+            let dMM = max(25, p.diameter * diamToMM)
+            totalLen += lenM
+            pipeCost += lenM * waterPipeUSDPerMeter(diameterMM: dMM)
+            // Standard 1.5 m water main trench
+            let trenchW = max(0.7, (dMM / 1000.0) + 0.5)
+            excCost += lenM * trenchW * 1.5 * excavationUSDPerCubicMeter(depthMeters: 1.5)
+        }
+        let appCost = Double(model.valves.count) * prvChamberCostUSD
+            + Double(model.pumps.count) * boosterPumpStationCostUSD
+            + Double(model.tanks.count) * elevatedTankCostUSD
+        return NetworkCostEstimate(
+            pipeCostUSD: pipeCost.rounded(),
+            excavationCostUSD: excCost.rounded(),
+            appurtenanceCostUSD: appCost.rounded(),
+            totalLengthMeters: totalLen,
+        )
+    }
+
+    public func estimateSWMMCost(model: SWMMModel) -> NetworkCostEstimate {
+        let isSI = model.options.flowUnits.isSI
+        let lenToM = isSI ? 1.0 : 0.3048
+        var depthMap: [String: Double] = [:]
+        for j in model.junctions { depthMap[j.id] = max(1.5, j.maxDepth * lenToM) }
+        for o in model.outfalls { depthMap[o.id] = 2.5 }
+        for s in model.storages { depthMap[s.id] = max(2.5, s.maxDepth * lenToM) }
+
+        var pipeCost = 0.0
+        var excCost = 0.0
+        var totalLen = 0.0
+        for c in model.conduits {
+            let lenM = max(0, c.length * lenToM)
+            let dM = max(0.15, c.geom1 * lenToM)
+            let dMM = dM * 1000.0
+            totalLen += lenM
+            pipeCost += lenM * sewerPipeUSDPerMeter(diameterMM: dMM) * Double(max(1, c.barrels))
+            let avgDepth = ((depthMap[c.fromNode] ?? 2.5) + (depthMap[c.toNode] ?? 2.5)) * 0.5
+            let trenchW = max(0.9, dM + 0.6)
+            excCost += lenM * trenchW * avgDepth * excavationUSDPerCubicMeter(depthMeters: avgDepth)
+        }
+        let dropManholes = model.conduits.filter { $0.outOffset > 0.05 }.count + model.junctions.filter { $0.id.hasPrefix("DM-") }.count
+        let appCost = Double(dropManholes) * dropManholeCostUSD
+        return NetworkCostEstimate(
+            pipeCostUSD: pipeCost.rounded(),
+            excavationCostUSD: excCost.rounded(),
+            appurtenanceCostUSD: appCost.rounded(),
+            totalLengthMeters: totalLen
+        )
+    }
+}
+
 public struct EPANETAutoDesignResult: Sendable {
     public let standard: DesignStandard
     public let model: NetworkModel
@@ -173,10 +293,14 @@ public struct EPANETAutoDesignResult: Sendable {
     public let pipesUpsized: Int
     public let pipesDownsized: Int
     public let prvsAdded: Int
+    public let boostersAdded: Int
+    public let tanksAdded: Int
     public let reservoirHeadAdjusted: Bool
     public let minPressure: Double
     public let maxPressure: Double
     public let maxVelocity: Double
+    public let estimatedCostUSD: Double
+    public let costSavedUSD: Double
     public let summary: String
 }
 
@@ -186,15 +310,18 @@ public struct SWMMAutoDesignResult: Sendable {
     public let results: SWMMSimulationResults
     public let iterations: Int
     public let conduitsUpsized: Int
+    public let conduitsDownsized: Int
     public let invertsGraded: Int
     public let dropManholesAdded: Int
     public let adverseReversed: Int
     public let maxFullness: Double
     public let maxVelocity: Double
+    public let estimatedCostUSD: Double
+    public let costSavedUSD: Double
     public let summary: String
 }
 
-/// Automated multi-standard hydraulic design & sizing engine for EPANET 2.3 and SWMM 5.2.
+/// Automated multi-standard hydraulic design, booster/PRV zoning, and cost-optimization engine for EPANET 2.3 & SWMM 5.2.
 public struct NetworkAutoDesigner: Sendable {
     public init() {}
 
@@ -203,18 +330,29 @@ public struct NetworkAutoDesigner: Sendable {
     public func autoDesignEPANET(
         model inputModel: NetworkModel,
         standard: DesignStandard = .ilbank,
-        maxIterations: Int = 6
+        maxIterations: Int = 6,
+        allowHilltopTank: Bool = true,
+        optimizeCost: Bool = true
     ) -> EPANETAutoDesignResult {
-        autoDesignEPANET(model: inputModel, criteria: standard.criteria, maxIterations: maxIterations)
+        autoDesignEPANET(
+            model: inputModel,
+            criteria: standard.criteria,
+            maxIterations: maxIterations,
+            allowHilltopTank: allowHilltopTank,
+            optimizeCost: optimizeCost
+        )
     }
 
     public func autoDesignEPANET(
         model inputModel: NetworkModel,
         criteria: HydraulicDesignCriteria,
-        maxIterations: Int = 6
+        maxIterations: Int = 6,
+        allowHilltopTank: Bool = true,
+        optimizeCost: Bool = true
     ) -> EPANETAutoDesignResult {
         var model = inputModel
         let engine = EpanetEngine()
+        let costCatalog = PipeUnitCostCatalog()
         let isSI = model.hydraulics.flowUnits.isSI
         let lenScale = isSI ? 1.0 : 3.280839895
         let velScale = isSI ? 1.0 : 3.280839895
@@ -226,6 +364,8 @@ public struct NetworkAutoDesigner: Sendable {
         var pipesUpsized = 0
         var pipesDownsized = 0
         var prvsAdded = 0
+        var boostersAdded = 0
+        var tanksAdded = 0
         var reservoirAdjusted = false
 
         // 1. Baseline: snap street mains to standard diameters (>= minMain) and assign materials
@@ -270,7 +410,6 @@ public struct NetworkAutoDesigner: Sendable {
 
                     let curD = model.pipes[i].diameter
                     if peakV > maxVelLimit || peakHL > criteria.maxUnitHeadlossMPerKm {
-                        // Jump directly to continuity-required diameter when velocity is far over limit
                         let velRatio = peakV > maxVelLimit ? sqrt(peakV / (0.85 * maxVelLimit)) : 1.15
                         let hlRatio = peakHL > criteria.maxUnitHeadlossMPerKm ? pow(peakHL / (0.85 * criteria.maxUnitHeadlossMPerKm), 0.21) : 1.0
                         let desiredD = curD * max(velRatio, hlRatio)
@@ -304,19 +443,23 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 3. Tune auto-placed reservoir head so minimum operating pressure meets standard
+        // 3. Tune auto-placed reservoir head (ONLY if doing so won't blow past maxStaticPressureM on the main zone;
+        //    otherwise let Step 3b insert a Hilltop Booster Pump!)
         if sim.succeeded, let rIdx = model.reservoirs.firstIndex(where: { $0.id == "R-SRC" }) {
             let (minP, maxP) = Self.epanetPressureRange(model: model, sim: sim)
             let targetMin = (criteria.minOperatingPressureM + 3.0) * lenScale
             if minP < criteria.minOperatingPressureM * lenScale {
                 let delta = targetMin - minP
-                var candidate = model
-                candidate.reservoirs[rIdx].totalHead = ((candidate.reservoirs[rIdx].totalHead + delta) * 100).rounded() / 100.0
-                let candSim = engine.run(model: candidate)
-                if candSim.succeeded {
-                    model = candidate
-                    sim = candSim
-                    reservoirAdjusted = true
+                // Only raise R-SRC if the resulting max pressure stays <= maxStaticPressureM (otherwise let Step 3b place a Booster Pump)
+                if maxP + delta <= criteria.maxStaticPressureM * lenScale {
+                    var candidate = model
+                    candidate.reservoirs[rIdx].totalHead = ((candidate.reservoirs[rIdx].totalHead + delta) * 100).rounded() / 100.0
+                    let candSim = engine.run(model: candidate)
+                    if candSim.succeeded {
+                        model = candidate
+                        sim = candSim
+                        reservoirAdjusted = true
+                    }
                 }
             } else if maxP > criteria.maxStaticPressureM * lenScale && minP > targetMin + 2.0 * lenScale {
                 let trim = min(minP - targetMin, maxP - criteria.maxStaticPressureM * lenScale)
@@ -328,6 +471,172 @@ public struct NetworkAutoDesigner: Sendable {
                         model = candidate
                         sim = candSim
                         reservoirAdjusted = true
+                    }
+                }
+            }
+        }
+
+        // 3b. Auto Booster Pump & Hilltop Elevated Tank Placement for high-elevation pressure-deficient zones
+        if sim.succeeded {
+            let minPLimit = criteria.minOperatingPressureM * lenScale
+            var minNodeP: [String: Double] = [:]
+            for j in model.junctions {
+                var lo = Double.infinity
+                for p in 0..<sim.periodCount {
+                    if let v = sim.nodeValue(id: j.id, parameter: .pressure, period: p, model: model) {
+                        lo = min(lo, v)
+                    }
+                }
+                if lo.isFinite { minNodeP[j.id] = lo }
+            }
+
+            let highZone = Set(model.junctions.compactMap { j -> String? in
+                guard let p = minNodeP[j.id], p < minPLimit else { return nil }
+                return j.id
+            })
+
+            if !highZone.isEmpty {
+                var boostCuts: [(pipeID: String, lowSideID: String, highSideID: String, deficit: Double)] = []
+                for pipe in model.pipes {
+                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") { continue }
+                    let sInHigh = highZone.contains(pipe.startNode)
+                    let eInHigh = highZone.contains(pipe.endNode)
+                    if sInHigh == eInHigh { continue }
+                    let lowSide = sInHigh ? pipe.endNode : pipe.startNode
+                    let highSide = sInHigh ? pipe.startNode : pipe.endNode
+                    let pHigh = minNodeP[highSide] ?? 0
+                    boostCuts.append((pipe.id, lowSide, highSide, minPLimit - pHigh))
+                }
+
+                if !boostCuts.isEmpty {
+                    var trial = model
+                    var usedNodeIDs = Set(trial.allNodeIDs)
+                    var usedLinkIDs = Set(trial.allLinkIDs)
+                    var usedCurveIDs = Set(trial.curves.map(\.id))
+                    func uniqNode(_ base: String) -> String {
+                        var i = 1; while usedNodeIDs.contains("\(base)\(i)") { i += 1 }
+                        let id = "\(base)\(i)"; usedNodeIDs.insert(id); return id
+                    }
+                    func uniqLink(_ base: String) -> String {
+                        var i = 1; while usedLinkIDs.contains("\(base)\(i)") { i += 1 }
+                        let id = "\(base)\(i)"; usedLinkIDs.insert(id); return id
+                    }
+                    func uniqCurve(_ base: String) -> String {
+                        var i = 1; while usedCurveIDs.contains("\(base)\(i)") { i += 1 }
+                        let id = "\(base)\(i)"; usedCurveIDs.insert(id); return id
+                    }
+
+                    let zoneDemand = model.junctions
+                        .filter { highZone.contains($0.id) }
+                        .reduce(0.0) { $0 + max(0.0, $1.baseDemand) }
+                    let worstHighP = highZone.compactMap { minNodeP[$0] }.min() ?? 0
+                    let targetBoost = max(12.0 * lenScale, min(65.0 * lenScale, (criteria.minOperatingPressureM + 10.0) * lenScale - worstHighP))
+                    let activeCuts = Array(boostCuts.sorted(by: { $0.deficit > $1.deficit }).prefix(4))
+                    let qPerPump = max(5.0, (zoneDemand * 1.15) / Double(activeCuts.count))
+
+                    var addedPumps = 0
+                    for cut in activeCuts {
+                        guard let pIdx = trial.pipes.firstIndex(where: { $0.id == cut.pipeID }) else { continue }
+                        let pipe = trial.pipes[pIdx]
+                        guard let p1 = trial.nodeCoordinate(cut.lowSideID),
+                              let p2 = trial.nodeCoordinate(cut.highSideID) else { continue }
+                        let eLow = trial.junctions.first(where: { $0.id == cut.lowSideID })?.elevation
+                            ?? trial.reservoirs.first(where: { $0.id == cut.lowSideID })?.totalHead ?? 0
+                        let eHigh = trial.junctions.first(where: { $0.id == cut.highSideID })?.elevation ?? eLow
+
+                        let inID = uniqNode("J-PMP-IN-")
+                        let outID = uniqNode("J-PMP-OUT-")
+                        let pmpID = uniqLink("PMP-BOOST-")
+                        let tailID = uniqLink("P-PMP-")
+                        let crvID = uniqCurve("CRV-BOOST-")
+
+                        let ptIn = Point2D(x: p1.x + 0.35 * (p2.x - p1.x), y: p1.y + 0.35 * (p2.y - p1.y))
+                        let ptOut = Point2D(x: p1.x + 0.45 * (p2.x - p1.x), y: p1.y + 0.45 * (p2.y - p1.y))
+                        let vaultElev = ((eLow + 0.35 * (eHigh - eLow)) * 100).rounded() / 100.0
+
+                        trial.junctions.append(Junction(id: inID, x: (ptIn.x * 100).rounded() / 100.0, y: (ptIn.y * 100).rounded() / 100.0, description: "Booster pump suction", elevation: vaultElev, baseDemand: 0))
+                        trial.junctions.append(Junction(id: outID, x: (ptOut.x * 100).rounded() / 100.0, y: (ptOut.y * 100).rounded() / 100.0, description: "Booster pump discharge", elevation: vaultElev, baseDemand: 0))
+                        trial.curves.append(DataCurve(
+                            id: crvID,
+                            curveType: .pump,
+                            comment: "Auto-sized \(criteria.standard.shortName) booster curve",
+                            points: [
+                                Point2D(x: 0.0, y: ((targetBoost * 1.33) * 10).rounded() / 10.0),
+                                Point2D(x: (qPerPump * 10).rounded() / 10.0, y: (targetBoost * 10).rounded() / 10.0),
+                                Point2D(x: (qPerPump * 2.0 * 10).rounded() / 10.0, y: 0.0)
+                            ]
+                        ))
+                        trial.pipes[pIdx].startNode = cut.lowSideID
+                        trial.pipes[pIdx].endNode = inID
+                        trial.pipes[pIdx].length = max(1.0, (pipe.length * 0.35 * 10).rounded() / 10.0)
+                        trial.pumps.append(Pump(
+                            id: pmpID,
+                            startNode: inID,
+                            endNode: outID,
+                            description: "Auto-placed \(criteria.standard.shortName) Booster Pump",
+                            pumpCurve: crvID
+                        ))
+                        trial.pipes.append(Pipe(
+                            id: tailID,
+                            startNode: outID,
+                            endNode: cut.highSideID,
+                            description: pipe.description,
+                            length: max(1.0, (pipe.length * 0.65 * 10).rounded() / 10.0),
+                            diameter: pipe.diameter,
+                            roughness: pipe.roughness
+                        ))
+                        addedPumps += 1
+                    }
+
+                    if addedPumps > 0 {
+                        let boostSim = engine.run(model: trial)
+                        if boostSim.succeeded {
+                            let (oldMinP, _) = Self.epanetPressureRange(model: model, sim: sim)
+                            let (newMinP, _) = Self.epanetPressureRange(model: trial, sim: boostSim)
+                            if newMinP > oldMinP + 2.0 * lenScale {
+                                model = trial
+                                sim = boostSim
+                                boostersAdded += addedPumps
+
+                                // Optionally attach a hilltop elevated balancing tank at the highest boosted junction
+                                if allowHilltopTank && highZone.count >= 2 && model.tanks.isEmpty,
+                                   let topJ = model.junctions.filter({ highZone.contains($0.id) }).max(by: { $0.elevation < $1.elevation }) {
+                                    var tankTrial = model
+                                    let tankID = "T-HILL-1"
+                                    let riserID = uniqLink("P-TANK-")
+                                    let tankBaseElev = ((topJ.elevation + criteria.minOperatingPressureM * lenScale) * 10).rounded() / 10.0
+                                    tankTrial.tanks.append(Tank(
+                                        id: tankID,
+                                        x: topJ.x + 15.0,
+                                        y: topJ.y + 15.0,
+                                        description: "Auto-placed hilltop balancing tank",
+                                        elevation: tankBaseElev,
+                                        initLevel: 6.0 * lenScale,
+                                        minLevel: 2.0 * lenScale,
+                                        maxLevel: 10.0 * lenScale,
+                                        diameter: 12.0 * lenScale
+                                    ))
+                                    tankTrial.pipes.append(Pipe(
+                                        id: riserID,
+                                        startNode: topJ.id,
+                                        endNode: tankID,
+                                        description: "Elevated tank riser",
+                                        length: 20.0 * lenScale,
+                                        diameter: max(minMainD, 200.0 * diamScale),
+                                        roughness: criteria.waterMaterial(forDiameterMM: 200.0).roughnessHW
+                                    ))
+                                    let tankSim = engine.run(model: tankTrial)
+                                    if tankSim.succeeded {
+                                        let (tMinP, _) = Self.epanetPressureRange(model: tankTrial, sim: tankSim)
+                                        if tMinP >= criteria.minOperatingPressureM * lenScale - 1.0 {
+                                            model = tankTrial
+                                            sim = tankSim
+                                            tanksAdded += 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -350,27 +659,28 @@ public struct NetworkAutoDesigner: Sendable {
                 if hi.isFinite { maxNodeP[j.id] = hi }
             }
 
-            // Identify all over-pressurized low-zone junctions (> maxStaticPressureM)
             let lowZone = Set(model.junctions.compactMap { j -> String? in
                 guard let p = maxNodeP[j.id], p > maxPLimit else { return nil }
                 return j.id
             })
 
             if !lowZone.isEmpty {
-                // Find the cut-set of ALL pipes crossing from upper zone (!lowZone) into lowZone
                 var cutPipes: [(pipeID: String, upID: String, downID: String, downP: Double)] = []
                 for pipe in model.pipes {
-                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") { continue }
+                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") || pipe.id.hasPrefix("P-TANK-") { continue }
                     let sInLow = lowZone.contains(pipe.startNode)
                     let eInLow = lowZone.contains(pipe.endNode)
-                    if sInLow == eInLow { continue } // interior to high zone or interior to low zone
+                    if sInLow == eInLow { continue }
                     let upID = sInLow ? pipe.endNode : pipe.startNode
                     let downID = sInLow ? pipe.startNode : pipe.endNode
+                    // CRITICAL: Only place a PRV if water actually flows FROM !lowZone INTO lowZone (never block uphill supply!).
+                    let hUp = sim.nodeValue(id: upID, parameter: .head, period: 0, model: model) ?? 0
+                    let hDown = sim.nodeValue(id: downID, parameter: .head, period: 0, model: model) ?? 0
+                    if hUp <= hDown + 1e-3 { continue }
                     let downP = maxNodeP[downID] ?? 0
                     cutPipes.append((pipe.id, upID, downID, downP))
                 }
 
-                // Apply PRVs across the entire cut-set (up to 12 feeds) so looped parallel feeds can't bypass regulation
                 var trial = model
                 var addedInBatch = 0
                 var usedNodeIDs = Set(trial.allNodeIDs)
@@ -396,7 +706,6 @@ public struct NetworkAutoDesigner: Sendable {
                     guard let p1 = trial.nodeCoordinate(cut.upID), let p2 = trial.nodeCoordinate(cut.downID),
                           let eUp = elevMap[cut.upID], let eDown = elevMap[cut.downID] else { continue }
 
-                    // Use two vault nodes (auxIn -> PRV -> auxOut -> tail pipe -> downID) so parallel PRVs never share a node (avoids EPANET Error 220).
                     let auxInID = uniqueNodeID("J-PRV-IN-")
                     let headUp = sim.nodeValue(id: cut.upID, parameter: .head, period: 0, model: model) ?? (eUp + 30.0 * lenScale)
                     let safeUpstreamHeadGap = (criteria.maxStaticPressureM - 7.0) * lenScale
@@ -456,22 +765,74 @@ public struct NetworkAutoDesigner: Sendable {
                 if addedInBatch > 0 {
                     let batchSim = engine.run(model: trial)
                     if batchSim.succeeded {
-                        model = trial
-                        sim = batchSim
-                        prvsAdded += addedInBatch
+                        let (newMinP, _) = Self.epanetPressureRange(model: trial, sim: batchSim)
+                        if newMinP > 0.0 {
+                            model = trial
+                            sim = batchSim
+                            prvsAdded += addedInBatch
+                        }
                     }
                 }
             }
         }
 
+        // 5. Cost-Optimized Sizing Pass: greedily downsize over-sized pipes by highest $/step savings while preserving all hydraulic limits
+        let preOptCost = costCatalog.estimateEPANETCost(model: model).totalCostUSD
+        if optimizeCost && sim.succeeded {
+            let (baseMinP, baseMaxP) = Self.epanetPressureRange(model: model, sim: sim)
+            let minPFloor = min(baseMinP - 0.1, criteria.minOperatingPressureM * lenScale)
+            let maxPCeil = max(baseMaxP + 0.1, criteria.maxStaticPressureM * lenScale)
+            let lenToM = isSI ? 1.0 : 0.3048
+
+            var candidates: [(idx: Int, prevD: Double, saving: Double)] = []
+            for i in model.pipes.indices {
+                let p = model.pipes[i]
+                let isLateral = p.description.lowercased().contains("lateral") || p.id.hasPrefix("L-")
+                if isLateral || p.id == "P-SRC" || p.id.hasPrefix("P-TANK-") { continue }
+                guard let prevD = stdDiams.last(where: { $0 < p.diameter - 1e-3 && $0 >= minMainD - 1e-6 }) else { continue }
+                let curMM = p.diameter / diamScale
+                let prevMM = prevD / diamScale
+                let saving = (costCatalog.waterPipeUSDPerMeter(diameterMM: curMM) - costCatalog.waterPipeUSDPerMeter(diameterMM: prevMM)) * p.length * lenToM
+                if saving > 100.0 {
+                    candidates.append((i, prevD, saving))
+                }
+            }
+
+            for cand in candidates.sorted(by: { $0.saving > $1.saving }).prefix(16) {
+                var trial = model
+                trial.pipes[cand.idx].diameter = cand.prevD
+                if trial.hydraulics.headlossFormula == .hw {
+                    trial.pipes[cand.idx].roughness = criteria.waterMaterial(forDiameterMM: cand.prevD / diamScale).roughnessHW
+                }
+                let tSim = engine.run(model: trial)
+                guard tSim.succeeded else { continue }
+                let (tMinP, tMaxP) = Self.epanetPressureRange(model: trial, sim: tSim)
+                let tMaxV = Self.epanetMaxVelocity(model: trial, sim: tSim)
+                let tMaxHL = Self.epanetMaxUnitHeadloss(model: trial, sim: tSim)
+                if tMinP >= minPFloor && tMaxP <= maxPCeil && tMaxV <= maxVelLimit && tMaxHL <= criteria.maxUnitHeadlossMPerKm {
+                    model = trial
+                    sim = tSim
+                    pipesDownsized += 1
+                }
+            }
+        }
+
+        let finalCost = costCatalog.estimateEPANETCost(model: model).totalCostUSD
+        let costSaved = max(0.0, preOptCost - finalCost)
         let (minP, maxP) = sim.succeeded ? Self.epanetPressureRange(model: model, sim: sim) : (0, 0)
         let maxV = sim.succeeded ? Self.epanetMaxVelocity(model: model, sim: sim) : 0
         let unitP = isSI ? "mSS" : "psi"
         let unitV = isSI ? "m/s" : "ft/s"
 
+        var extras: [String] = []
+        if prvsAdded > 0 { extras.append("\(prvsAdded) PRV(s)") }
+        if boostersAdded > 0 { extras.append("\(boostersAdded) booster(s)") }
+        if tanksAdded > 0 { extras.append("\(tanksAdded) tank(s)") }
+        let extraStr = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
+
         let summary = String(
-            format: "%@ Water Auto-Design: %d upsized, %d downsized, %d PRV(s) • P: %.1f–%.1f %@, Vmax: %.2f %@",
-            criteria.standard.shortName, pipesUpsized, pipesDownsized, prvsAdded, minP, maxP, unitP, maxV, unitV
+            format: "%@ Water Auto-Design: %d upsized, %d downsized%@ • P: %.1f–%.1f %@, Vmax: %.2f %@ • Est. $%.0fk",
+            criteria.standard.shortName, pipesUpsized, pipesDownsized, extraStr, minP, maxP, unitP, maxV, unitV, finalCost / 1000.0
         )
 
         return EPANETAutoDesignResult(
@@ -482,31 +843,38 @@ public struct NetworkAutoDesigner: Sendable {
             pipesUpsized: pipesUpsized,
             pipesDownsized: pipesDownsized,
             prvsAdded: prvsAdded,
+            boostersAdded: boostersAdded,
+            tanksAdded: tanksAdded,
             reservoirHeadAdjusted: reservoirAdjusted,
             minPressure: minP,
             maxPressure: maxP,
             maxVelocity: maxV,
+            estimatedCostUSD: finalCost,
+            costSavedUSD: costSaved,
             summary: summary
         )
     }
 
-    // MARK: - SWMM 5.2 Auto-Design (Gravity Sewer)
+    // MARK: - SWMM 5.2 Auto-Design (Gravity Sewer & Stormwater)
 
     public func autoDesignSWMM(
         model inputModel: SWMMModel,
         standard: DesignStandard = .ilbank,
-        maxIterations: Int = 6
+        maxIterations: Int = 6,
+        optimizeCost: Bool = true
     ) -> SWMMAutoDesignResult {
-        autoDesignSWMM(model: inputModel, criteria: standard.criteria, maxIterations: maxIterations)
+        autoDesignSWMM(model: inputModel, criteria: standard.criteria, maxIterations: maxIterations, optimizeCost: optimizeCost)
     }
 
     public func autoDesignSWMM(
         model inputModel: SWMMModel,
         criteria: HydraulicDesignCriteria,
-        maxIterations: Int = 6
+        maxIterations: Int = 6,
+        optimizeCost: Bool = true
     ) -> SWMMAutoDesignResult {
         var model = inputModel
         let engine = SWMMEngine()
+        let costCatalog = PipeUnitCostCatalog()
         let isSI = model.options.flowUnits.isSI
         let lenScale = isSI ? 1.0 : 3.280839895
 
@@ -519,6 +887,7 @@ public struct NetworkAutoDesigner: Sendable {
         let minMainM = (criteria.minSewerMainMM / 1000.0) * lenScale
 
         var conduitsUpsized = 0
+        var conduitsDownsized = 0
         var invertsGraded = 0
         var dropManholesAdded = 0
         var adverseReversed = 0
@@ -537,7 +906,7 @@ public struct NetworkAutoDesigner: Sendable {
             model.conduits[i].outOffset = 0
         }
 
-        // 2. Build acyclic gravity drainage potential toward outfalls (combines elevation + hop distance)
+        // 2. Build acyclic gravity drainage potential toward outfalls (hop distance first -> sink-free DAG)
         let outfallSet = Set(model.outfalls.map(\.id))
         var adj: [String: [String]] = [:]
         for c in model.conduits {
@@ -572,7 +941,6 @@ public struct NetworkAutoDesigner: Sendable {
             rimMap[s.id] = s.invertElev + max(s.maxDepth, 3.0 * lenScale)
         }
 
-        // Prioritize hop distance from Outfall FIRST so every manhole is mathematically guaranteed a sink-free path to OF-1.
         func nodePotential(_ id: String) -> (isOutfall: Int, hops: Int, elev: Double, id: String) {
             (outfallSet.contains(id) ? 0 : 1, hopDist[id] ?? 9999, invertMap[id] ?? 0, id)
         }
@@ -584,7 +952,6 @@ public struct NetworkAutoDesigner: Sendable {
             return pa.id > pb.id
         }
 
-        // Orient every conduit strictly downhill in the DAG (eliminates all adverse slopes & cycles)
         for i in model.conduits.indices {
             let u = model.conduits[i].fromNode
             let v = model.conduits[i].toNode
@@ -644,8 +1011,7 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 4. Cascading Drop Manholes (Şütlü Baca) on steep hillsides:
-        //    First insert intermediate drop manholes on extreme cliffs (> 4 m excess drop), then apply outOffset drops.
+        // 4. Cascading Drop Manholes (Şütlü Baca) on steep hillsides
         var cascadeConduits: [SWMMConduit] = []
         var dmCount = 0
         for c in model.conduits {
@@ -658,7 +1024,7 @@ public struct NetworkAutoDesigner: Sendable {
                 continue
             }
             let (_, maxS) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
-            let slopeCap = min(maxS, 0.05) // keep steep hillside pipes <= 5% so velocity stays <= 3.0 m/s
+            let slopeCap = min(maxS, 0.05)
             let rawDrop = z1 - z2
             let maxAllowedDrop = c.length * slopeCap
             let excessDrop = rawDrop - maxAllowedDrop
@@ -743,7 +1109,7 @@ public struct NetworkAutoDesigner: Sendable {
 
         dropManholesAdded = applyDropOffsets(&model)
 
-        // 5. Iterative SWMM 5.2 simulation & direct Manning jump-sizing (d/D <= maxSewerFullness, V <= maxSewerVelocityMS)
+        // 5. Iterative SWMM 5.2 simulation & direct Manning jump-sizing
         var sim = engine.run(model: model)
         var usedIterations = 0
         let maxVelLimit = criteria.maxSewerVelocityMS * lenScale
@@ -766,7 +1132,6 @@ public struct NetworkAutoDesigner: Sendable {
 
                     if peakCap > criteria.maxSewerFullness || peakVel > maxVelLimit {
                         let curD = model.conduits[i].geom1
-                        // Estimate Manning required diameter for d/D <= target fullness (~0.70 -> ~0.82 * Qfull)
                         let qM3s: Double = {
                             switch model.options.flowUnits {
                             case .lps: return peakFlow / 1000.0
@@ -804,20 +1169,51 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        var maxCap = 0.0
-        var maxV = 0.0
-        if sim.succeeded {
-            for cid in sim.linkIDs {
+        // 6. Cost-Optimized Sizing Pass for SWMM: downsize over-sized conduits by highest pipe+excavation savings
+        let preOptCost = costCatalog.estimateSWMMCost(model: model).totalCostUSD
+        if optimizeCost && sim.succeeded {
+            let lenToM = isSI ? 1.0 : 0.3048
+            var candidates: [(idx: Int, prevD: Double, saving: Double)] = []
+            for i in model.conduits.indices {
+                let c = model.conduits[i]
+                if c.id.hasPrefix("L-") { continue }
+                guard let prevD = stdDiamsM.last(where: { $0 < c.geom1 - 1e-4 && $0 >= minMainM - 1e-4 }) else { continue }
+                var peakCap = 0.0
                 for p in 0..<sim.periodCount {
-                    if let c = sim.linkValue(id: cid, parameter: .capacity, period: p) { maxCap = max(maxCap, c) }
-                    if let v = sim.linkValue(id: cid, parameter: .velocity, period: p) { maxV = max(maxV, abs(v)) }
+                    if let cap = sim.linkValue(id: c.id, parameter: .capacity, period: p) { peakCap = max(peakCap, cap) }
+                }
+                if peakCap > criteria.maxSewerFullness * 0.65 { continue }
+                let curMM = (c.geom1 / lenScale) * 1000.0
+                let prevMM = (prevD / lenScale) * 1000.0
+                let saving = (costCatalog.sewerPipeUSDPerMeter(diameterMM: curMM) - costCatalog.sewerPipeUSDPerMeter(diameterMM: prevMM)) * c.length * lenToM
+                if saving > 100.0 {
+                    candidates.append((i, prevD, saving))
+                }
+            }
+
+            for cand in candidates.sorted(by: { $0.saving > $1.saving }).prefix(12) {
+                var trial = model
+                trial.conduits[cand.idx].geom1 = cand.prevD
+                trial.conduits[cand.idx].roughness = criteria.sewerManningN(forDiameterMeters: cand.prevD / lenScale)
+                _ = applyDropOffsets(&trial)
+                let tSim = engine.run(model: trial)
+                guard tSim.succeeded else { continue }
+                let (tCap, tVel) = Self.swmmPeakMetrics(sim: tSim)
+                if tCap <= criteria.maxSewerFullness && tVel <= maxVelLimit {
+                    model = trial
+                    sim = tSim
+                    conduitsDownsized += 1
                 }
             }
         }
 
+        let finalCost = costCatalog.estimateSWMMCost(model: model).totalCostUSD
+        let costSaved = max(0.0, preOptCost - finalCost)
+        let (maxCap, maxV) = sim.succeeded ? Self.swmmPeakMetrics(sim: sim) : (0, 0)
+
         let summary = String(
-            format: "%@ Sewer Auto-Design: %d upsized, %d inverts graded, %d drop manhole(s), %d reversed • max d/D: %.2f, Vmax: %.2f %@",
-            criteria.standard.shortName, conduitsUpsized, invertsGraded, dropManholesAdded, adverseReversed, maxCap, maxV, isSI ? "m/s" : "ft/s"
+            format: "%@ Sewer Auto-Design: %d upsized, %d downsized, %d inverts graded, %d drop manhole(s) • max d/D: %.2f, Vmax: %.2f %@ • Est. $%.0fk",
+            criteria.standard.shortName, conduitsUpsized, conduitsDownsized, invertsGraded, dropManholesAdded, maxCap, maxV, isSI ? "m/s" : "ft/s", finalCost / 1000.0
         )
 
         return SWMMAutoDesignResult(
@@ -826,11 +1222,14 @@ public struct NetworkAutoDesigner: Sendable {
             results: sim,
             iterations: usedIterations,
             conduitsUpsized: conduitsUpsized,
+            conduitsDownsized: conduitsDownsized,
             invertsGraded: invertsGraded,
             dropManholesAdded: dropManholesAdded,
             adverseReversed: adverseReversed,
             maxFullness: maxCap,
             maxVelocity: maxV,
+            estimatedCostUSD: finalCost,
+            costSavedUSD: costSaved,
             summary: summary
         )
     }
@@ -842,6 +1241,18 @@ public struct NetworkAutoDesigner: Sendable {
         if let o = model.outfalls.first(where: { $0.id == nodeID }) { return o.invertElev }
         if let s = model.storages.first(where: { $0.id == nodeID }) { return s.invertElev }
         return nil
+    }
+
+    private static func swmmPeakMetrics(sim: SWMMSimulationResults) -> (maxCap: Double, maxVel: Double) {
+        var maxCap = 0.0
+        var maxV = 0.0
+        for cid in sim.linkIDs {
+            for p in 0..<sim.periodCount {
+                if let c = sim.linkValue(id: cid, parameter: .capacity, period: p) { maxCap = max(maxCap, c) }
+                if let v = sim.linkValue(id: cid, parameter: .velocity, period: p) { maxV = max(maxV, abs(v)) }
+            }
+        }
+        return (maxCap, maxV)
     }
 
     private static func epanetPressureRange(model: NetworkModel, sim: SimulationResults) -> (min: Double, max: Double) {
@@ -864,6 +1275,18 @@ public struct NetworkAutoDesigner: Sendable {
             for p in 0..<sim.periodCount {
                 if let v = sim.linkValue(id: pipe.id, parameter: .velocity, period: p, model: model), v.isFinite {
                     hi = max(hi, abs(v))
+                }
+            }
+        }
+        return hi
+    }
+
+    private static func epanetMaxUnitHeadloss(model: NetworkModel, sim: SimulationResults) -> Double {
+        var hi = 0.0
+        for pipe in model.pipes {
+            for p in 0..<sim.periodCount {
+                if let hl = sim.linkValue(id: pipe.id, parameter: .unitHeadloss, period: p, model: model), hl.isFinite {
+                    hi = max(hi, abs(hl))
                 }
             }
         }

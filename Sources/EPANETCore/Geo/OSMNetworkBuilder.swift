@@ -291,6 +291,8 @@ public struct OSMNetworkBuildOptions: Sendable {
     public var fetchElevations: Bool = true
     public var keepLargestComponentOnly: Bool = true
     public var maxServiceLateralBuildings: Int = 400
+    public var generateStormSubcatchments: Bool = false
+    public var designStormReturnPeriodYears: Int = 10
 
     public init() {}
 }
@@ -574,6 +576,9 @@ public struct OSMNetworkBuilder: Sendable {
                 Self.reanchorSWMMOutfallToLowestManhole(&updated)
             }
             Self.orientSWMMConduitsDownhill(&updated)
+            if options.generateStormSubcatchments {
+                Self.attachStormwaterHydrology(to: &updated, osmData: data, crs: result.crs, returnPeriodYears: options.designStormReturnPeriodYears)
+            }
             var notes = result.notes
             notes.append("Populated Copernicus DEM invert elevations (2.5 m cover), anchored Outfall OF-1 at lowest manhole, and oriented conduits downhill.")
             result = OSMSWMMBuildResult(
@@ -799,6 +804,19 @@ public struct OSMNetworkBuilder: Sendable {
 
         Self.orientSWMMConduitsDownhill(&swmm)
 
+        var outNotes = notes
+        if options.generateStormSubcatchments {
+            let scCount = Self.attachStormwaterHydrology(
+                to: &swmm,
+                osmData: data,
+                crs: crs,
+                returnPeriodYears: options.designStormReturnPeriodYears
+            )
+            if scCount > 0 {
+                outNotes.append("Generated \(scCount) stormwater subcatchment(s) with \(options.designStormReturnPeriodYears)-yr IDF design storm.")
+            }
+        }
+
         return OSMSWMMBuildResult(
             model: swmm,
             crs: crs,
@@ -806,7 +824,7 @@ public struct OSMNetworkBuilder: Sendable {
             buildingCount: data.buildings.count,
             connectedBuildings: connectedBuildings,
             elevationPopulated: false,
-            notes: notes
+            notes: outNotes
         )
     }
 
@@ -1130,6 +1148,128 @@ public struct OSMNetworkBuilder: Sendable {
             sum += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
         }
         return sum
+    }
+
+    /// Generates SWMM stormwater subcatchments + Chicago-style synthetic IDF design storm from OSM buildings & roads.
+    @discardableResult
+    public static func attachStormwaterHydrology(
+        to swmm: inout SWMMModel,
+        osmData: OSMExtractedData,
+        crs: CRSDefinition,
+        returnPeriodYears: Int = 10
+    ) -> Int {
+        let streetManholes = swmm.junctions.filter { !$0.id.hasPrefix("B-") }
+        guard !streetManholes.isEmpty else { return 0 }
+
+        let tf = CoordinateTransform(crs: crs)
+        let isSI = swmm.options.flowUnits.isSI
+        let rp = max(2, min(100, returnPeriodYears))
+        let tsID = "IDF-\(rp)YR"
+        let rgID = "RG-1"
+
+        // 1. Build 2-hour Chicago-style synthetic IDF storm (5-min steps, peak at t = 0:40).
+        let rpScale: Double = {
+            switch rp {
+            case ..<5: return 0.72
+            case 5..<10: return 0.85
+            case 10..<25: return 1.00
+            case 25..<50: return 1.22
+            default: return 1.45
+            }
+        }()
+        let baseMMPerHr: [Double] = [
+            6.0, 8.0, 10.5, 13.5, 18.0, 24.0, 34.0, 48.0, 66.0, 52.0, 38.0, 28.0,
+            21.0, 16.5, 13.0, 10.5, 8.5, 7.0, 6.0, 5.0, 4.0, 3.5, 3.0, 0.0
+        ]
+        var entries: [(time: String, value: Double)] = []
+        for (idx, val) in baseMMPerHr.enumerated() {
+            let mins = idx * 5
+            let hh = mins / 60
+            let mm = mins % 60
+            let intensitySI = (val * rpScale * 10.0).rounded() / 10.0
+            let intensity = isSI ? intensitySI : ((intensitySI / 25.4) * 100.0).rounded() / 100.0
+            entries.append((String(format: "%d:%02d", hh, mm), intensity))
+        }
+        swmm.timeSeries.removeAll { $0.id == tsID }
+        swmm.timeSeries.append(SWMMTimeSeries(id: tsID, entries: entries))
+        swmm.rainGages.removeAll { $0.id == rgID }
+        swmm.rainGages.append(SWMMRainGage(id: rgID, format: "INTENSITY", interval: "0:05", scf: 1.0, seriesName: tsID))
+
+        // 2. Accumulate impervious building roof area and road pavement area per nearest street manhole.
+        var roofAreaByNode: [String: Double] = [:]
+        var roadAreaByNode: [String: Double] = [:]
+        var slopeByNode: [String: [Double]] = [:]
+        var invMap: [String: Double] = [:]
+        for j in swmm.junctions { invMap[j.id] = j.invertElev }
+        for o in swmm.outfalls { invMap[o.id] = o.invertElev }
+
+        for c in swmm.conduits where c.length > 1.0 {
+            let roadWidth = 9.0
+            let halfRoadM2 = 0.5 * c.length * roadWidth
+            roadAreaByNode[c.fromNode, default: 0] += halfRoadM2
+            roadAreaByNode[c.toNode, default: 0] += halfRoadM2
+            if let z1 = invMap[c.fromNode], let z2 = invMap[c.toNode] {
+                let sPct = max(0.5, min(12.0, abs(z1 - z2) / c.length * 100.0))
+                slopeByNode[c.fromNode, default: []].append(sPct)
+                slopeByNode[c.toNode, default: []].append(sPct)
+            }
+        }
+
+        for b in osmData.buildings {
+            let pts = b.coordinates.map { tf.fromWGS84($0) }
+            guard !pts.isEmpty else { continue }
+            let cx = pts.reduce(0.0) { $0 + $1.x } / Double(pts.count)
+            let cy = pts.reduce(0.0) { $0 + $1.y } / Double(pts.count)
+            let areaM2 = max(25.0, Self.polygonArea(pts))
+            var bestID: String? = nil
+            var bestD = 180.0
+            for j in streetManholes {
+                let d = hypot(j.x - cx, j.y - cy)
+                if d < bestD { bestD = d; bestID = j.id }
+            }
+            if let id = bestID {
+                roofAreaByNode[id, default: 0] += areaM2
+            }
+        }
+
+        // 3. Create one SWMM subcatchment per street manhole with computed area, %Imperv, width, and slope.
+        swmm.subcatchments.removeAll()
+        for (idx, j) in streetManholes.enumerated() {
+            let roofM2 = roofAreaByNode[j.id] ?? 0
+            let roadM2 = roadAreaByNode[j.id] ?? 450.0
+            let impervM2 = roofM2 + roadM2
+            let totalM2 = max(1200.0, impervM2 / 0.62)
+            let impervPct = max(25.0, min(90.0, (impervM2 / totalM2) * 100.0))
+            let areaUnit = isSI ? (totalM2 / 10_000.0) : (totalM2 / 4_046.8564224)
+            let widthM = max(15.0, sqrt(totalM2) * 1.2)
+            let widthUnit = isSI ? widthM : (widthM * 3.280839895)
+            let slopes = slopeByNode[j.id] ?? [2.0]
+            let avgSlopePct = slopes.reduce(0.0, +) / Double(slopes.count)
+
+            let halfSide = sqrt(totalM2) * 0.35
+            let poly = [
+                Point2D(x: ((j.x - halfSide) * 100).rounded() / 100.0, y: ((j.y - halfSide) * 100).rounded() / 100.0),
+                Point2D(x: ((j.x + halfSide) * 100).rounded() / 100.0, y: ((j.y - halfSide) * 100).rounded() / 100.0),
+                Point2D(x: ((j.x + halfSide) * 100).rounded() / 100.0, y: ((j.y + halfSide) * 100).rounded() / 100.0),
+                Point2D(x: ((j.x - halfSide) * 100).rounded() / 100.0, y: ((j.y + halfSide) * 100).rounded() / 100.0)
+            ]
+
+            swmm.subcatchments.append(SWMMSubcatchment(
+                id: "SC-\(idx + 1)",
+                rainGage: rgID,
+                outlet: j.id,
+                area: max(0.05, (areaUnit * 1000.0).rounded() / 1000.0),
+                impervPct: (impervPct * 10.0).rounded() / 10.0,
+                width: (widthUnit * 10.0).rounded() / 10.0,
+                slopePct: (avgSlopePct * 100.0).rounded() / 100.0,
+                sImperv: isSI ? 1.5 : 0.06,
+                sPerv: isSI ? 4.0 : 0.16,
+                maxRate: isSI ? 75.0 : 3.0,
+                minRate: isSI ? 10.0 : 0.4,
+                polygon: poly
+            ))
+        }
+        return swmm.subcatchments.count
     }
 
     public static func polygonArea(_ pts: [Point2D]) -> Double {

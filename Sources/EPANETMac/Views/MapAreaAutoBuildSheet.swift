@@ -686,6 +686,18 @@ struct MapAreaAutoBuildSheet: View {
                                     Toggle("Keep largest connected network", isOn: $options.keepLargestComponentOnly)
                                     Toggle(options.targetEngine == .swmm ? "Auto-assign lowest node as Outfall" : "Auto-place preliminary Reservoir", isOn: $options.autoPlaceBoundaryNode)
                                     Toggle("Fetch Copernicus DEM elevations", isOn: $options.fetchElevations)
+                                    if options.targetEngine == .swmm {
+                                        Toggle("Generate stormwater subcatchments & IDF storm", isOn: $options.generateStormSubcatchments)
+                                        if options.generateStormSubcatchments {
+                                            Picker("Design Storm", selection: $options.designStormReturnPeriodYears) {
+                                                Text("5-Year Storm").tag(5)
+                                                Text("10-Year Storm").tag(10)
+                                                Text("25-Year Storm").tag(25)
+                                                Text("50-Year Storm").tag(50)
+                                            }
+                                            .controlSize(.small)
+                                        }
+                                    }
                                     Toggle("Auto-design pipes, slopes & PRVs", isOn: $autoDesignEnabled)
                                     if autoDesignEnabled {
                                         Picker("Standard", selection: $state.designStandard) {

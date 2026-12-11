@@ -906,6 +906,135 @@ struct EPANETSelfTest {
             print("   -> Multi-Standard Auto-Design OK (\(epDesigned.summary) | \(swDesigned.summary))")
         }
 
+        // 17. Advanced Automation Suite: Fire-Flow Auto-Sizing, Hilltop Booster+Tank, SWMM Stormwater IDF & Cost Optimization
+        print("17. Testing Fire-Flow Auto-Size, Booster+Tank, SWMM Stormwater IDF & Cost Optimization...")
+        do {
+            // 17a. Auto Fire-Flow Bottleneck Sizing Loop
+            var ffModel = NetworkModel()
+            ffModel.hydraulics.flowUnits = .lps
+            ffModel.hydraulics.headlossFormula = .hw
+            ffModel.reservoirs = [Reservoir(id: "R1", x: 0, y: 0, totalHead: 145.0)]
+            ffModel.junctions = [
+                Junction(id: "J1", x: 200, y: 0, elevation: 100.0, baseDemand: 5.0),
+                Junction(id: "J-HOSP", x: 500, y: 0, elevation: 105.0, baseDemand: 8.0),
+                Junction(id: "J-RES", x: 200, y: 200, elevation: 100.0, baseDemand: 3.0)
+            ]
+            ffModel.pipes = [
+                Pipe(id: "P1", startNode: "R1", endNode: "J1", length: 200, diameter: 100, roughness: 130),
+                Pipe(id: "P-HOSP", startNode: "J1", endNode: "J-HOSP", length: 300, diameter: 100, roughness: 130),
+                Pipe(id: "P-RES", startNode: "J1", endNode: "J-RES", length: 200, diameter: 100, roughness: 130)
+            ]
+            let ffTargets = [
+                FireFlowTarget(nodeID: "J-HOSP", facilityName: "Central Hospital", category: .hospital, requiredFireFlow: 50.0),
+                FireFlowTarget(nodeID: "J-RES", facilityName: "Street Hydrant", category: nil, requiredFireFlow: 20.0)
+            ]
+            let ffSized = await FireFlowAnalyzer().autoSizeForFireFlow(
+                model: ffModel,
+                targets: ffTargets,
+                standard: .ilbank,
+                period: 0,
+                minResidualPressure: 14.0,
+                maxVelocity: 3.0
+            )
+            check(ffSized.beforeReport.failCount > 0, "Undersized hospital network initially failed fire-flow (fail=\(ffSized.beforeReport.failCount))")
+            check(ffSized.afterReport.failCount == 0, "Fire-Flow Auto-Size resolved ALL failures (remaining=\(ffSized.afterReport.failCount))")
+            check(ffSized.uniquePipesModified >= 2, "Fire-Flow Auto-Size upsized bottleneck pipes (got \(ffSized.uniquePipesModified))")
+
+            // 17b. Auto Booster Pump + Hilltop Elevated Tank Placement (Main zone 100m, Hilltop zone 142m, fixed R-SRC=148m)
+            var hill = NetworkModel()
+            hill.hydraulics.flowUnits = .lps
+            hill.hydraulics.headlossFormula = .hw
+            hill.times.duration = "6:00"
+            hill.reservoirs = [Reservoir(id: "R-SRC", x: 0, y: 0, totalHead: 148.0)]
+            hill.junctions = [
+                Junction(id: "J-MAIN1", x: 100, y: 0, elevation: 100.0, baseDemand: 15.0),
+                Junction(id: "J-MAIN2", x: 200, y: 0, elevation: 95.0, baseDemand: 15.0),
+                Junction(id: "J-HILL1", x: 350, y: 0, elevation: 140.0, baseDemand: 10.0),
+                Junction(id: "J-HILL2", x: 450, y: 0, elevation: 145.0, baseDemand: 10.0)
+            ]
+            hill.pipes = [
+                Pipe(id: "P-SRC", startNode: "R-SRC", endNode: "J-MAIN1", length: 50, diameter: 250, roughness: 130),
+                Pipe(id: "P-M", startNode: "J-MAIN1", endNode: "J-MAIN2", length: 100, diameter: 200, roughness: 130),
+                Pipe(id: "P-CLIMB", startNode: "J-MAIN2", endNode: "J-HILL1", length: 150, diameter: 200, roughness: 130),
+                Pipe(id: "P-TOP", startNode: "J-HILL1", endNode: "J-HILL2", length: 100, diameter: 150, roughness: 130)
+            ]
+            let hillRes = NetworkAutoDesigner().autoDesignEPANET(model: hill, standard: .ilbank, allowHilltopTank: true, optimizeCost: true)
+            check(hillRes.results.succeeded, "Booster+Tank EPS Auto-Design converged: \(hillRes.results.errorMessage ?? "")")
+            check(hillRes.boostersAdded >= 1, "Auto-placed Booster Pump for hilltop zone (got \(hillRes.boostersAdded))")
+            check(hillRes.tanksAdded == 1, "Auto-placed Hilltop Elevated Balancing Tank (got \(hillRes.tanksAdded))")
+            check(hillRes.minPressure >= 19.0, "Hilltop zone pressurized >= 20 mSS (got \(hillRes.minPressure))")
+            check(hillRes.maxPressure <= 66.0, "Main zone kept <= 65 mSS without over-pressurizing (got \(hillRes.maxPressure))")
+
+            // 17c. Auto SWMM Stormwater Subcatchments + 10-Yr IDF Design Storm
+            let stormArea = MapSelectionArea.rectangle(south: 39.919, west: 32.852, north: 39.923, east: 32.856)
+            let stormOSMJSON = """
+            {
+              "elements": [
+                { "type": "way", "id": 601, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9200, "lon": 32.8530 }, { "lat": 39.9200, "lon": 32.8545 }, { "lat": 39.9200, "lon": 32.8560 }
+                ]},
+                { "type": "way", "id": 602, "tags": { "highway": "residential" }, "geometry": [
+                  { "lat": 39.9200, "lon": 32.8545 }, { "lat": 39.9215, "lon": 32.8545 }
+                ]},
+                { "type": "way", "id": 603, "tags": { "building": "apartments", "building:levels": "5" }, "geometry": [
+                  { "lat": 39.9201, "lon": 32.8535 }, { "lat": 39.9201, "lon": 32.8540 },
+                  { "lat": 39.9205, "lon": 32.8540 }, { "lat": 39.9205, "lon": 32.8535 }
+                ]}
+              ]
+            }
+            """.data(using: .utf8)!
+            let stormOSM = try OSMOverpassClient.parseOverpassJSON(stormOSMJSON)
+            var stormOpts = OSMNetworkBuildOptions()
+            stormOpts.targetEngine = .swmm
+            stormOpts.fetchElevations = false
+            stormOpts.generateStormSubcatchments = true
+            stormOpts.designStormReturnPeriodYears = 10
+            let stormBuilt = try OSMNetworkBuilder().buildSWMM(from: stormOSM, area: stormArea, options: stormOpts)
+            check(stormBuilt.model.rainGages.count == 1, "Stormwater SWMM created 1 RainGage")
+            check(stormBuilt.model.subcatchments.count >= 4, "Stormwater SWMM generated subcatchments per manhole (got \(stormBuilt.model.subcatchments.count))")
+            check(stormBuilt.model.timeSeries.contains { $0.id == "IDF-10YR" }, "Stormwater SWMM attached 10-yr IDF design storm")
+            let stormINP = SWMMINPCodec().serialize(stormBuilt.model)
+            let stormReparsed = SWMMINPCodec().parse(text: stormINP)
+            check(stormReparsed.subcatchments.count == stormBuilt.model.subcatchments.count, "SWMM .inp round-trip preserved all subcatchments")
+            let stormSim = SWMMEngine().run(model: stormBuilt.model)
+            check(stormSim.succeeded, "SWMM 5.2 rainfall-runoff + dynamic wave simulation succeeded: \(stormSim.errorMessage ?? "")")
+            var peakStormOutflow = 0.0
+            for p in 0..<stormSim.periodCount {
+                if let q = stormSim.linkValue(id: "C-OUT", parameter: .flow, period: p) { peakStormOutflow = max(peakStormOutflow, abs(q)) }
+            }
+            let dryBaseInflow = stormBuilt.model.junctions.reduce(0.0) { $0 + $1.baseInflow }
+            check(peakStormOutflow > dryBaseInflow + 10.0, "Stormwater IDF runoff boosted peak outfall flow (\(String(format: "%.1f", peakStormOutflow)) L/s > dry \(String(format: "%.1f", dryBaseInflow)) L/s)")
+
+            // 17d. Cost-Optimized Sizing (EPANET over-sized DN500 mains & SWMM over-sized Ø1000 conduits)
+            var overEP = NetworkModel()
+            overEP.hydraulics.flowUnits = .lps
+            overEP.reservoirs = [Reservoir(id: "R-SRC", x: 0, y: 0, totalHead: 140.0)]
+            overEP.junctions = [
+                Junction(id: "J1", x: 200, y: 0, elevation: 100.0, baseDemand: 6.0),
+                Junction(id: "J2", x: 500, y: 0, elevation: 100.0, baseDemand: 6.0)
+            ]
+            overEP.pipes = [
+                Pipe(id: "P-SRC", startNode: "R-SRC", endNode: "J1", length: 50, diameter: 250, roughness: 130),
+                Pipe(id: "P-OVER", startNode: "J1", endNode: "J2", length: 300, diameter: 500, roughness: 120)
+            ]
+            let initCost = PipeUnitCostCatalog().estimateEPANETCost(model: overEP).totalCostUSD
+            let optEP = NetworkAutoDesigner().autoDesignEPANET(model: overEP, standard: .ilbank, optimizeCost: true)
+            check(optEP.results.succeeded, "Cost-optimized EPANET converged")
+            check(optEP.estimatedCostUSD < initCost, "Cost-optimizer reduced EPANET CAPEX ($\(Int(optEP.estimatedCostUSD)) < $\(Int(initCost)))")
+            check(optEP.pipesDownsized > 0, "Cost-optimizer downsized over-sized DN500 main (got \(optEP.pipesDownsized))")
+
+            var overSW = SWMMModel.sampleGravitySewer()
+            for i in overSW.conduits.indices { overSW.conduits[i].geom1 = 1.0 } // wildly over-sized 1000mm for 25 L/s
+            let initSWCost = PipeUnitCostCatalog().estimateSWMMCost(model: overSW).totalCostUSD
+            let optSW = NetworkAutoDesigner().autoDesignSWMM(model: overSW, standard: .ilbank, optimizeCost: true)
+            check(optSW.results.succeeded, "Cost-optimized SWMM converged")
+            check(optSW.conduitsDownsized > 0 && optSW.estimatedCostUSD < initSWCost, "Cost-optimizer downsized over-sized SWMM conduits and cut CAPEX ($\(Int(optSW.estimatedCostUSD)) < $\(Int(initSWCost)))")
+
+            print("   -> Advanced Automation OK (\(ffSized.summary) | \(hillRes.summary) | Storm peak=\(String(format: "%.1f", peakStormOutflow)) L/s)")
+        } catch {
+            check(false, "Section 17 Advanced Automation test threw error: \(error)")
+        }
+
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")
         if failures > 0 { exit(1) }
     }

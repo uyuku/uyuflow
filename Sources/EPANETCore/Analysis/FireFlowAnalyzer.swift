@@ -230,4 +230,128 @@ public struct FireFlowAnalyzer: Sendable {
             results: results
         )
     }
+
+    /// Iteratively upsizes only the bottleneck pipes under failing fire-flow scenarios until targets comply.
+    public func autoSizeForFireFlow(
+        model inputModel: NetworkModel,
+        targets: [FireFlowTarget],
+        standard: DesignStandard = .ilbank,
+        period: Int = 0,
+        minResidualPressure: Double = 14.0,
+        maxVelocity: Double = 3.0,
+        maxIterations: Int = 8
+    ) async -> FireFlowAutoSizeResult {
+        let criteria = standard.criteria
+        let isSI = inputModel.hydraulics.flowUnits.isSI
+        let diamScale = isSI ? 1.0 : (1.0 / 25.4)
+        let stdDiams = criteria.waterStandardDiametersMM.map { $0 * diamScale }
+        let costCatalog = PipeUnitCostCatalog()
+        let initialCost = costCatalog.estimateEPANETCost(model: inputModel).totalCostUSD
+
+        var model = inputModel
+        let beforeReport = await runComplianceCheck(
+            model: model,
+            targets: targets,
+            period: period,
+            minResidualPressure: minResidualPressure,
+            maxVelocity: maxVelocity
+        )
+
+        var currentReport = beforeReport
+        var pipesUpsized = 0
+        var usedIterations = 0
+        var upsizedIDs: Set<String> = []
+
+        if currentReport.failCount > 0 {
+            for iter in 1...max(1, maxIterations) {
+                usedIterations = iter
+                let failing = currentReport.results.filter { !$0.passed }
+                if failing.isEmpty { break }
+
+                var bottleneckScores: [String: Double] = [:]
+                for fail in failing {
+                    if fail.worstPipeID != "-" {
+                        bottleneckScores[fail.worstPipeID, default: 0] += max(1.0, fail.maxSystemVelocity)
+                    }
+                    var testModel = model
+                    if let idx = testModel.junctions.firstIndex(where: { $0.id == fail.target.nodeID }) {
+                        testModel.junctions[idx].baseDemand += fail.target.requiredFireFlow
+                    }
+                    let sim = EpanetEngine().run(model: testModel)
+                    guard sim.succeeded else { continue }
+                    let pIdx = max(0, min(period, max(0, sim.periodCount - 1)))
+                    var pipeLosses: [(id: String, score: Double)] = []
+                    for pipe in testModel.pipes {
+                        if pipe.description.lowercased().contains("lateral") || pipe.id.hasPrefix("L-") { continue }
+                        let hl = abs(sim.linkValue(id: pipe.id, parameter: .unitHeadloss, period: pIdx, model: testModel) ?? 0)
+                        let vel = abs(sim.linkValue(id: pipe.id, parameter: .velocity, period: pIdx, model: testModel) ?? 0)
+                        let totalLoss = hl * (pipe.length / 1000.0)
+                        if totalLoss > 0.3 || vel > maxVelocity {
+                            pipeLosses.append((pipe.id, totalLoss + (vel > maxVelocity ? vel * 2.0 : 0)))
+                        }
+                    }
+                    for top in pipeLosses.sorted(by: { $0.score > $1.score }).prefix(3) {
+                        bottleneckScores[top.id, default: 0] += top.score
+                    }
+                }
+
+                if bottleneckScores.isEmpty { break }
+                var changed = false
+                for (pid, _) in bottleneckScores.sorted(by: { $0.value > $1.value }).prefix(6) {
+                    guard let pIdx = model.pipes.firstIndex(where: { $0.id == pid }) else { continue }
+                    let curD = model.pipes[pIdx].diameter
+                    if let nextD = stdDiams.first(where: { $0 > curD + 1e-3 }) {
+                        model.pipes[pIdx].diameter = nextD
+                        if model.hydraulics.headlossFormula == .hw {
+                            model.pipes[pIdx].roughness = criteria.waterMaterial(forDiameterMM: nextD / diamScale).roughnessHW
+                        }
+                        pipesUpsized += 1
+                        upsizedIDs.insert(pid)
+                        changed = true
+                    }
+                }
+
+                if !changed { break }
+                currentReport = await runComplianceCheck(
+                    model: model,
+                    targets: targets,
+                    period: period,
+                    minResidualPressure: minResidualPressure,
+                    maxVelocity: maxVelocity
+                )
+                if currentReport.failCount == 0 { break }
+            }
+        }
+
+        let finalCost = costCatalog.estimateEPANETCost(model: model).totalCostUSD
+        let addedCost = max(0.0, finalCost - initialCost)
+        let summary = String(
+            format: "Fire-Flow Auto-Size: %d/%d -> %d/%d compliant (%d bottleneck pipe(s) upsized, +$%.0fk)",
+            beforeReport.passCount, beforeReport.results.count,
+            currentReport.passCount, currentReport.results.count,
+            upsizedIDs.count, addedCost / 1000.0
+        )
+
+        return FireFlowAutoSizeResult(
+            model: model,
+            beforeReport: beforeReport,
+            afterReport: currentReport,
+            pipesUpsized: pipesUpsized,
+            uniquePipesModified: upsizedIDs.count,
+            iterations: usedIterations,
+            estimatedAddedCostUSD: addedCost,
+            summary: summary
+        )
+    }
+}
+
+public struct FireFlowAutoSizeResult: Sendable {
+    public let model: NetworkModel
+    public let beforeReport: FireFlowReport
+    public let afterReport: FireFlowReport
+    public let pipesUpsized: Int
+    public let uniquePipesModified: Int
+    public let iterations: Int
+    public let estimatedAddedCostUSD: Double
+    public let summary: String
 }

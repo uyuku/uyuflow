@@ -13,6 +13,8 @@ struct FireFlowComplianceSheet: View {
     @State private var criticalFacilityFlow: Double = 60.0
     @State private var includeGeneralJunctions: Bool = true
     @State private var isRunning: Bool = false
+    @State private var isAutoSizing: Bool = false
+    @State private var autoSizeNote: String? = nil
     @State private var report: FireFlowReport? = nil
 
     private var isSI: Bool { state.model.hydraulics.flowUnits.isSI }
@@ -36,6 +38,24 @@ struct FireFlowComplianceSheet: View {
                 }
                 Spacer()
                 if let r = report {
+                    if r.failCount > 0 {
+                        Button {
+                            runAutoSize()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isAutoSizing {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "wand.and.stars")
+                                }
+                                Text(isAutoSizing ? "Sizing..." : "Auto-Size Bottlenecks")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(isRunning || isAutoSizing)
+                    }
                     Button {
                         exportCSV(r)
                     } label: {
@@ -85,11 +105,20 @@ struct FireFlowComplianceSheet: View {
 
             if let r = report {
                 // KPI Summary Strip
-                HStack(spacing: 12) {
-                    kpiCard("Compliant", "\(r.passCount) / \(r.results.count)", color: r.failCount == 0 ? .green : .blue)
-                    kpiCard("Deficient", "\(r.failCount)", color: r.failCount > 0 ? .red : .green)
-                    kpiCard("Lowest Residual", String(format: "%.1f %@", r.lowestResidualPressure, pUnit), color: r.lowestResidualPressure < r.minResidualPressure ? .red : .green)
-                    kpiCard("Peak Pipe Velocity", String(format: "%.2f %@", r.peakVelocity, vUnit), color: r.peakVelocity > r.maxVelocity ? .orange : .teal)
+                VStack(spacing: 6) {
+                    HStack(spacing: 12) {
+                        kpiCard("Compliant", "\(r.passCount) / \(r.results.count)", color: r.failCount == 0 ? .green : .blue)
+                        kpiCard("Deficient", "\(r.failCount)", color: r.failCount > 0 ? .red : .green)
+                        kpiCard("Lowest Residual", String(format: "%.1f %@", r.lowestResidualPressure, pUnit), color: r.lowestResidualPressure < r.minResidualPressure ? .red : .green)
+                        kpiCard("Peak Pipe Velocity", String(format: "%.2f %@", r.peakVelocity, vUnit), color: r.peakVelocity > r.maxVelocity ? .orange : .teal)
+                    }
+                    if let note = autoSizeNote {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                            Text(note).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -249,6 +278,55 @@ struct FireFlowComplianceSheet: View {
             await MainActor.run {
                 self.report = rep
                 self.isRunning = false
+            }
+        }
+    }
+
+    private func runAutoSize() {
+        isAutoSizing = true
+        autoSizeNote = nil
+        let model = state.model
+        let crs = state.projectCRS
+        let osm = state.lastExtractedOSMData
+        let std = state.designStandard
+        let period = state.currentPeriod
+        let minP = minResidualPressure
+        let maxV = maxVelocity
+        let stdQ = standardHydrantFlow
+        let critQ = criticalFacilityFlow
+        let incGen = includeGeneralJunctions
+
+        Task.detached(priority: .userInitiated) {
+            let analyzer = FireFlowAnalyzer()
+            let targets = analyzer.buildTargets(
+                model: model,
+                crs: crs,
+                osmData: osm,
+                standardHydrantFlow: stdQ,
+                criticalFacilityFlow: critQ,
+                includeGeneralJunctions: incGen,
+                maxTargets: 25
+            )
+            let sized = await analyzer.autoSizeForFireFlow(
+                model: model,
+                targets: targets,
+                standard: std,
+                period: period,
+                minResidualPressure: minP,
+                maxVelocity: maxV
+            )
+            let freshSim = EpanetEngine().run(model: sized.model)
+            await MainActor.run {
+                if sized.pipesUpsized > 0 {
+                    self.state.undoStack.append(self.state.model)
+                    self.state.model = sized.model
+                    self.state.results = freshSim.succeeded ? freshSim : self.state.results
+                    self.state.isDirty = true
+                    self.state.lastRunMessage = sized.summary
+                }
+                self.report = sized.afterReport
+                self.autoSizeNote = sized.summary
+                self.isAutoSizing = false
             }
         }
     }
