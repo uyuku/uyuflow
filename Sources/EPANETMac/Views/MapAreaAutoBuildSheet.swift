@@ -30,6 +30,7 @@ private final class SelectionAreaCircleOverlay: MKCircle {}
 private final class PreviewRoadPolylineOverlay: MKPolyline {}
 private final class PreviewBuildingPolygonOverlay: MKPolygon {}
 private final class DraftPolygonPolylineOverlay: MKPolyline {}
+private final class DraftVertexCircleOverlay: MKCircle {}
 
 // MARK: - Interactive Apple Maps NSViewRepresentable
 
@@ -195,10 +196,17 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
                 }
             }
 
-            // 4. Draft polygon guide line when fewer than 3 points
-            if parent.draftPolygonPoints.count == 2 {
-                let coords = parent.draftPolygonPoints.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-                mapView.addOverlay(DraftPolygonPolylineOverlay(coordinates: coords, count: coords.count))
+            // 4. Draft polygon guide line & corner dots while placing polygon vertices
+            if !parent.draftPolygonPoints.isEmpty {
+                if parent.draftPolygonPoints.count == 2 {
+                    let coords = parent.draftPolygonPoints.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                    mapView.addOverlay(DraftPolygonPolylineOverlay(coordinates: coords, count: coords.count))
+                }
+                let meterPerPx = max(4.0, mapView.region.span.latitudeDelta * 111_000.0 / max(200.0, mapView.bounds.height) * 5.0)
+                for pt in parent.draftPolygonPoints {
+                    let cl = CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
+                    mapView.addOverlay(DraftVertexCircleOverlay(center: cl, radius: meterPerPx))
+                }
             }
         }
 
@@ -224,6 +232,13 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
                 r.strokeColor = NSColor.systemBlue
                 r.lineWidth = 2.0
                 r.lineDashPattern = [4, 4]
+                return r
+            }
+            if let dot = overlay as? DraftVertexCircleOverlay {
+                let r = MKCircleRenderer(circle: dot)
+                r.fillColor = NSColor.systemBlue
+                r.strokeColor = NSColor.white
+                r.lineWidth = 1.5
                 return r
             }
             if let road = overlay as? PreviewRoadPolylineOverlay {
@@ -303,17 +318,18 @@ private final class DrawCaptureOverlayView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
+        // Convert directly into MKMapView's coordinate space so flipped vs unflipped NSView never inverts Y
+        let pt = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
         onMouseDown?(pt)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
+        let pt = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
         onMouseDragged?(pt)
     }
 
     override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
+        let pt = targetMapView?.convert(event.locationInWindow, from: nil) ?? convert(event.locationInWindow, from: nil)
         onMouseUp?(pt, event.clickCount)
     }
 
@@ -571,7 +587,7 @@ struct MapAreaAutoBuildSheet: View {
                 .frame(width: 310)
             }
         }
-        .frame(width: 980, height: 680)
+        .frame(width: 1060, height: 700)
         .onAppear {
             options.targetEngine = state.engineMode
             if state.engineMode == .swmm {
@@ -610,7 +626,7 @@ struct MapAreaAutoBuildSheet: View {
             .padding(.vertical, 4)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
-            .frame(maxWidth: 230)
+            .frame(width: 175)
 
             Divider().frame(height: 18)
 
@@ -621,8 +637,9 @@ struct MapAreaAutoBuildSheet: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: tool.systemImage)
-                        Text(tool.rawValue).font(.caption)
+                        Text(tool.rawValue).font(.caption).lineLimit(1)
                     }
+                    .fixedSize()
                     .padding(.horizontal, 7)
                     .padding(.vertical, 4)
                     .background(drawTool == tool ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 5))

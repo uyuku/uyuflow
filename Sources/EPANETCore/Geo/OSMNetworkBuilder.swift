@@ -89,16 +89,17 @@ public enum MapSelectionArea: Sendable, Equatable {
         }
     }
 
-    /// Overpass QL spatial filter clause for this area.
+    /// Overpass QL spatial filter clause for this area (always POSIX decimal points).
     public func overpassFilterClause() -> String {
+        let posix = Locale(identifier: "en_US_POSIX")
         switch self {
         case .rectangle:
             let b = boundingBox()
-            return String(format: "(%.6f,%.6f,%.6f,%.6f)", b.south, b.west, b.north, b.east)
+            return String(format: "(%.6f,%.6f,%.6f,%.6f)", locale: posix, b.south, b.west, b.north, b.east)
         case .circle(let center, let radiusMeters):
-            return String(format: "(around:%.1f,%.6f,%.6f)", max(20, radiusMeters), center.latitude, center.longitude)
+            return String(format: "(around:%.1f,%.6f,%.6f)", locale: posix, max(20, radiusMeters), center.latitude, center.longitude)
         case .polygon(let pts):
-            let coords = pts.map { String(format: "%.6f %.6f", $0.latitude, $0.longitude) }.joined(separator: " ")
+            let coords = pts.map { String(format: "%.6f %.6f", locale: posix, $0.latitude, $0.longitude) }.joined(separator: " ")
             return "(poly:\"\(coords)\")"
         }
     }
@@ -231,8 +232,15 @@ public enum OSMBuilderError: LocalizedError {
 public struct OSMOverpassClient: Sendable {
     private static let endpoints = [
         "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter"
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
     ]
+
+    private static let formAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
 
     public init() {}
 
@@ -257,7 +265,8 @@ public struct OSMOverpassClient: Sendable {
         if km2 > 4.0 { throw OSMBuilderError.areaTooLarge(km2) }
 
         let query = buildQuery(area: area, includeServiceRoads: includeServiceRoads, includeBuildings: includeBuildings)
-        let encodedBody = "data=" + (query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query)
+        let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: Self.formAllowed) ?? query
+        let encodedBody = "data=\(encodedQuery)"
 
         var lastError: Error = OSMBuilderError.networkFailure("No endpoints available")
         for endpoint in Self.endpoints {
@@ -266,6 +275,7 @@ public struct OSMOverpassClient: Sendable {
             req.httpMethod = "POST"
             req.httpBody = encodedBody.data(using: .utf8)
             req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue("uyuflow-macOS/1.0 (hydraulic-network-builder)", forHTTPHeaderField: "User-Agent")
             req.timeoutInterval = 30
 
@@ -277,8 +287,16 @@ public struct OSMOverpassClient: Sendable {
                         continue
                     }
                     if !(200...299).contains(http.statusCode) {
-                        throw OSMBuilderError.overpassError(http.statusCode)
+                        let snippet = String(data: data.prefix(200), encoding: .utf8) ?? ""
+                        lastError = OSMBuilderError.networkFailure("HTTP \(http.statusCode): \(snippet)")
+                        continue
                     }
+                }
+                // Verify payload is JSON (Overpass mirrors occasionally return HTML/XML busy pages with HTTP 200)
+                let trimmedPrefix = String(data: data.prefix(64), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !trimmedPrefix.hasPrefix("{") {
+                    lastError = OSMBuilderError.networkFailure("Overpass server returned non-JSON response; retrying mirror.")
+                    continue
                 }
                 return try Self.parseOverpassJSON(data)
             } catch let err as OSMBuilderError {
