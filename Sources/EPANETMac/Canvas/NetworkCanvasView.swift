@@ -9,6 +9,10 @@ struct NetworkCanvasView: View {
     @State private var viewportSize: CGSize = CGSize(width: 900, height: 600)
     @State private var dragStartOffset: CGSize? = nil
     @State private var draggingNodeID: String? = nil
+    @State private var draggingNodeIDs: Set<String> = []
+    @State private var dragStartNodeCoords: [String: Point2D] = [:]
+    @State private var dragStartPipeVertices: [String: [Point2D]] = [:]
+    @State private var dragStartScale: Double = 1.0
     @State private var draggingVertex: (linkID: String, index: Int)? = nil
     @State private var hasRecordedDragUndo: Bool = false
     @State private var regionDragRect: CGRect? = nil
@@ -48,7 +52,7 @@ struct NetworkCanvasView: View {
                 registerSnapshotCapture(size: newSize)
             }
             .onChange(of: state.zoomScale) { _, newZoom in
-                if draggingNodeID == nil && dragStartOffset == nil {
+                if draggingNodeID == nil && draggingNodeIDs.isEmpty && dragStartOffset == nil {
                     baseZoomBeforeMagnify = newZoom
                 }
             }
@@ -1451,6 +1455,64 @@ struct NetworkCanvasView: View {
             }
     }
 
+    private func beginNodeGroupDrag(nodeIDs: Set<String>, size: CGSize) {
+        draggingNodeIDs = nodeIDs
+        draggingNodeID = nodeIDs.count == 1 ? nodeIDs.first : nil
+        dragStartScale = max(1e-9, baseScaleAndOrigin(size: size).scale)
+        var starts: [String: Point2D] = [:]
+        for nid in nodeIDs {
+            if let pt = state.model.nodeCoordinate(nid) { starts[nid] = pt }
+        }
+        dragStartNodeCoords = starts
+        var pipeVerts: [String: [Point2D]] = [:]
+        for pipe in state.model.pipes where !pipe.vertices.isEmpty {
+            if nodeIDs.contains(pipe.startNode) && nodeIDs.contains(pipe.endNode) {
+                pipeVerts[pipe.id] = pipe.vertices
+            }
+        }
+        dragStartPipeVertices = pipeVerts
+        if !hasRecordedDragUndo {
+            state.undoStack.append(state.model)
+            if state.undoStack.count > 60 { state.undoStack.removeFirst() }
+            state.redoStack.removeAll()
+            hasRecordedDragUndo = true
+        }
+    }
+
+    private func applyNodeGroupDrag(translation: CGSize) {
+        let dx = Double(translation.width) / dragStartScale
+        let dy = -Double(translation.height) / dragStartScale
+        for (nid, startPt) in dragStartNodeCoords {
+            state.model.setNodeCoordinate(id: nid, to: Point2D(x: startPt.x + dx, y: startPt.y + dy))
+        }
+        if !dragStartPipeVertices.isEmpty {
+            for i in state.model.pipes.indices {
+                if let origVerts = dragStartPipeVertices[state.model.pipes[i].id] {
+                    state.model.pipes[i].vertices = origVerts.map { Point2D(x: $0.x + dx, y: $0.y + dy) }
+                }
+            }
+        }
+        if state.model.defaults.autoLength {
+            for i in state.model.pipes.indices {
+                if draggingNodeIDs.contains(state.model.pipes[i].startNode) || draggingNodeIDs.contains(state.model.pipes[i].endNode) {
+                    let pts = state.model.polyline(for: state.model.pipes[i].id)
+                    let len = state.model.polylineLength(pts)
+                    if len > 0.1 { state.model.pipes[i].length = len }
+                }
+            }
+        }
+        state.isDirty = true
+    }
+
+    private func syncRegionSelectedLinks() {
+        let nodes = state.regionSelectedNodes
+        var links: Set<String> = []
+        for p in state.model.pipes where nodes.contains(p.startNode) && nodes.contains(p.endNode) { links.insert(p.id) }
+        for p in state.model.pumps where nodes.contains(p.startNode) && nodes.contains(p.endNode) { links.insert(p.id) }
+        for v in state.model.valves where nodes.contains(v.startNode) && nodes.contains(v.endNode) { links.insert(v.id) }
+        state.regionSelectedLinks = links
+    }
+
     private func primaryDragGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 3)
             .onChanged { value in
@@ -1463,34 +1525,40 @@ struct NetworkCanvasView: View {
                     )
 
                 case .selectRegion:
-                    let x = min(value.startLocation.x, value.location.x)
-                    let y = min(value.startLocation.y, value.location.y)
-                    let w = abs(value.location.x - value.startLocation.x)
-                    let h = abs(value.location.y - value.startLocation.y)
-                    regionDragRect = CGRect(x: x, y: y, width: w, height: h)
+                    if draggingNodeIDs.isEmpty && regionDragRect == nil {
+                        if let hit = hitTestNode(at: value.startLocation, size: size, geoProjector: nil),
+                           state.regionSelectedNodes.contains(hit.id),
+                           !state.regionSelectedNodes.isEmpty {
+                            beginNodeGroupDrag(nodeIDs: state.regionSelectedNodes, size: size)
+                        }
+                    }
+                    if !draggingNodeIDs.isEmpty {
+                        applyNodeGroupDrag(translation: value.translation)
+                    } else {
+                        let x = min(value.startLocation.x, value.location.x)
+                        let y = min(value.startLocation.y, value.location.y)
+                        let w = abs(value.location.x - value.startLocation.x)
+                        let h = abs(value.location.y - value.startLocation.y)
+                        regionDragRect = CGRect(x: x, y: y, width: w, height: h)
+                    }
 
                 case .selectObject:
-                    if draggingNodeID == nil && dragStartOffset == nil {
+                    if draggingNodeIDs.isEmpty && dragStartOffset == nil {
                         if let hit = hitTestNode(at: value.startLocation, size: size, geoProjector: nil) {
-                            draggingNodeID = hit.id
-                            state.selectedElement = hit
-                            if !hasRecordedDragUndo {
-                                state.undoStack.append(state.model)
-                                if state.undoStack.count > 60 { state.undoStack.removeFirst() }
-                                state.redoStack.removeAll()
-                                hasRecordedDragUndo = true
+                            if state.regionSelectedNodes.contains(hit.id) && state.regionSelectedNodes.count > 1 {
+                                beginNodeGroupDrag(nodeIDs: state.regionSelectedNodes, size: size)
+                            } else {
+                                state.regionSelectedNodes.removeAll()
+                                state.regionSelectedLinks.removeAll()
+                                state.selectedElement = hit
+                                beginNodeGroupDrag(nodeIDs: [hit.id], size: size)
                             }
                         } else {
                             dragStartOffset = state.panOffset
                         }
                     }
-                    if let nid = draggingNodeID {
-                        let newWorld = screenToWorld(value.location, size: size)
-                        state.model.setNodeCoordinate(id: nid, to: newWorld)
-                        if state.model.defaults.autoLength {
-                            updateConnectedPipeLengths(nodeID: nid)
-                        }
-                        state.isDirty = true
+                    if !draggingNodeIDs.isEmpty {
+                        applyNodeGroupDrag(translation: value.translation)
                     } else if let startOff = dragStartOffset {
                         state.panOffset = CGSize(
                             width: startOff.width + value.translation.width,
@@ -1537,6 +1605,9 @@ struct NetworkCanvasView: View {
                 }
                 dragStartOffset = nil
                 draggingNodeID = nil
+                draggingNodeIDs.removeAll()
+                dragStartNodeCoords.removeAll()
+                dragStartPipeVertices.removeAll()
                 draggingVertex = nil
                 hasRecordedDragUndo = false
             }
@@ -1546,7 +1617,7 @@ struct NetworkCanvasView: View {
         let worldPt = screenToWorld(location, size: size)
 
         switch state.activeTool {
-        case .selectObject, .selectVertex:
+        case .selectObject, .selectVertex, .selectRegion:
             if state.activeTool == .selectVertex, let sel = state.selectedElement, sel.kind == .pipe,
                let idx = state.model.pipes.firstIndex(where: { $0.id == sel.id }) {
                 // Shift+Click on an existing vertex removes it
@@ -1570,12 +1641,33 @@ struct NetworkCanvasView: View {
                     return
                 }
             }
+            if state.activeTool != .selectVertex, NSEvent.modifierFlags.contains(.shift),
+               let hitNode = hitTestNode(at: location, size: size, geoProjector: nil) {
+                if let existing = state.selectedElement, existing.kind.isNode {
+                    state.regionSelectedNodes.insert(existing.id)
+                }
+                if state.regionSelectedNodes.contains(hitNode.id) {
+                    state.regionSelectedNodes.remove(hitNode.id)
+                } else {
+                    state.regionSelectedNodes.insert(hitNode.id)
+                }
+                syncRegionSelectedLinks()
+                if state.regionSelectedNodes.count == 1, let soleID = state.regionSelectedNodes.first,
+                   let kind = state.model.nodeKind(soleID) {
+                    state.selectedElement = ElementSelection(kind: kind, id: soleID)
+                } else {
+                    state.selectedElement = nil
+                }
+                return
+            }
             if let hit = hitTestAny(at: location, size: size, geoProjector: nil) {
                 state.selectedElement = hit
                 state.regionSelectedNodes.removeAll()
                 state.regionSelectedLinks.removeAll()
             } else {
                 state.selectedElement = nil
+                state.regionSelectedNodes.removeAll()
+                state.regionSelectedLinks.removeAll()
             }
 
         case .zoomIn:

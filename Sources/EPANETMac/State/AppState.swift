@@ -851,20 +851,22 @@ public final class AppState: ObservableObject {
         panel.nameFieldStringValue = "\(baseName)_results_\(res.formattedTime(at: currentPeriod).replacingOccurrences(of: ":", with: "h")).csv"
         panel.allowedContentTypes = [.commaSeparatedText]
         if panel.runModal() == .OK, let url = panel.url {
-            var lines: [String] = ["Type,ID,Demand,Head,Pressure,Quality,Flow,Velocity,UnitHeadloss,FrictionFactor"]
+            var lines: [String] = ["Type,ID,Demand,Head,Pressure,Quality,Flow,Velocity,UnitHeadloss,FrictionFactor,ReactionRate,LinkQuality"]
             for id in res.nodeIDs {
                 let d = res.nodeValue(id: id, parameter: .demand, period: currentPeriod, model: model) ?? 0
                 let h = res.nodeValue(id: id, parameter: .head, period: currentPeriod, model: model) ?? 0
                 let p = res.nodeValue(id: id, parameter: .pressure, period: currentPeriod, model: model) ?? 0
                 let q = res.nodeValue(id: id, parameter: .quality, period: currentPeriod, model: model) ?? 0
-                lines.append(String(format: "Node,%@,%.4f,%.4f,%.4f,%.4f,,,,", id, d, h, p, q))
+                lines.append(String(format: "Node,%@,%.4f,%.4f,%.4f,%.4f,,,,,,", id, d, h, p, q))
             }
             for id in res.linkIDs {
                 let fl = res.linkValue(id: id, parameter: .flow, period: currentPeriod, model: model) ?? 0
                 let vel = res.linkValue(id: id, parameter: .velocity, period: currentPeriod, model: model) ?? 0
                 let hl = res.linkValue(id: id, parameter: .unitHeadloss, period: currentPeriod, model: model) ?? 0
                 let ff = res.linkValue(id: id, parameter: .frictionFactor, period: currentPeriod, model: model) ?? 0
-                lines.append(String(format: "Link,%@,,,,,%.4f,%.4f,%.4f,%.4f", id, fl, vel, hl, ff))
+                let rr = res.linkValue(id: id, parameter: .reactionRate, period: currentPeriod, model: model) ?? 0
+                let lq = res.linkValue(id: id, parameter: .quality, period: currentPeriod, model: model) ?? 0
+                lines.append(String(format: "Link,%@,,,,,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f", id, fl, vel, hl, ff, rr, lq))
             }
             do {
                 try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)

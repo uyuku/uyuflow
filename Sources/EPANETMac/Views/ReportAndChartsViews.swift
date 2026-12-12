@@ -1281,6 +1281,8 @@ private struct LinkTableRow: Identifiable {
     let velocity: Double
     let unitHeadloss: Double
     let frictionFactor: Double
+    let reactionRate: Double
+    let quality: Double
     let status: String
 }
 
@@ -1291,6 +1293,8 @@ private struct SeriesTableRow: Identifiable {
     let v2: Double
     let v3: Double
     let v4: Double
+    var v5: Double = 0
+    var v6: Double = 0
 }
 
 struct TableDialogSheet: View {
@@ -1404,6 +1408,8 @@ struct TableDialogSheet: View {
                                 velocity: sres.linkValue(id: id, parameter: .velocity, period: p) ?? 0,
                                 unitHeadloss: sres.linkValue(id: id, parameter: .depth, period: p) ?? 0,
                                 frictionFactor: sres.linkValue(id: id, parameter: .capacity, period: p) ?? 0,
+                                reactionRate: 0,
+                                quality: 0,
                                 status: "Active"
                             )
                         }
@@ -1446,51 +1452,60 @@ struct TableDialogSheet: View {
                     Table(rows) {
                         TableColumn("Node ID") { r in Text(r.id).font(.system(.body, design: .monospaced)) }
                         TableColumn("Type") { r in Text(r.type) }
-                        TableColumn("Elevation (\(u.headLabel))") { r in Text(String(format: "%.2f", r.elevation)).monospacedDigit() }
-                        TableColumn("Demand (\(u.flowLabel))") { r in Text(String(format: "%.2f", r.demand)).monospacedDigit() }
-                        TableColumn("Head (\(u.headLabel))") { r in Text(String(format: "%.2f", r.head)).monospacedDigit() }
-                        TableColumn("Pressure (\(u.pressureLabel))") { r in Text(String(format: "%.2f", r.pressure)).monospacedDigit() }
-                        TableColumn("Quality") { r in Text(String(format: "%.2f", r.quality)).monospacedDigit() }
+                        TableColumn("Elevation (\(u.headLabel))") { r in Text(fmt2(r.elevation)).monospacedDigit() }
+                        TableColumn("Demand (\(u.flowLabel))") { r in Text(fmt2(r.demand)).monospacedDigit() }
+                        TableColumn("Head (\(u.headLabel))") { r in Text(fmt2(r.head)).monospacedDigit() }
+                        TableColumn("Pressure (\(u.pressureLabel))") { r in Text(fmt2(r.pressure)).monospacedDigit() }
+                        TableColumn(qualityColumnTitle) { r in Text(fmt2(r.quality)).monospacedDigit() }
                     }
 
                 case .networkLinks:
                     let rows = buildLinkRows(res)
                     Table(rows) {
-                        TableColumn("Link ID") { r in Text(r.id).font(.system(.body, design: .monospaced)) }
-                        TableColumn("Type") { r in Text(r.type) }
-                        TableColumn("Length (\(u.lengthLabel))") { r in Text(String(format: "%.1f", r.length)).monospacedDigit() }
-                        TableColumn("Diam (\(u.diameterLabel))") { r in Text(String(format: "%.1f", r.diameter)).monospacedDigit() }
-                        TableColumn("Flow (\(u.flowLabel))") { r in Text(String(format: "%.2f", r.flow)).monospacedDigit() }
-                        TableColumn("Velocity (\(u.velocityLabel))") { r in Text(String(format: "%.2f", r.velocity)).monospacedDigit() }
-                        TableColumn("Unit HL (\(u.unitHeadlossLabel))") { r in Text(String(format: "%.2f", r.unitHeadloss)).monospacedDigit() }
-                        TableColumn("Status") { r in Text(r.status) }
+                        Group {
+                            TableColumn("Link ID") { (r: LinkTableRow) in Text(r.id).font(.system(.body, design: .monospaced)) }
+                            TableColumn("Type") { (r: LinkTableRow) in Text(r.type) }
+                            TableColumn("Length (\(u.lengthLabel))") { (r: LinkTableRow) in Text(String(format: "%.1f", r.length)).monospacedDigit() }
+                            TableColumn("Diam (\(u.diameterLabel))") { (r: LinkTableRow) in Text(String(format: "%.1f", r.diameter)).monospacedDigit() }
+                            TableColumn("Flow (\(u.flowLabel))") { (r: LinkTableRow) in Text(fmt2(r.flow)).monospacedDigit() }
+                            TableColumn("Velocity (\(u.velocityLabel))") { (r: LinkTableRow) in Text(fmt2(r.velocity)).monospacedDigit() }
+                        }
+                        Group {
+                            TableColumn("Unit HL (\(u.unitHeadlossLabel))") { (r: LinkTableRow) in Text(fmt2(r.unitHeadloss)).monospacedDigit() }
+                            TableColumn("Friction Factor") { (r: LinkTableRow) in Text(fmt3(r.frictionFactor)).monospacedDigit() }
+                            TableColumn(reactionRateColumnTitle) { (r: LinkTableRow) in Text(fmt2(r.reactionRate)).monospacedDigit() }
+                            TableColumn(qualityColumnTitle) { (r: LinkTableRow) in Text(fmt2(r.quality)).monospacedDigit() }
+                            TableColumn("Status") { (r: LinkTableRow) in Text(r.status) }
+                        }
                     }
 
                 case .timeSeriesNode:
                     let rows = buildNodeSeriesRows(res)
                     Table(rows) {
                         TableColumn("Time") { r in Text(r.timeText).font(.system(.body, design: .monospaced)) }
-                        TableColumn("Demand (\(u.flowLabel))") { r in Text(String(format: "%.2f", r.v1)).monospacedDigit() }
-                        TableColumn("Head (\(u.headLabel))") { r in Text(String(format: "%.2f", r.v2)).monospacedDigit() }
-                        TableColumn("Pressure (\(u.pressureLabel))") { r in Text(String(format: "%.2f", r.v3)).monospacedDigit() }
-                        TableColumn("Quality") { r in Text(String(format: "%.2f", r.v4)).monospacedDigit() }
+                        TableColumn("Demand (\(u.flowLabel))") { r in Text(fmt2(r.v1)).monospacedDigit() }
+                        TableColumn("Head (\(u.headLabel))") { r in Text(fmt2(r.v2)).monospacedDigit() }
+                        TableColumn("Pressure (\(u.pressureLabel))") { r in Text(fmt2(r.v3)).monospacedDigit() }
+                        TableColumn(qualityColumnTitle) { r in Text(fmt2(r.v4)).monospacedDigit() }
                     }
 
                 case .timeSeriesLink:
                     let rows = buildLinkSeriesRows(res)
                     Table(rows) {
                         TableColumn("Time") { r in Text(r.timeText).font(.system(.body, design: .monospaced)) }
-                        TableColumn("Flow (\(u.flowLabel))") { r in Text(String(format: "%.2f", r.v1)).monospacedDigit() }
-                        TableColumn("Velocity (\(u.velocityLabel))") { r in Text(String(format: "%.2f", r.v2)).monospacedDigit() }
-                        TableColumn("Unit HL (\(u.unitHeadlossLabel))") { r in Text(String(format: "%.2f", r.v3)).monospacedDigit() }
-                        TableColumn("Friction Factor") { r in Text(String(format: "%.3f", r.v4)).monospacedDigit() }
+                        TableColumn("Flow (\(u.flowLabel))") { r in Text(fmt2(r.v1)).monospacedDigit() }
+                        TableColumn("Velocity (\(u.velocityLabel))") { r in Text(fmt2(r.v2)).monospacedDigit() }
+                        TableColumn("Unit HL (\(u.unitHeadlossLabel))") { r in Text(fmt2(r.v3)).monospacedDigit() }
+                        TableColumn("Friction Factor") { r in Text(fmt3(r.v4)).monospacedDigit() }
+                        TableColumn(reactionRateColumnTitle) { r in Text(fmt2(r.v5)).monospacedDigit() }
+                        TableColumn(qualityColumnTitle) { r in Text(fmt2(r.v6)).monospacedDigit() }
                     }
                 }
             } else {
                 ContentUnavailableView("Run Analysis First", systemImage: "tablecells", description: Text("Press ⌘R to simulate hydraulics before inspecting result tables."))
             }
         }
-        .frame(width: 920, height: 560)
+        .frame(width: 1120, height: 580)
         .onAppear {
             selectedPeriod = state.currentPeriod
             if state.engineMode == .swmm {
@@ -1559,6 +1574,32 @@ struct TableDialogSheet: View {
         }
     }
 
+    private func fmt2(_ v: Double) -> String {
+        let clean = abs(v) < 0.005 ? 0.0 : v
+        return String(format: "%.2f", clean)
+    }
+
+    private func fmt3(_ v: Double) -> String {
+        let clean = abs(v) < 0.0005 ? 0.0 : v
+        return String(format: "%.3f", clean)
+    }
+
+    private var qualityColumnTitle: String {
+        switch state.model.quality.analysisType {
+        case .age: return "Age (hrs)"
+        case .trace: return "Trace (%)"
+        case .chemical:
+            let name = state.model.quality.chemicalName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = name.isEmpty ? "Chemical" : name
+            return "\(label) (\(state.model.quality.chemicalUnits))"
+        case .none: return "Quality"
+        }
+    }
+
+    private var reactionRateColumnTitle: String {
+        "Reaction Rate (\(state.model.quality.chemicalUnits)/d)"
+    }
+
     private func buildLinkRows(_ res: SimulationResults) -> [LinkTableRow] {
         let p = min(selectedPeriod, max(0, res.periodCount - 1))
         return res.linkIDs.filter { filterText.isEmpty || $0.localizedCaseInsensitiveContains(filterText) }.map { id in
@@ -1575,6 +1616,8 @@ struct TableDialogSheet: View {
                 velocity: res.linkValue(id: id, parameter: .velocity, period: p, model: state.model) ?? 0,
                 unitHeadloss: res.linkValue(id: id, parameter: .unitHeadloss, period: p, model: state.model) ?? 0,
                 frictionFactor: res.linkValue(id: id, parameter: .frictionFactor, period: p, model: state.model) ?? 0,
+                reactionRate: res.linkValue(id: id, parameter: .reactionRate, period: p, model: state.model) ?? 0,
+                quality: res.linkValue(id: id, parameter: .quality, period: p, model: state.model) ?? 0,
                 status: st
             )
         }
@@ -1601,7 +1644,9 @@ struct TableDialogSheet: View {
                 v1: res.linkValue(id: targetID, parameter: .flow, period: p, model: state.model) ?? 0,
                 v2: res.linkValue(id: targetID, parameter: .velocity, period: p, model: state.model) ?? 0,
                 v3: res.linkValue(id: targetID, parameter: .unitHeadloss, period: p, model: state.model) ?? 0,
-                v4: res.linkValue(id: targetID, parameter: .frictionFactor, period: p, model: state.model) ?? 0
+                v4: res.linkValue(id: targetID, parameter: .frictionFactor, period: p, model: state.model) ?? 0,
+                v5: res.linkValue(id: targetID, parameter: .reactionRate, period: p, model: state.model) ?? 0,
+                v6: res.linkValue(id: targetID, parameter: .quality, period: p, model: state.model) ?? 0
             )
         }
     }

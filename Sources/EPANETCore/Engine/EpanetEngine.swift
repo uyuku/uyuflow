@@ -138,6 +138,7 @@ public struct SimulationResults: Sendable {
     public let linkVelocity: [[Double]]
     public let linkUnitHeadloss: [[Double]]
     public let linkFrictionFactor: [[Double]]
+    public let linkReactionRate: [[Double]]
     public let linkQuality: [[Double]]
     public let linkStatus: [[Int]]
     public let linkSetting: [[Double]]
@@ -222,7 +223,8 @@ public struct SimulationResults: Sendable {
             guard let idx = linkIndex[id] else { return nil }
             return linkFrictionFactor[period][idx]
         case .reactionRate:
-            return 0
+            guard let idx = linkIndex[id] else { return nil }
+            return linkReactionRate[period][idx]
         case .quality:
             guard let idx = linkIndex[id] else { return nil }
             return linkQuality[period][idx]
@@ -662,8 +664,19 @@ public final class EpanetEngine: Sendable {
             ))
         }
 
-        // Flush report by closing first
+        // Flush report and binary output by closing first
         closeIfNeeded()
+        let binaryExtras = Self.readBinaryLinkExtras(
+            at: outURL,
+            expectedPeriods: timestamps.count,
+            nNodes: Int(nNodes),
+            nLinks: Int(nLinks)
+        )
+        let finalFrictionFactor = binaryExtras?.frictionFactor ?? linkFrictionFactor
+        let linkReactionRate = binaryExtras?.reactionRate ?? Array(
+            repeating: [Double](repeating: 0, count: Int(nLinks)),
+            count: timestamps.count
+        )
         let rawReport = Self.readReportFile(at: rptURL)
         let statusReport: String
         if rawReport.isEmpty {
@@ -692,7 +705,8 @@ public final class EpanetEngine: Sendable {
             linkFlow: linkFlow,
             linkVelocity: linkVelocity,
             linkUnitHeadloss: linkUnitHeadloss,
-            linkFrictionFactor: linkFrictionFactor,
+            linkFrictionFactor: finalFrictionFactor,
+            linkReactionRate: linkReactionRate,
             linkQuality: linkQuality,
             linkStatus: linkStatus,
             linkSetting: linkSetting,
@@ -756,6 +770,59 @@ public final class EpanetEngine: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Reads exact EPANET 2.3 link reaction rate and Darcy-Weisbach friction factor
+    /// directly from the binary `.out` file (matching Windows EPANET 2.2/2.3 bit-for-bit).
+    private static func readBinaryLinkExtras(
+        at url: URL,
+        expectedPeriods: Int,
+        nNodes: Int,
+        nLinks: Int
+    ) -> (reactionRate: [[Double]], frictionFactor: [[Double]])? {
+        guard expectedPeriods > 0, nLinks > 0,
+              let data = try? Data(contentsOf: url),
+              data.count >= 28 else { return nil }
+
+        return data.withUnsafeBytes { raw in
+            func readInt32(at offset: Int) -> Int32 {
+                Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int32.self))
+            }
+            func readFloat32(at offset: Int) -> Double {
+                let bits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                let f = Float32(bitPattern: bits)
+                return f.isFinite ? Double(f) : 0.0
+            }
+
+            let magic = readInt32(at: data.count - 4)
+            guard magic == 516114521 else { return nil }
+            let nPeriods = Int(readInt32(at: data.count - 12))
+            guard nPeriods == expectedPeriods else { return nil }
+
+            let periodBytes = (4 * nNodes + 8 * nLinks) * 4
+            let resultsStart = data.count - 28 - nPeriods * periodBytes
+            guard resultsStart >= 0 else { return nil }
+
+            var reactRates: [[Double]] = []
+            var fricFactors: [[Double]] = []
+            reactRates.reserveCapacity(nPeriods)
+            fricFactors.reserveCapacity(nPeriods)
+
+            for p in 0..<nPeriods {
+                let linksBase = resultsStart + p * periodBytes + (4 * nNodes * 4)
+                let reactBase = linksBase + 6 * nLinks * 4
+                let fricBase = linksBase + 7 * nLinks * 4
+                var rr = [Double](repeating: 0, count: nLinks)
+                var ff = [Double](repeating: 0, count: nLinks)
+                for i in 0..<nLinks {
+                    rr[i] = readFloat32(at: reactBase + i * 4)
+                    ff[i] = readFloat32(at: fricBase + i * 4)
+                }
+                reactRates.append(rr)
+                fricFactors.append(ff)
+            }
+            return (reactRates, fricFactors)
+        }
+    }
+
     private static func failureResult(model: NetworkModel, message: String, statusReport: String = "") -> SimulationResults {
         SimulationResults(
             flowUnits: model.hydraulics.flowUnits,
@@ -775,6 +842,7 @@ public final class EpanetEngine: Sendable {
             linkVelocity: [],
             linkUnitHeadloss: [],
             linkFrictionFactor: [],
+            linkReactionRate: [],
             linkQuality: [],
             linkStatus: [],
             linkSetting: [],

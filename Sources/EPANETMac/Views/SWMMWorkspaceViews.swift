@@ -131,6 +131,10 @@ struct SWMMCanvasView: View {
 
     @State private var dragStartOffset: CGSize? = nil
     @State private var draggingNodeID: String? = nil
+    @State private var draggingNodeIDs: Set<String> = []
+    @State private var dragStartNodeCoords: [String: Point2D] = [:]
+    @State private var dragStartConduitVertices: [String: [Point2D]] = [:]
+    @State private var dragStartScale: Double = 1.0
     @State private var draggingVertex: DraggingVertexTarget? = nil
     @State private var regionDragRect: CGRect? = nil
     @State private var hasRecordedDragUndo: Bool = false
@@ -217,7 +221,7 @@ struct SWMMCanvasView: View {
                 registerSnapshotCapture(size: newSize)
             }
             .onChange(of: state.zoomScale) { _, newZoom in
-                if draggingNodeID == nil && dragStartOffset == nil {
+                if draggingNodeID == nil && draggingNodeIDs.isEmpty && dragStartOffset == nil {
                     baseZoomBeforeMagnify = newZoom
                 }
             }
@@ -287,9 +291,20 @@ struct SWMMCanvasView: View {
                             height: (dragStartOffset?.height ?? 0) + v.translation.height
                         )
                     case .selectRegion:
-                        let x = min(v.startLocation.x, v.location.x)
-                        let y = min(v.startLocation.y, v.location.y)
-                        regionDragRect = CGRect(x: x, y: y, width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
+                        if draggingNodeIDs.isEmpty && regionDragRect == nil {
+                            if let hit = hitTestNode(at: v.startLocation, size: size, geoProjector: nil),
+                               state.regionSelectedNodes.contains(hit.id),
+                               !state.regionSelectedNodes.isEmpty {
+                                beginSWMMNodeGroupDrag(nodeIDs: state.regionSelectedNodes, size: size)
+                            }
+                        }
+                        if !draggingNodeIDs.isEmpty {
+                            applySWMMNodeGroupDrag(translation: v.translation)
+                        } else {
+                            let x = min(v.startLocation.x, v.location.x)
+                            let y = min(v.startLocation.y, v.location.y)
+                            regionDragRect = CGRect(x: x, y: y, width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
+                        }
                     case .selectVertex:
                         if draggingVertex == nil, let sel = state.swmmSelection {
                             if sel.kind == .conduit,
@@ -356,25 +371,22 @@ struct SWMMCanvasView: View {
                             break
                         }
                     default:
-                        if draggingNodeID == nil && dragStartOffset == nil {
+                        if draggingNodeIDs.isEmpty && dragStartOffset == nil {
                             if let hit = hitTestNode(at: v.startLocation, size: size, geoProjector: nil), state.activeTool == .selectObject {
-                                draggingNodeID = hit.id
-                                state.swmmSelection = hit
-                                state.regionSelectedNodes.removeAll()
-                                state.regionSelectedLinks.removeAll()
-                                if !hasRecordedDragUndo {
-                                    state.swmmUndoStack.append(state.swmmModel)
-                                    if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
-                                    state.swmmRedoStack.removeAll()
-                                    hasRecordedDragUndo = true
+                                if state.regionSelectedNodes.contains(hit.id) && state.regionSelectedNodes.count > 1 {
+                                    beginSWMMNodeGroupDrag(nodeIDs: state.regionSelectedNodes, size: size)
+                                } else {
+                                    state.swmmSelection = hit
+                                    state.regionSelectedNodes.removeAll()
+                                    state.regionSelectedLinks.removeAll()
+                                    beginSWMMNodeGroupDrag(nodeIDs: [hit.id], size: size)
                                 }
                             } else {
                                 dragStartOffset = state.panOffset
                             }
                         }
-                        if let nid = draggingNodeID {
-                            state.swmmModel.setNodeCoordinate(id: nid, to: screenToWorld(v.location, size: size))
-                            state.isDirty = true
+                        if !draggingNodeIDs.isEmpty {
+                            applySWMMNodeGroupDrag(translation: v.translation)
                         } else if let off = dragStartOffset {
                             state.panOffset = CGSize(width: off.width + v.translation.width, height: off.height + v.translation.height)
                         }
@@ -386,6 +398,9 @@ struct SWMMCanvasView: View {
                     }
                     dragStartOffset = nil
                     draggingNodeID = nil
+                    draggingNodeIDs.removeAll()
+                    dragStartNodeCoords.removeAll()
+                    dragStartConduitVertices.removeAll()
                     draggingVertex = nil
                     hasRecordedDragUndo = false
                 })
@@ -1420,6 +1435,25 @@ struct SWMMCanvasView: View {
                     }
                 }
             }
+            if state.activeTool != .selectVertex, NSEvent.modifierFlags.contains(.shift),
+               let hitNode = hitTestNode(at: loc, size: size, geoProjector: geoProjector) {
+                if let existing = state.swmmSelection, existing.kind.isNode {
+                    state.regionSelectedNodes.insert(existing.id)
+                }
+                if state.regionSelectedNodes.contains(hitNode.id) {
+                    state.regionSelectedNodes.remove(hitNode.id)
+                } else {
+                    state.regionSelectedNodes.insert(hitNode.id)
+                }
+                syncSWMMRegionSelectedLinks()
+                if state.regionSelectedNodes.count == 1, let soleID = state.regionSelectedNodes.first,
+                   let kind = state.swmmModel.nodeKind(soleID) {
+                    state.swmmSelection = SWMMSelection(kind: kind, id: soleID)
+                } else {
+                    state.swmmSelection = nil
+                }
+                return
+            }
             if let hit = hitTestNode(at: loc, size: size, geoProjector: geoProjector) {
                 state.swmmSelection = hit
                 state.regionSelectedNodes.removeAll()
@@ -1551,19 +1585,73 @@ struct SWMMCanvasView: View {
         }
     }
 
-    private func selectSWMMElementsInRect(_ rect: CGRect, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)? = nil) {
-        var nodes: Set<String> = []
-        var links: Set<String> = []
-        for (id, pt) in state.swmmModel.nodeCoordinatesMap() {
-            let sp = geoProjector != nil ? geoProjector?(pt) : worldToScreen(pt, size: size)
-            if let sp, rect.contains(sp) { nodes.insert(id) }
+    private func beginSWMMNodeGroupDrag(nodeIDs: Set<String>, size: CGSize) {
+        draggingNodeIDs = nodeIDs
+        draggingNodeID = nodeIDs.count == 1 ? nodeIDs.first : nil
+        dragStartScale = max(1e-9, baseTransform(size: size).s)
+        var starts: [String: Point2D] = [:]
+        for nid in nodeIDs {
+            if let pt = state.swmmModel.nodeCoordinate(nid) { starts[nid] = pt }
         }
+        dragStartNodeCoords = starts
+        var conduitVerts: [String: [Point2D]] = [:]
+        for c in state.swmmModel.conduits where !c.vertices.isEmpty {
+            if nodeIDs.contains(c.fromNode) && nodeIDs.contains(c.toNode) {
+                conduitVerts[c.id] = c.vertices
+            }
+        }
+        dragStartConduitVertices = conduitVerts
+        if !hasRecordedDragUndo {
+            state.swmmUndoStack.append(state.swmmModel)
+            if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
+            state.swmmRedoStack.removeAll()
+            hasRecordedDragUndo = true
+        }
+    }
+
+    private func applySWMMNodeGroupDrag(translation: CGSize) {
+        let dx = Double(translation.width) / dragStartScale
+        let dy = -Double(translation.height) / dragStartScale
+        for (nid, startPt) in dragStartNodeCoords {
+            state.swmmModel.setNodeCoordinate(id: nid, to: Point2D(x: startPt.x + dx, y: startPt.y + dy))
+        }
+        if !dragStartConduitVertices.isEmpty {
+            for i in state.swmmModel.conduits.indices {
+                if let origVerts = dragStartConduitVertices[state.swmmModel.conduits[i].id] {
+                    state.swmmModel.conduits[i].vertices = origVerts.map { Point2D(x: $0.x + dx, y: $0.y + dy) }
+                }
+            }
+        }
+        if state.model.defaults.autoLength {
+            for i in state.swmmModel.conduits.indices {
+                if draggingNodeIDs.contains(state.swmmModel.conduits[i].fromNode) || draggingNodeIDs.contains(state.swmmModel.conduits[i].toNode) {
+                    let pts = state.swmmModel.polyline(for: state.swmmModel.conduits[i].id)
+                    let len = swmmPolylineLength(pts)
+                    if len > 0.1 { state.swmmModel.conduits[i].length = (len * 100).rounded() / 100.0 }
+                }
+            }
+        }
+        state.isDirty = true
+    }
+
+    private func syncSWMMRegionSelectedLinks() {
+        let nodes = state.regionSelectedNodes
+        var links: Set<String> = []
         for c in state.swmmModel.conduits where nodes.contains(c.fromNode) && nodes.contains(c.toNode) { links.insert(c.id) }
         for p in state.swmmModel.pumps where nodes.contains(p.fromNode) && nodes.contains(p.toNode) { links.insert(p.id) }
         for o in state.swmmModel.orifices where nodes.contains(o.fromNode) && nodes.contains(o.toNode) { links.insert(o.id) }
         for w in state.swmmModel.weirs where nodes.contains(w.fromNode) && nodes.contains(w.toNode) { links.insert(w.id) }
-        state.regionSelectedNodes = nodes
         state.regionSelectedLinks = links
+    }
+
+    private func selectSWMMElementsInRect(_ rect: CGRect, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)? = nil) {
+        var nodes: Set<String> = []
+        for (id, pt) in state.swmmModel.nodeCoordinatesMap() {
+            let sp = geoProjector != nil ? geoProjector?(pt) : worldToScreen(pt, size: size)
+            if let sp, rect.contains(sp) { nodes.insert(id) }
+        }
+        state.regionSelectedNodes = nodes
+        syncSWMMRegionSelectedLinks()
         state.swmmSelection = nil
     }
 

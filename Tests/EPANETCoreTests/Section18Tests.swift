@@ -1142,8 +1142,15 @@ enum Section18Tests {
             check(epShowSim.succeeded, "N1: EPANET showcase 24-hr EPS + PDA + Chlorine simulation succeeded: \(epShowSim.errorMessage ?? "")")
             check(epShowSim.warnings.isEmpty, "N1: EPANET showcase converged with 0 warnings (got \(epShowSim.warnings.count): \(epShowSim.warnings.prefix(2).joined(separator: "; ")))")
             check(epShowSim.periodCount >= 24, "N1: EPANET showcase produced >= 24 EPS periods (got \(epShowSim.periodCount))")
-            let j9Qual = epShowSim.nodeValue(id: "J9", parameter: .quality, period: max(0, epShowSim.periodCount - 1), model: epShow) ?? 0
+            let lastShowPeriod = max(0, epShowSim.periodCount - 1)
+            let j9Qual = epShowSim.nodeValue(id: "J9", parameter: .quality, period: lastShowPeriod, model: epShow) ?? 0
             check(j9Qual > 0.05 && j9Qual < 1.25, "N1: EPANET showcase tracks chlorine residual at J9 (\(String(format: "%.3f", j9Qual)) mg/L)")
+            let pipeFrictionMax = epShow.pipes.compactMap { epShowSim.linkValue(id: $0.id, parameter: .frictionFactor, period: lastShowPeriod, model: epShow) }.max() ?? 0
+            let pipeReactMax = epShow.pipes.compactMap { epShowSim.linkValue(id: $0.id, parameter: .reactionRate, period: lastShowPeriod, model: epShow).map(abs) }.max() ?? 0
+            let pipeQualMax = epShow.pipes.compactMap { epShowSim.linkValue(id: $0.id, parameter: .quality, period: lastShowPeriod, model: epShow) }.max() ?? 0
+            check(pipeFrictionMax > 0.005, "N1: EPANET showcase extracts non-zero pipe friction factor from .out (max=\(String(format: "%.3f", pipeFrictionMax)))")
+            check(pipeReactMax > 1e-4, "N1: EPANET showcase extracts non-zero chlorine reaction rate from .out (max=\(String(format: "%.3f", pipeReactMax)) mg/L/d)")
+            check(pipeQualMax > 0.05, "N1: EPANET showcase extracts non-zero link quality (max=\(String(format: "%.3f", pipeQualMax)) mg/L)")
             check(!epShowSim.energySummaries.isEmpty, "N1: EPANET showcase computes pump energy report (\(epShowSim.energySummaries.count) pump(s))")
         } catch {
             check(false, "N1: EPANET showcase parse failed: \(error)")
