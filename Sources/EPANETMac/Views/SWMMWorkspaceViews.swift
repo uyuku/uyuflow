@@ -438,6 +438,8 @@ struct SWMMCanvasView: View {
         let width: CGFloat
         let isSelected: Bool
         let isTraced: Bool
+        let isInfeasible: Bool
+        let isDirectionConflict: Bool
     }
 
     private struct GeoSWMMSubcatchmentItem: Identifiable {
@@ -455,6 +457,8 @@ struct SWMMCanvasView: View {
         let color: Color
         let isSelected: Bool
         let isTraced: Bool
+        let isGroundFitReview: Bool
+        let isBasin: Bool
         let labelText: String?
     }
 
@@ -484,12 +488,19 @@ struct SWMMCanvasView: View {
         var links: [GeoSWMMLinkItem] = []
         let lw = CGFloat(opts.linkWidth) + 1.2
         let infeasibleIDs = state.infeasibleSWMMConduitIDs
+        let dirConflictIDs = state.directionConflictSWMMConduitIDs
+        let fitReviewNodeIDs = state.groundFitReviewSWMMNodeIDs
+        let basinNodeIDs = state.rawTerrainBasinSWMMNodeIDs
         for c in m.conduits {
             guard let c1 = clNodes[c.fromNode], let c2 = clNodes[c.toNode] else { continue }
             let isInfeasible = infeasibleIDs.contains(c.id)
+            let isDirConflict = !isInfeasible && dirConflictIDs.contains(c.id)
             let col: Color = {
                 if isInfeasible {
                     return Color(red: 1.0, green: 0.10, blue: 0.45)
+                }
+                if isDirConflict {
+                    return Color(red: 1.0, green: 0.62, blue: 0.0)
                 }
                 if let res, res.succeeded, let v = res.linkValue(id: c.id, parameter: state.swmmLinkParam, period: period) {
                     let rgb = RGBColor.colorForValue(state.swmmLinkParam == .flow ? abs(v) : v, min: lRange.min, max: lRange.max)
@@ -501,22 +512,24 @@ struct SWMMCanvasView: View {
                 id: "c_\(c.id)",
                 coordinates: [c1] + c.vertices.compactMap(toCL) + [c2],
                 color: col,
-                width: isInfeasible ? lw + 2.5 : lw,
+                width: isInfeasible ? lw + 2.5 : (isDirConflict ? lw + 1.5 : lw),
                 isSelected: sel == SWMMSelection(kind: .conduit, id: c.id) || regLinks.contains(c.id),
-                isTraced: trace?.linkIDs.contains(c.id) ?? false
+                isTraced: trace?.linkIDs.contains(c.id) ?? false,
+                isInfeasible: isInfeasible,
+                isDirectionConflict: isDirConflict
             ))
         }
         for p in m.pumps {
             guard let c1 = clNodes[p.fromNode], let c2 = clNodes[p.toNode] else { continue }
-            links.append(GeoSWMMLinkItem(id: "p_\(p.id)", coordinates: [c1, c2], color: .orange, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .pump, id: p.id) || regLinks.contains(p.id), isTraced: trace?.linkIDs.contains(p.id) ?? false))
+            links.append(GeoSWMMLinkItem(id: "p_\(p.id)", coordinates: [c1, c2], color: .orange, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .pump, id: p.id) || regLinks.contains(p.id), isTraced: trace?.linkIDs.contains(p.id) ?? false, isInfeasible: false, isDirectionConflict: false))
         }
         for o in m.orifices {
             guard let c1 = clNodes[o.fromNode], let c2 = clNodes[o.toNode] else { continue }
-            links.append(GeoSWMMLinkItem(id: "o_\(o.id)", coordinates: [c1, c2], color: .purple, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .orifice, id: o.id) || regLinks.contains(o.id), isTraced: trace?.linkIDs.contains(o.id) ?? false))
+            links.append(GeoSWMMLinkItem(id: "o_\(o.id)", coordinates: [c1, c2], color: .purple, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .orifice, id: o.id) || regLinks.contains(o.id), isTraced: trace?.linkIDs.contains(o.id) ?? false, isInfeasible: false, isDirectionConflict: false))
         }
         for w in m.weirs {
             guard let c1 = clNodes[w.fromNode], let c2 = clNodes[w.toNode] else { continue }
-            links.append(GeoSWMMLinkItem(id: "w_\(w.id)", coordinates: [c1, c2], color: .pink, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .weir, id: w.id) || regLinks.contains(w.id), isTraced: trace?.linkIDs.contains(w.id) ?? false))
+            links.append(GeoSWMMLinkItem(id: "w_\(w.id)", coordinates: [c1, c2], color: .pink, width: lw + 0.5, isSelected: sel == SWMMSelection(kind: .weir, id: w.id) || regLinks.contains(w.id), isTraced: trace?.linkIDs.contains(w.id) ?? false, isInfeasible: false, isDirectionConflict: false))
         }
 
         var nodes: [GeoSWMMNodeItem] = []
@@ -529,15 +542,15 @@ struct SWMMCanvasView: View {
                 }
                 return .teal
             }()
-            nodes.append(GeoSWMMNodeItem(id: j.id, kind: .junction, coordinate: c, color: col, isSelected: sel == SWMMSelection(kind: .junction, id: j.id) || regNodes.contains(j.id), isTraced: trace?.nodeIDs.contains(j.id) ?? false, labelText: opts.showNodeIDs ? j.id : nil))
+            nodes.append(GeoSWMMNodeItem(id: j.id, kind: .junction, coordinate: c, color: col, isSelected: sel == SWMMSelection(kind: .junction, id: j.id) || regNodes.contains(j.id), isTraced: trace?.nodeIDs.contains(j.id) ?? false, isGroundFitReview: fitReviewNodeIDs.contains(j.id), isBasin: basinNodeIDs.contains(j.id), labelText: opts.showNodeIDs ? j.id : nil))
         }
         for st in m.storages {
             guard let c = clNodes[st.id] else { continue }
-            nodes.append(GeoSWMMNodeItem(id: st.id, kind: .storage, coordinate: c, color: .indigo, isSelected: sel == SWMMSelection(kind: .storage, id: st.id) || regNodes.contains(st.id), isTraced: trace?.nodeIDs.contains(st.id) ?? false, labelText: opts.showNodeIDs ? st.id : nil))
+            nodes.append(GeoSWMMNodeItem(id: st.id, kind: .storage, coordinate: c, color: .indigo, isSelected: sel == SWMMSelection(kind: .storage, id: st.id) || regNodes.contains(st.id), isTraced: trace?.nodeIDs.contains(st.id) ?? false, isGroundFitReview: fitReviewNodeIDs.contains(st.id), isBasin: basinNodeIDs.contains(st.id), labelText: opts.showNodeIDs ? st.id : nil))
         }
         for o in m.outfalls {
             guard let c = clNodes[o.id] else { continue }
-            nodes.append(GeoSWMMNodeItem(id: o.id, kind: .outfall, coordinate: c, color: .orange, isSelected: sel == SWMMSelection(kind: .outfall, id: o.id) || regNodes.contains(o.id), isTraced: trace?.nodeIDs.contains(o.id) ?? false, labelText: opts.showNodeIDs ? o.id : nil))
+            nodes.append(GeoSWMMNodeItem(id: o.id, kind: .outfall, coordinate: c, color: .orange, isSelected: sel == SWMMSelection(kind: .outfall, id: o.id) || regNodes.contains(o.id), isTraced: trace?.nodeIDs.contains(o.id) ?? false, isGroundFitReview: fitReviewNodeIDs.contains(o.id), isBasin: false, labelText: opts.showNodeIDs ? o.id : nil))
         }
 
         var subcatchments: [GeoSWMMSubcatchmentItem] = []
@@ -612,13 +625,27 @@ struct SWMMCanvasView: View {
                             .stroke(l.isTraced ? Color.cyan.opacity(0.75) : Color.accentColor.opacity(0.6), lineWidth: l.width + 6)
                     }
                     ForEach(renderData.links) { l in
-                        MapPolyline(coordinates: l.coordinates)
-                            .stroke(l.color, style: StrokeStyle(lineWidth: l.width, lineCap: .round, lineJoin: .round))
+                        if l.isInfeasible {
+                            MapPolyline(coordinates: l.coordinates)
+                                .stroke(l.color, style: StrokeStyle(lineWidth: l.width, lineCap: .round, dash: [8, 5]))
+                        } else if l.isDirectionConflict {
+                            MapPolyline(coordinates: l.coordinates)
+                                .stroke(l.color, style: StrokeStyle(lineWidth: l.width, lineCap: .round, dash: [4, 4]))
+                        } else {
+                            MapPolyline(coordinates: l.coordinates)
+                                .stroke(l.color, style: StrokeStyle(lineWidth: l.width, lineCap: .round, lineJoin: .round))
+                        }
                     }
                     ForEach(renderData.nodes) { n in
                         Annotation("", coordinate: n.coordinate, anchor: .center) {
                             VStack(spacing: 1) {
                                 ZStack {
+                                    if n.isBasin {
+                                        Circle().stroke(Color.purple, lineWidth: 2.4).frame(width: nodeD + 13, height: nodeD + 13)
+                                    }
+                                    if n.isGroundFitReview {
+                                        Circle().stroke(Color.yellow, lineWidth: 2.2).frame(width: nodeD + 9, height: nodeD + 9)
+                                    }
                                     if n.isTraced {
                                         Circle().stroke(Color.cyan, lineWidth: 2.5).frame(width: nodeD + 10, height: nodeD + 10)
                                     }
@@ -864,6 +891,9 @@ struct SWMMCanvasView: View {
 
             // 1. Conduits
             let infeasibleIDs = state.infeasibleSWMMConduitIDs
+            let dirConflictIDs = state.directionConflictSWMMConduitIDs
+            let fitReviewNodeIDs = state.groundFitReviewSWMMNodeIDs
+            let basinNodeIDs = state.rawTerrainBasinSWMMNodeIDs
             for c in m.conduits {
                 guard let p1 = pt(c.fromNode), let p2 = pt(c.toNode) else { continue }
                 let verts: [CGPoint] = isGeo
@@ -872,12 +902,16 @@ struct SWMMCanvasView: View {
                 let allPts = [p1] + verts + [p2]
                 let isSel = (sel == SWMMSelection(kind: .conduit, id: c.id)) || regLinks.contains(c.id)
                 let isInfeasible = infeasibleIDs.contains(c.id)
+                let isDirConflict = !isInfeasible && dirConflictIDs.contains(c.id)
                 var path = Path()
                 path.move(to: allPts[0])
                 for p in allPts.dropFirst() { path.addLine(to: p) }
                 let col: Color = {
                     if isInfeasible {
                         return Color(red: 1.0, green: 0.10, blue: 0.45)
+                    }
+                    if isDirConflict {
+                        return Color(red: 1.0, green: 0.62, blue: 0.0)
                     }
                     if let res, res.succeeded, let v = res.linkValue(id: c.id, parameter: state.swmmLinkParam, period: period) {
                         let rgb = RGBColor.colorForValue(state.swmmLinkParam == .flow ? abs(v) : v, min: lRange.min, max: lRange.max)
@@ -891,6 +925,9 @@ struct SWMMCanvasView: View {
                 if isInfeasible {
                     ctx.stroke(path, with: .color(Color(red: 1.0, green: 0.10, blue: 0.45).opacity(0.35)), lineWidth: lw + 7)
                     ctx.stroke(path, with: .color(col), style: StrokeStyle(lineWidth: lw + 2.0, lineCap: .round, dash: [8, 5]))
+                } else if isDirConflict {
+                    ctx.stroke(path, with: .color(Color(red: 1.0, green: 0.62, blue: 0.0).opacity(0.30)), lineWidth: lw + 5)
+                    ctx.stroke(path, with: .color(col), style: StrokeStyle(lineWidth: lw + 1.4, lineCap: .round, dash: [4, 4]))
                 } else {
                     if isSel {
                         ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: lw + 6)
@@ -992,6 +1029,14 @@ struct SWMMCanvasView: View {
                     return .teal
                 }()
                 let circle = Path(ellipseIn: CGRect(x: sp.x - nodeR, y: sp.y - nodeR, width: nodeR * 2, height: nodeR * 2))
+                if basinNodeIDs.contains(j.id) {
+                    let br = nodeR + 7
+                    ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - br, y: sp.y - br, width: br * 2, height: br * 2)), with: .color(.purple), lineWidth: 2.2)
+                }
+                if fitReviewNodeIDs.contains(j.id) {
+                    let fr = nodeR + 5
+                    ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - fr, y: sp.y - fr, width: fr * 2, height: fr * 2)), with: .color(.yellow), lineWidth: 2.2)
+                }
                 if let trace, trace.nodeIDs.contains(j.id) {
                     let tr = nodeR + 5
                     ctx.stroke(Path(ellipseIn: CGRect(x: sp.x - tr, y: sp.y - tr, width: tr * 2, height: tr * 2)), with: .color(.cyan), lineWidth: 2.5)

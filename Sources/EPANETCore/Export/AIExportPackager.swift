@@ -25,6 +25,17 @@ public struct AIExportOptions: Sendable {
     }
 }
 
+public enum AIExportError: Error, LocalizedError, Sendable {
+    case designLogConsistencyMismatch(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .designLogConsistencyMismatch(let detail):
+            return "AI Export consistency check failed: \(detail)"
+        }
+    }
+}
+
 public struct AIExportBundle: Sendable {
     public let zipData: Data
     public let promptMarkdown: String
@@ -134,13 +145,16 @@ public struct AIExportPackager: Sendable {
             entries.append(("02_SIMULATION_REPORT.md", Data(simDoc.utf8)))
         }
 
+        let csv = formatSWMMElementsCSV(model: model, results: results, period: period)
         if options.includeElementsCSV {
-            let csv = formatSWMMElementsCSV(model: model, results: results, period: period)
             entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
         }
 
         let boq = formatSWMMStandardsAndBOQ(model: model, criteria: criteria, cost: cost, timestamp: exportTimestamp)
         entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
+
+        // T4: Export consistency check — fail the export if upsizeLog/downsizeLog disagrees with final model, CSV, or BOQ.
+        try validateSWMMDesignLogConsistency(compliance: compliance, model: model, results: results, csv: csv, boq: boq)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -340,10 +354,15 @@ public struct AIExportPackager: Sendable {
         out += String(format: "- **Total Length**: %.1f m across %d conduits and %d manholes\n", compliance.totalLengthMeters, compliance.conduitCount, compliance.manholeCount)
         out += String(format: "- **Max Manhole Depth**: %.2f m\n", compliance.maxManholeDepthMeters)
         out += "- **Whole-Meter Elevation Resolution**: \(compliance.isWholeMeterElevationResolution ? "YES (slope design below DEM resolution)" : "No (sub-meter precision)")\n"
-        out += String(format: "- **Uphill Conduits (downstream ground > upstream + 0.5 m)**: %d (%.1f m) %@\n", compliance.uphillConduitIDs.count, compliance.uphillLengthMeters, Self.formatIDList(compliance.uphillConduitIDs))
+        out += String(format: "- **Uphill Conduits by Design Ground (downstream > upstream + 0.5 m)**: %d (%.1f m) %@\n", compliance.uphillByDesignGroundConduitIDs.count, compliance.uphillLengthMeters, Self.formatIDList(compliance.uphillByDesignGroundConduitIDs))
+        out += String(format: "- **Flow Climbing Against Raw Ground (downstream GroundRaw > upstream + 0.5 m)**: %d (%.1f m across %d path(s)) %@\n", compliance.rawGroundClimbingConduitIDs.count, compliance.rawGroundClimbingLengthMeters, compliance.rawGroundClimbPaths.count, Self.formatIDList(compliance.rawGroundClimbingConduitIDs))
+        out += "- **Raw Terrain Basin Nodes**: \(compliance.rawTerrainBasins.count) \(Self.formatIDList(compliance.rawTerrainBasins.map(\.nodeID)))\n"
+        out += "- **Ground-Fit Deviations Requiring Review**: \(compliance.groundFitReviewRequiredCount) \(Self.formatIDList(compliance.groundFitReviewRequiredNodeIDs))\n"
+        out += "- **Pipe Invert Above Raw Terrain**: \(compliance.pipeAboveRawTerrainCount) \(Self.formatIDList(compliance.pipeAboveRawTerrainNodeIDs))\n"
         out += "- **Terrain-Data Suspects (|ground jump| > 3.0 m)**: \(compliance.terrainJumpConduitIDs.count) \(Self.formatIDList(compliance.terrainJumpConduitIDs))\n"
         out += "- **Manholes > Depth Cap**: \(compliance.deepManholeIDs.count) \(Self.formatIDList(compliance.deepManholeIDs))\n"
         out += "- **Shallow Cover Manholes**: \(compliance.shallowCoverManholeIDs.count) \(Self.formatIDList(compliance.shallowCoverManholeIDs))\n"
+        out += "- **Shallow Pipe Crown Cover Conduits**: \(compliance.shallowPipeCoverConduitIDs.count) \(Self.formatIDList(compliance.shallowPipeCoverConduitIDs))\n"
         out += "- **Low Velocity Conduits**: \(compliance.lowVelocityConduitIDs.count) \(Self.formatIDList(compliance.lowVelocityConduitIDs))\n"
         out += "- **High Velocity Conduits**: \(compliance.highVelocityConduitIDs.count) \(Self.formatIDList(compliance.highVelocityConduitIDs))\n"
         out += "- **High Fullness (d/D) Conduits**: \(compliance.highFullnessConduitIDs.count) \(Self.formatIDList(compliance.highFullnessConduitIDs))\n"
@@ -604,21 +623,82 @@ public struct AIExportPackager: Sendable {
         return out
     }
 
+    /// T4: Export consistency check comparing upsizeLog/downsizeLog against the final model, CSV, and BOQ.
+    private func validateSWMMDesignLogConsistency(
+        compliance: SWMMComplianceReport,
+        model: SWMMModel,
+        results: SWMMSimulationResults?,
+        csv: String,
+        boq: String
+    ) throws {
+        let allEntries = compliance.upsizeLog + compliance.downsizeLog
+        guard !allEntries.isEmpty else { return }
+
+        let isSI = model.options.flowUnits.isSI
+        let conduitMap = Dictionary(uniqueKeysWithValues: model.conduits.map { ($0.id, $0) })
+
+        // Parse CSV conduit diameters for cross-check
+        var csvDiamByID: [String: Double] = [:]
+        for line in csv.components(separatedBy: .newlines).dropFirst() {
+            let cols = line.split(separator: ",", omittingEmptySubsequences: false)
+            if cols.count > 12, cols[0] == "Conduit", let d = Double(cols[12]) {
+                csvDiamByID[String(cols[1])] = d
+            }
+        }
+
+        for entry in allEntries {
+            guard let c = conduitMap[entry.conduitID] else {
+                throw AIExportError.designLogConsistencyMismatch("Logged conduit \(entry.conduitID) does not exist in final model.")
+            }
+            if abs(c.geom1 - entry.newDiameter) > 1e-3 {
+                throw AIExportError.designLogConsistencyMismatch(
+                    String(format: "Conduit %@ logged diameter %.3f != final model diameter %.3f.", entry.conduitID, entry.newDiameter, c.geom1)
+                )
+            }
+            if let csvD = csvDiamByID[entry.conduitID], abs(csvD - entry.newDiameter) > 1e-3 {
+                throw AIExportError.designLogConsistencyMismatch(
+                    String(format: "Conduit %@ logged diameter %.3f != CSV diameter %.3f.", entry.conduitID, entry.newDiameter, csvD)
+                )
+            }
+            let mm = Int((entry.newDiameter * (isSI ? 1000.0 : 304.8)).rounded())
+            if !boq.contains("Ø\(mm) mm") {
+                throw AIExportError.designLogConsistencyMismatch("Conduit \(entry.conduitID) logged diameter Ø\(mm) mm missing from BOQ.")
+            }
+            if let sim = results, sim.succeeded, sim.periodCount > 0 {
+                var peakQ = 0.0
+                for p in 0..<sim.periodCount {
+                    if let q = sim.linkValue(id: entry.conduitID, parameter: .flow, period: p) {
+                        peakQ = max(peakQ, abs(q))
+                    }
+                }
+                if abs(peakQ - entry.flow) > max(0.1, peakQ * 0.05) {
+                    throw AIExportError.designLogConsistencyMismatch(
+                        String(format: "Conduit %@ logged flow %.2f != final simulation peak flow %.2f.", entry.conduitID, entry.flow, peakQ)
+                    )
+                }
+            }
+        }
+    }
+
     private func formatSWMMDesignLogMarkdown(compliance: SWMMComplianceReport, model: SWMMModel) -> String {
         let isSI = model.options.flowUnits.isSI
         let lenUnit = isSI ? "m" : "ft"
         let flowUnit = model.options.flowUnits.flowLabel
+        let maxSilentDesc: String = compliance.maxSilentGroundFitDeviation.map { String(format: "%.2f %@", $0, lenUnit) } ?? "Not set (all deviations require review)"
+        let allMinSlopeSatisfied = compliance.infeasibleReaches.isEmpty && compliance.adverseSlopeConduitIDs.isEmpty && compliance.flatSlopeConduitIDs.isEmpty
+
         var out = "# SWMM Auto-Design Log\n\n"
         out += "- **Elevation Source**: \(compliance.elevationSource) (resolution: \(compliance.elevationResolutionMeters > 0 ? String(format: "%.0f m", compliance.elevationResolutionMeters) : "unknown"))\n"
-        out += "- **Upsized Conduits Logged**: \(compliance.upsizeLog.count)\n"
-        out += "- **Infeasible Reaches**: \(compliance.infeasibleReaches.count)\n"
-        out += "- **Ground Profile Fit Deviations**: \(compliance.groundFitDeviations.count)\n\n"
+        out += "- **Upsized Conduits Logged**: \(compliance.upsizeLog.count) | **Downsized Conduits Logged**: \(compliance.downsizeLog.count)\n"
+        out += "- **Infeasible Reaches**: \(compliance.infeasibleReaches.count) | **All Reaches Satisfied Minimum Slope**: \(allMinSlopeSatisfied ? "YES" : "NO")\n"
+        out += "- **Ground Profile Fit Deviations**: \(compliance.groundFitDeviations.count) (Review Required: \(compliance.groundFitReviewRequiredCount), Pipe Above Raw Terrain: \(compliance.pipeAboveRawTerrainCount), Max Silent Deviation: \(maxSilentDesc))\n"
+        out += String(format: "- **Uphill Length**: Design Ground %.1f m (%d conduit(s)) | Raw Ground %.1f m (%d conduit(s), %d path(s)) | Basins: %d\n\n", compliance.uphillLengthMeters, compliance.uphillByDesignGroundConduitIDs.count, compliance.rawGroundClimbingLengthMeters, compliance.rawGroundClimbingConduitIDs.count, compliance.rawGroundClimbPaths.count, compliance.rawTerrainBasins.count)
 
-        out += "## 1. Conduit Upsize Log\n"
+        out += "## 1. Conduit Upsize Log (Final Model)\n"
         if compliance.upsizeLog.isEmpty {
-            out += "No conduits were upsized.\n\n"
+            out += "No conduits were upsized in the final model.\n\n"
         } else {
-            out += "| Conduit | Old D (\(lenUnit)) | New D (\(lenUnit)) | Flow (\(flowUnit)) | Slope (%) | d/D Before | d/D After | Rule |\n"
+            out += "| Conduit | Old D (\(lenUnit)) | New D (\(lenUnit)) | Peak Flow (\(flowUnit)) | Slope (%) | d/D Before | d/D After | Rule |\n"
             out += "|---|---|---|---|---|---|---|---|\n"
             for e in compliance.upsizeLog {
                 out += String(format: "| %@ | %.3f | %.3f | %.2f | %.3f | %.2f | %.2f | %@ |\n", e.conduitID, e.oldDiameter, e.newDiameter, e.flow, e.slope * 100.0, e.fullnessBefore, e.fullnessAfter, e.rule)
@@ -626,9 +706,25 @@ public struct AIExportPackager: Sendable {
             out += "\n"
         }
 
-        out += "## 2. Infeasible Reaches (Depth Cap Exceeded)\n"
+        out += "## 2. Conduit Downsize Log (Final Model)\n"
+        if compliance.downsizeLog.isEmpty {
+            out += "No conduits were downsized in the final model.\n\n"
+        } else {
+            out += "| Conduit | Old D (\(lenUnit)) | New D (\(lenUnit)) | Peak Flow (\(flowUnit)) | Slope (%) | d/D Before | d/D After | Rule |\n"
+            out += "|---|---|---|---|---|---|---|---|\n"
+            for e in compliance.downsizeLog {
+                out += String(format: "| %@ | %.3f | %.3f | %.2f | %.3f | %.2f | %.2f | %@ |\n", e.conduitID, e.oldDiameter, e.newDiameter, e.flow, e.slope * 100.0, e.fullnessBefore, e.fullnessAfter, e.rule)
+            }
+            out += "\n"
+        }
+
+        out += "## 3. Infeasible Reaches (Depth Cap Exceeded)\n"
         if compliance.infeasibleReaches.isEmpty {
-            out += "None — all reaches satisfied minimum slope within the manhole depth cap.\n\n"
+            if allMinSlopeSatisfied {
+                out += "None — all reaches satisfied minimum slope within the manhole depth cap.\n\n"
+            } else {
+                out += "No depth-cap infeasible reaches logged, but \(compliance.adverseSlopeConduitIDs.count) adverse and \(compliance.flatSlopeConduitIDs.count) flat (< min slope) conduit(s) remain — minimum slope is NOT satisfied across all reaches.\n\n"
+            }
         } else {
             let totalLen = compliance.infeasibleReaches.reduce(0.0) { $0 + $1.length }
             out += String(format: "Total affected length: %.1f %@ across %d reach(es).\n\n", totalLen, lenUnit, compliance.infeasibleReaches.count)
@@ -640,14 +736,36 @@ public struct AIExportPackager: Sendable {
             out += "\n"
         }
 
-        out += "## 3. Ground Profile Fit Deviations\n"
+        out += "## 4. Ground Profile Fit Deviations\n"
         if compliance.groundFitDeviations.isEmpty {
-            out += "Raw ground profile was already monotone along all flow paths.\n"
+            out += "Raw ground profile was already monotone along all flow paths.\n\n"
         } else {
-            out += "| Node | GroundRaw (\(lenUnit)) | GroundDesign (\(lenUnit)) | Delta (\(lenUnit)) | Terrain-Jump Suspect (>3 m) |\n"
-            out += "|---|---|---|---|---|\n"
+            out += "| Node | GroundRaw (\(lenUnit)) | GroundDesign (\(lenUnit)) | Delta (\(lenUnit)) | Invert - GroundRaw (\(lenUnit)) | Pipe Above Raw Terrain | Review Required | Terrain-Jump Suspect (>3 m) |\n"
+            out += "|---|---|---|---|---|---|---|---|\n"
             for d in compliance.groundFitDeviations {
-                out += String(format: "| %@ | %.2f | %.2f | %+.2f | %@ |\n", d.nodeID, d.groundRaw, d.groundDesign, d.delta, d.isTerrainJumpSuspect ? "YES" : "No")
+                out += String(format: "| %@ | %.2f | %.2f | %+.2f | %+.2f | %@ | %@ | %@ |\n", d.nodeID, d.groundRaw, d.groundDesign, d.delta, d.invertMinusGroundRaw, d.pipeAboveRawTerrain ? "YES (pipe above raw terrain)" : "No", d.reviewRequired ? "review required" : "No", d.isTerrainJumpSuspect ? "YES" : "No")
+            }
+            out += "\n"
+        }
+
+        out += "## 5. Raw-Ground Climbing Paths & Local Terrain Basins\n"
+        if compliance.rawGroundClimbPaths.isEmpty {
+            out += "No conduits climb against raw ground (> 0.5 m).\n\n"
+        } else {
+            out += "| Path | Start | End | Conduits | Climbing Length (m) | Total Raw Rise (m) |\n"
+            out += "|---|---|---|---|---|---|\n"
+            for p in compliance.rawGroundClimbPaths {
+                out += String(format: "| %@ | %@ | %@ | %@ | %.1f | %.2f |\n", p.pathID, p.startNode, p.endNode, p.conduitIDs.joined(separator: " -> "), p.climbingLength, p.totalRawRise)
+            }
+            out += "\n"
+        }
+        if compliance.rawTerrainBasins.isEmpty {
+            out += "No local raw-terrain basin nodes detected.\n"
+        } else {
+            out += "| Basin Node | GroundRaw (m) | Lowest Neighbor | Neighbor GroundRaw (m) | Depth Below Neighbor (m) | Engineer Options |\n"
+            out += "|---|---|---|---|---|---|\n"
+            for b in compliance.rawTerrainBasins {
+                out += String(format: "| %@ | %.2f | %@ | %.2f | %.2f | %@ |\n", b.nodeID, b.groundRaw, b.lowestNeighborID, b.lowestNeighborGroundRaw, b.depthBelowLowestNeighbor, b.options.joined(separator: "; "))
             }
         }
         return out

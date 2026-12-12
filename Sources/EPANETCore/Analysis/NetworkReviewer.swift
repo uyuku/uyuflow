@@ -509,10 +509,10 @@ public struct NetworkReviewer: Sendable {
                         ))
                     } else if slopePct > 15.0 {
                         issues.append(NetworkReviewIssue(
-                            severity: .info,
+                            severity: .warning,
                             category: .topology,
                             title: String(format: "Steep slope on conduit %@ (%.1f%%)", c.id, slopePct),
-                            detail: String(format: "Slope %.1f%% exceeds 15%%. Consider adding a drop manhole to prevent supercritical scouring velocities.", slopePct),
+                            detail: String(format: "Slope %.1f%% exceeds 15%%. Add a cover-safe drop manhole or step the reach to prevent supercritical scouring velocities.", slopePct),
                             linkIDs: [c.id]
                         ))
                     }
@@ -588,12 +588,48 @@ public struct NetworkReviewer: Sendable {
                 nodeIDs: compliance.depthCapClampedManholeIDs
             ))
         }
+        if !compliance.shallowPipeCoverConduitIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Shallow pipe crown cover conduits (\(compliance.shallowPipeCoverConduitIDs.count))",
+                detail: String(format: "Pipe crown cover (rim - invert - offset - diameter) is below %.2f m at inlet or outlet on: %@.", standard.criteria.minCoverDepthM, compliance.shallowPipeCoverConduitIDs.prefix(10).joined(separator: ", ")),
+                linkIDs: compliance.shallowPipeCoverConduitIDs
+            ))
+        }
+        if !compliance.rawGroundClimbingConduitIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .topology,
+                title: String(format: "Flow climbing against raw ground (%d conduit(s), %.1f m)", compliance.rawGroundClimbingConduitIDs.count, compliance.rawGroundClimbingLengthMeters),
+                detail: "Downstream raw ground exceeds upstream raw ground by > 0.5 m on: \(compliance.rawGroundClimbingConduitIDs.prefix(10).joined(separator: ", ")). Review flow direction or basin outlets.",
+                linkIDs: compliance.rawGroundClimbingConduitIDs
+            ))
+        }
+        if !compliance.rawTerrainBasins.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .topology,
+                title: "Local raw-terrain basin nodes (\(compliance.rawTerrainBasins.count))",
+                detail: "Non-outfall node(s) lower than all connected neighbors: \(compliance.rawTerrainBasins.map(\.nodeID).prefix(10).joined(separator: ", ")). Options: second outfall, lift station, new link toward outfall, or deep trench.",
+                nodeIDs: compliance.rawTerrainBasins.map(\.nodeID)
+            ))
+        }
+        if compliance.groundFitReviewRequiredCount > 0 {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .topology,
+                title: "Ground-fit deviations requiring review (\(compliance.groundFitReviewRequiredCount))",
+                detail: "Monotone ground fit adjusted GroundDesign from GroundRaw on: \(compliance.groundFitReviewRequiredNodeIDs.prefix(10).joined(separator: ", ")). Pipe above raw terrain: \(compliance.pipeAboveRawTerrainCount).",
+                nodeIDs: compliance.groundFitReviewRequiredNodeIDs
+            ))
+        }
         if !compliance.oversizedDiameterConduitIDs.isEmpty {
             issues.append(NetworkReviewIssue(
                 severity: .info,
                 category: .attribute,
                 title: "Oversized-for-flow conduits (\(compliance.oversizedDiameterConduitIDs.count))",
-                detail: "Conduit(s) above minimum standard diameter operate at very low fullness (d/D < 0.20): \(compliance.oversizedDiameterConduitIDs.prefix(10).joined(separator: ", ")).",
+                detail: "Conduit(s) above standard Dmin (\(Int(standard.criteria.minSewerMainMM)) mm; Auto-Map / working minimum Ø300 mm vs standard Dmin \(Int(standard.criteria.minSewerMainMM)) mm) operate at very low fullness (d/D < 0.20): \(compliance.oversizedDiameterConduitIDs.prefix(10).joined(separator: ", ")).",
                 linkIDs: compliance.oversizedDiameterConduitIDs
             ))
         }
@@ -750,6 +786,112 @@ public struct NetworkReviewer: Sendable {
         return issues.sorted { (rank[$0.severity] ?? 3) < (rank[$1.severity] ?? 3) }
     }
 
+    // MARK: - SWMM Raw-Terrain Orientation & Basin Analysis (T3)
+
+    /// Analyzes flow orientation against raw ground elevation (`groundRaw`) and detects local terrain basins
+    /// (non-outfall nodes strictly lower than all connected neighbors).
+    public static func analyzeRawTerrainOrientation(model: SWMMModel) -> (
+        climbingConduitIDs: [String],
+        climbingLengthMeters: Double,
+        climbPaths: [SWMMRawClimbPath],
+        basins: [SWMMRawTerrainBasin]
+    ) {
+        let isSI = model.options.flowUnits.isSI
+        let lenToM = isSI ? 1.0 : 0.3048
+        let outfallIDs = Set(model.outfalls.map(\.id))
+
+        var rawG: [String: Double] = [:]
+        for j in model.junctions { rawG[j.id] = j.effectiveGroundRaw * lenToM }
+        for o in model.outfalls { rawG[o.id] = o.effectiveGroundRaw * lenToM }
+        for s in model.storages { rawG[s.id] = s.effectiveGroundRaw * lenToM }
+
+        var climbingIDs: [String] = []
+        var climbingLenM = 0.0
+        var climbingSet: Set<String> = []
+        var climbingOutByNode: [String: [SWMMConduit]] = [:]
+        var climbingInCount: [String: Int] = [:]
+        var neighbors: [String: Set<String>] = [:]
+
+        for c in model.conduits {
+            neighbors[c.fromNode, default: []].insert(c.toNode)
+            neighbors[c.toNode, default: []].insert(c.fromNode)
+            if let g1 = rawG[c.fromNode], let g2 = rawG[c.toNode], g2 > g1 + 0.5 {
+                let lm = c.length * lenToM
+                climbingIDs.append(c.id)
+                climbingSet.insert(c.id)
+                climbingLenM += lm
+                climbingOutByNode[c.fromNode, default: []].append(c)
+                climbingInCount[c.toNode, default: 0] += 1
+            }
+        }
+
+        // Group contiguous climbing conduits into oriented climbing paths
+        var visitedConduits: Set<String> = []
+        var climbPaths: [SWMMRawClimbPath] = []
+        var pathCounter = 0
+
+        func tracePath(startConduit: SWMMConduit) {
+            var ids: [String] = []
+            var totalLen = 0.0
+            var totalRise = 0.0
+            let startNode = startConduit.fromNode
+            var cur: SWMMConduit? = startConduit
+            var endNode = startConduit.toNode
+            while let c = cur, !visitedConduits.contains(c.id) {
+                visitedConduits.insert(c.id)
+                ids.append(c.id)
+                totalLen += c.length * lenToM
+                if let g1 = rawG[c.fromNode], let g2 = rawG[c.toNode] {
+                    totalRise += max(0.0, g2 - g1)
+                }
+                endNode = c.toNode
+                cur = (climbingOutByNode[c.toNode] ?? []).first(where: { !visitedConduits.contains($0.id) })
+            }
+            guard !ids.isEmpty else { return }
+            pathCounter += 1
+            climbPaths.append(SWMMRawClimbPath(
+                pathID: "CLIMB-\(pathCounter)",
+                conduitIDs: ids,
+                startNode: startNode,
+                endNode: endNode,
+                climbingLength: (totalLen * 10.0).rounded() / 10.0,
+                totalRawRise: (totalRise * 100.0).rounded() / 100.0
+            ))
+        }
+
+        for c in model.conduits where climbingSet.contains(c.id) && (climbingInCount[c.fromNode] ?? 0) == 0 {
+            if !visitedConduits.contains(c.id) { tracePath(startConduit: c) }
+        }
+        for c in model.conduits where climbingSet.contains(c.id) && !visitedConduits.contains(c.id) {
+            tracePath(startConduit: c)
+        }
+
+        // Basin detection: non-outfall nodes whose raw ground is strictly lower than ALL connected neighbors
+        var basins: [SWMMRawTerrainBasin] = []
+        for nid in model.allNodeIDs where !outfallIDs.contains(nid) {
+            guard let g = rawG[nid], let nbrs = neighbors[nid], !nbrs.isEmpty else { continue }
+            var lowestNbrID: String? = nil
+            var lowestNbrG = Double.infinity
+            for nb in nbrs {
+                if let ng = rawG[nb], ng < lowestNbrG {
+                    lowestNbrG = ng
+                    lowestNbrID = nb
+                }
+            }
+            if let lID = lowestNbrID, g < lowestNbrG - 1e-3 {
+                basins.append(SWMMRawTerrainBasin(
+                    nodeID: nid,
+                    groundRaw: (g * 100.0).rounded() / 100.0,
+                    lowestNeighborID: lID,
+                    lowestNeighborGroundRaw: (lowestNbrG * 100.0).rounded() / 100.0,
+                    depthBelowLowestNeighbor: ((lowestNbrG - g) * 100.0).rounded() / 100.0
+                ))
+            }
+        }
+
+        return (climbingIDs, (climbingLenM * 10.0).rounded() / 10.0, climbPaths, basins)
+    }
+
     // MARK: - SWMM Standard Compliance & Terrain QA Engine
 
     /// Comprehensive post-simulation & terrain compliance audit for SWMM 5.2.4 networks.
@@ -808,6 +950,7 @@ public struct NetworkReviewer: Sendable {
         var highVelocityIDs: [String] = []
         var highFullnessIDs: [String] = []
         var shallowCoverIDs: [String] = []
+        var shallowPipeCoverIDs: [String] = []
         var deepManholeIDs: [String] = []
         var depthCapClampedIDs: [String] = []
         var undersizedDiamIDs: [String] = []
@@ -887,6 +1030,14 @@ public struct NetworkReviewer: Sendable {
                     flatSlopeIDs.append(c.id)
                 } else if slope > max(maxS, 0.15) {
                     steepSlopeIDs.append(c.id)
+                }
+                // T6: Pipe crown cover check at both inlet and outlet ends
+                if let r1 = rimMap[c.fromNode], let r2 = rimMap[c.toNode] {
+                    let inCover = r1 - (inZ + diamM)
+                    let outCover = r2 - (outZ + diamM)
+                    if min(inCover, outCover) < criteria.minCoverDepthM - 0.05 {
+                        shallowPipeCoverIDs.append(c.id)
+                    }
                 }
             }
 
@@ -1001,6 +1152,11 @@ public struct NetworkReviewer: Sendable {
             }
         }
 
+        let rawTerrain = Self.analyzeRawTerrainOrientation(model: model)
+        let fitDevs = designResult?.groundFitDeviations ?? []
+        let reviewNodes = fitDevs.filter(\.reviewRequired).map(\.nodeID)
+        let aboveRawNodes = fitDevs.filter(\.pipeAboveRawTerrain).map(\.nodeID)
+
         return SWMMComplianceReport(
             standard: standard.rawValue,
             conduitCount: model.conduits.count,
@@ -1012,12 +1168,17 @@ public struct NetworkReviewer: Sendable {
             uphillByDesignGroundConduitIDs: uphillByDesignGround,
             subSegmentGroundNoiseConduitIDs: subSegmentGroundNoise,
             uphillLengthMeters: (uphillLengthM * 10).rounded() / 10.0,
+            rawGroundClimbingConduitIDs: rawTerrain.climbingConduitIDs,
+            rawGroundClimbingLengthMeters: rawTerrain.climbingLengthMeters,
+            rawGroundClimbPaths: rawTerrain.climbPaths,
+            rawTerrainBasins: rawTerrain.basins,
             terrainJumpConduitIDs: terrainJumpConduits,
             lowVelocityConduitIDs: lowVelocityIDs,
             lowVelocityFindings: lowVelocityFindings,
             highVelocityConduitIDs: highVelocityIDs,
             highFullnessConduitIDs: highFullnessIDs,
             shallowCoverManholeIDs: shallowCoverIDs,
+            shallowPipeCoverConduitIDs: shallowPipeCoverIDs,
             deepManholeIDs: deepManholeIDs,
             depthCapClampedManholeIDs: depthCapClampedIDs,
             undersizedDiameterConduitIDs: undersizedDiamIDs,
@@ -1037,7 +1198,13 @@ public struct NetworkReviewer: Sendable {
             belowElevationResolutionWarning: hasBelowResConduit,
             infeasibleReaches: designResult?.infeasibleReaches ?? [],
             upsizeLog: designResult?.upsizeLog ?? [],
-            groundFitDeviations: designResult?.groundFitDeviations ?? []
+            downsizeLog: designResult?.downsizeLog ?? [],
+            groundFitDeviations: fitDevs,
+            maxSilentGroundFitDeviation: designResult?.maxSilentGroundFitDeviation,
+            groundFitReviewRequiredCount: reviewNodes.count,
+            groundFitReviewRequiredNodeIDs: reviewNodes,
+            pipeAboveRawTerrainCount: aboveRawNodes.count,
+            pipeAboveRawTerrainNodeIDs: aboveRawNodes
         )
     }
 }
@@ -1065,12 +1232,17 @@ public struct SWMMComplianceReport: Codable, Sendable {
     public let uphillByDesignGroundConduitIDs: [String]
     public let subSegmentGroundNoiseConduitIDs: [String]
     public let uphillLengthMeters: Double
+    public let rawGroundClimbingConduitIDs: [String]
+    public let rawGroundClimbingLengthMeters: Double
+    public let rawGroundClimbPaths: [SWMMRawClimbPath]
+    public let rawTerrainBasins: [SWMMRawTerrainBasin]
     public let terrainJumpConduitIDs: [String]
     public let lowVelocityConduitIDs: [String]
     public let lowVelocityFindings: [SWMMLowVelocityFinding]
     public let highVelocityConduitIDs: [String]
     public let highFullnessConduitIDs: [String]
     public let shallowCoverManholeIDs: [String]
+    public let shallowPipeCoverConduitIDs: [String]
     public let deepManholeIDs: [String]
     public let depthCapClampedManholeIDs: [String]
     public let undersizedDiameterConduitIDs: [String]
@@ -1090,12 +1262,18 @@ public struct SWMMComplianceReport: Codable, Sendable {
     public let belowElevationResolutionWarning: Bool
     public let infeasibleReaches: [SWMMInfeasibleReach]
     public let upsizeLog: [SWMMUpsizeLogEntry]
+    public let downsizeLog: [SWMMUpsizeLogEntry]
     public let groundFitDeviations: [SWMMGroundFitDeviation]
+    public let maxSilentGroundFitDeviation: Double?
+    public let groundFitReviewRequiredCount: Int
+    public let groundFitReviewRequiredNodeIDs: [String]
+    public let pipeAboveRawTerrainCount: Int
+    public let pipeAboveRawTerrainNodeIDs: [String]
 
     public var totalViolationCount: Int {
         uphillConduitIDs.count + lowVelocityConduitIDs.count + highVelocityConduitIDs.count
-            + highFullnessConduitIDs.count + shallowCoverManholeIDs.count + deepManholeIDs.count
-            + undersizedDiameterConduitIDs.count + adverseSlopeConduitIDs.count + flatSlopeConduitIDs.count
-            + steepSlopeConduitIDs.count + excessSpacingConduitIDs.count
+            + highFullnessConduitIDs.count + shallowCoverManholeIDs.count + shallowPipeCoverConduitIDs.count
+            + deepManholeIDs.count + undersizedDiameterConduitIDs.count + adverseSlopeConduitIDs.count
+            + flatSlopeConduitIDs.count + steepSlopeConduitIDs.count + excessSpacingConduitIDs.count
     }
 }

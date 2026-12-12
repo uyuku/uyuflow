@@ -247,6 +247,189 @@ enum Section18Tests {
                      d3Comp.manholeCount, d3Comp.conduitCount, d3Comp.adverseSlopeConduitIDs.count,
                      d3Comp.uphillByDesignGroundConduitIDs.count, d3Res.infeasibleReaches.count,
                      d3Comp.maxManholeDepthMeters, d3Res.maxVelocity, d3Res.maxFullness, d3Res.estimatedCostUSD))
-        print("   -> Idempotency, Healing, Part D (1–9), AI Export .zip & Map API Settings OK")
+
+        // 18h. Round-2 Brief Self-Tests (T1–T7)
+        print("18h. Running Round-2 Sewer Auto-Design & AI Export Self-Tests (T1–T7)...")
+
+        // T1: Get Altitudes after Auto-Design guard (isDesignedSWMMModel, block, updateOriginalAndInterpolate, resetAndRedesign)
+        let t1Designed = d2Res.model
+        check(ElevationService.isDesignedSWMMModel(t1Designed), "T1: Designed SWMM model detected by isDesignedSWMMModel")
+        let t1SampleElevs: [String: Double] = Dictionary(uniqueKeysWithValues: t1Designed.junctions.map { ($0.id, $0.effectiveGroundRaw + 1.0) })
+        let t1Blocked = ElevationService.applyFetchedSWMMElevations(
+            to: t1Designed,
+            fetchedGroundByNode: t1SampleElevs,
+            sourceName: "Test DEM",
+            resolutionMeters: 30.0,
+            hasDesignResult: true,
+            policy: .block
+        )
+        check(t1Blocked.wasBlocked && t1Blocked.model.junctions == t1Designed.junctions, "T1: .block policy preserves graded inverts and ground untouched")
+
+        let origInvertsBefore = Dictionary(uniqueKeysWithValues: t1Designed.junctions.map { ($0.id, $0.invertElev) })
+        let t1Interp = ElevationService.applyFetchedSWMMElevations(
+            to: t1Designed,
+            fetchedGroundByNode: t1SampleElevs,
+            sourceName: "Test DEM",
+            resolutionMeters: 30.0,
+            hasDesignResult: true,
+            policy: .updateOriginalAndInterpolate
+        )
+        check(!t1Interp.wasBlocked && t1Interp.model.elevationSource == "Test DEM",
+              "T1: .updateOriginalAndInterpolate updates elevation source and original nodes")
+        check(t1Interp.model.junctions.allSatisfy { abs($0.invertElev - (origInvertsBefore[$0.id] ?? $0.invertElev)) < 1e-6 },
+              "T1: .updateOriginalAndInterpolate preserves graded inverts without resetting to uniform 2.5 m burial")
+        let t1Redesign = ElevationService.applyFetchedSWMMElevations(
+            to: t1Designed,
+            fetchedGroundByNode: t1SampleElevs,
+            sourceName: "Test DEM",
+            resolutionMeters: 30.0,
+            hasDesignResult: true,
+            policy: .resetAndRedesign,
+            standard: .ilbank
+        )
+        check(!t1Redesign.wasBlocked && (t1Redesign.designResult?.results.succeeded ?? false),
+              "T1: .resetAndRedesign re-runs Auto-Design automatically after fetching altitudes")
+
+        // T2: Ground-fit deviation guard (maxSilentGroundFitDeviation nil -> all deviated nodes reviewRequired; pipeAboveRawTerrain flagged)
+        var t2Criteria = DesignStandard.ilbank.criteria
+        check(t2Criteria.maxSilentGroundFitDeviation == nil, "T2: maxSilentGroundFitDeviation defaults to nil (no invented default)")
+        let t2ResNil = designer.autoDesignSWMM(model: longReach, criteria: t2Criteria)
+        check(!t2ResNil.groundFitDeviations.isEmpty && t2ResNil.groundFitDeviations.allSatisfy { $0.reviewRequired || abs($0.delta) <= 0.005 },
+              "T2: With nil threshold, every deviated node is marked reviewRequired")
+        t2Criteria.maxSilentGroundFitDeviation = 100.0
+        let t2ResHigh = designer.autoDesignSWMM(model: longReach, criteria: t2Criteria)
+        check(t2ResHigh.groundFitDeviations.allSatisfy { !$0.reviewRequired || $0.pipeAboveRawTerrain },
+              "T2: With explicit threshold > max delta, non-above-terrain deviations are not marked reviewRequired")
+
+        var t2Ridge = SWMMModel()
+        t2Ridge.options.flowUnits = .lps
+        t2Ridge.junctions = [
+            SWMMJunction(id: "J-1", x: 0, y: 0, invertElev: 97.5, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 100.0),
+            SWMMJunction(id: "J-2", x: 40, y: 0, invertElev: 112.5, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 115.0)
+        ]
+        t2Ridge.outfalls = [SWMMOutfall(id: "OF-1", x: 80, y: 0, invertElev: 110.0, outfallType: .free, groundRaw: 115.0)]
+        t2Ridge.conduits = [
+            SWMMConduit(id: "C-1", fromNode: "J-1", toNode: "J-2", length: 40, roughness: 0.013, geom1: 0.2),
+            SWMMConduit(id: "C-OUT", fromNode: "J-2", toNode: "OF-1", length: 40, roughness: 0.013, geom1: 0.3)
+        ]
+        let t2RidgeRes = designer.autoDesignSWMM(model: t2Ridge, standard: .ilbank)
+        let t2RidgeComp = NetworkReviewer().reviewSWMMCompliance(model: t2RidgeRes.model, results: t2RidgeRes.results, standard: .ilbank, designResult: t2RidgeRes)
+        check(t2RidgeComp.pipeAboveRawTerrainCount > 0 && t2RidgeComp.groundFitReviewRequiredCount > 0,
+              "T2: Pipe invert above raw terrain is flagged in SWMMComplianceReport (\(t2RidgeComp.pipeAboveRawTerrainCount) node(s))")
+        let t2Bundle = try! packager.packageSWMM(model: t2RidgeRes.model, results: t2RidgeRes.results, options: aiOpts, designResult: t2RidgeRes)
+        let t2Text = String(data: t2Bundle.zipData, encoding: .isoLatin1) ?? ""
+        check(t2Text.contains("Pipe Above Raw Terrain") && t2Text.contains("review required"),
+              "T2: 06_DESIGN_LOG.md includes Pipe Above Raw Terrain and review required columns")
+
+        // T3: Raw-ground climbing metric, basin detection with 4 engineer options, and terrain-first orientation
+        var t3BasinModel = SWMMModel()
+        t3BasinModel.options.flowUnits = .lps
+        t3BasinModel.junctions = [
+            SWMMJunction(id: "J-HIGH", x: 0, y: 0, invertElev: 107.5, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 110.0),
+            SWMMJunction(id: "J-BASIN", x: 40, y: 0, invertElev: 97.5, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 100.0),
+            SWMMJunction(id: "J-RIDGE", x: 80, y: 0, invertElev: 103.5, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 106.0)
+        ]
+        t3BasinModel.outfalls = [SWMMOutfall(id: "OF-1", x: 120, y: 0, invertElev: 100.0, outfallType: .free, groundRaw: 104.0)]
+        t3BasinModel.conduits = [
+            SWMMConduit(id: "C-1", fromNode: "J-HIGH", toNode: "J-BASIN", length: 40, roughness: 0.013, geom1: 0.2),
+            SWMMConduit(id: "C-2", fromNode: "J-BASIN", toNode: "J-RIDGE", length: 40, roughness: 0.013, geom1: 0.2),
+            SWMMConduit(id: "C-OUT", fromNode: "J-RIDGE", toNode: "OF-1", length: 40, roughness: 0.013, geom1: 0.3)
+        ]
+        let t3Analysis = NetworkReviewer.analyzeRawTerrainOrientation(model: t3BasinModel)
+        check(t3Analysis.basins.contains { $0.nodeID == "J-BASIN" && $0.options.count == 4 },
+              "T3: Basin detection identifies J-BASIN with 4 engineer options")
+        check(t3Analysis.climbingConduitIDs == ["C-2"] && abs(t3Analysis.climbingLengthMeters - 40.0) < 0.1 && t3Analysis.climbPaths.count == 1,
+              "T3: Raw-ground climbing metric identifies C-2 (40.0 m across 1 path)")
+
+        // T4: Design log consistency check fails on mismatch; truthful min-slope text when flat/adverse exists
+        let t4Design = swRun1
+        let t4Consistent = try? packager.packageSWMM(model: t4Design.model, results: t4Design.results, options: aiOpts, designResult: t4Design)
+        check(t4Consistent != nil, "T4: Consistent final-model design log passes AIExportPackager validation")
+        var t4TamperedModel = t4Design.model
+        if let loggedID = t4Design.upsizeLog.first?.conduitID,
+           let idx = t4TamperedModel.conduits.firstIndex(where: { $0.id == loggedID }) {
+            t4TamperedModel.conduits[idx].geom1 += 0.2
+            var threwMismatch = false
+            do {
+                _ = try packager.packageSWMM(model: t4TamperedModel, results: t4Design.results, options: aiOpts, designResult: t4Design)
+            } catch AIExportError.designLogConsistencyMismatch {
+                threwMismatch = true
+            } catch {}
+            check(threwMismatch, "T4: AIExportPackager throws designLogConsistencyMismatch when logged diameter != final model/CSV")
+        }
+        var t4FlatModel = SWMMModel()
+        t4FlatModel.options.flowUnits = .lps
+        t4FlatModel.junctions = [
+            SWMMJunction(id: "J-1", x: 0, y: 0, invertElev: 100.0, maxDepth: 2.5, baseInflow: 5.0, groundRaw: 102.5),
+            SWMMJunction(id: "J-2", x: 50, y: 0, invertElev: 100.0, maxDepth: 2.5, baseInflow: 5.0, groundRaw: 102.5)
+        ]
+        t4FlatModel.outfalls = [SWMMOutfall(id: "OF-1", x: 70, y: 0, invertElev: 99.5, outfallType: .free, groundRaw: 102.0)]
+        t4FlatModel.conduits = [
+            SWMMConduit(id: "C-1", fromNode: "J-1", toNode: "J-2", length: 50, roughness: 0.013, geom1: 0.3),
+            SWMMConduit(id: "C-OUT", fromNode: "J-2", toNode: "OF-1", length: 20, roughness: 0.013, geom1: 0.3)
+        ]
+        let t4FlatBundle = try! packager.packageSWMM(model: t4FlatModel, results: nil, options: aiOpts, designResult: nil)
+        let t4FlatText = String(data: t4FlatBundle.zipData, encoding: .isoLatin1) ?? ""
+        check(t4FlatText.contains("All Reaches Satisfied Minimum Slope**: NO") && !t4FlatText.contains("None — all reaches satisfied minimum slope"),
+              "T4: 06_DESIGN_LOG.md reports minimum slope NOT satisfied when flat/adverse reaches remain")
+
+        // T5: Flat whole-metre plateau regrade (uniform 2.5 m burial like post-Get-Altitudes) grades to >= minS with 0 flat conduits
+        var t5Plateau = SWMMModel()
+        t5Plateau.options.flowUnits = .lps
+        for i in 1...6 {
+            t5Plateau.junctions.append(SWMMJunction(
+                id: "J-\(i)", x: Double(i * 40), y: 0,
+                invertElev: 97.5, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 100.0
+            ))
+        }
+        t5Plateau.outfalls = [SWMMOutfall(id: "OF-1", x: 280, y: 0, invertElev: 97.5, outfallType: .free, groundRaw: 100.0)]
+        for i in 1...5 {
+            t5Plateau.conduits.append(SWMMConduit(id: "C-\(i)", fromNode: "J-\(i)", toNode: "J-\(i + 1)", length: 40, roughness: 0.013, geom1: 0.3))
+        }
+        t5Plateau.conduits.append(SWMMConduit(id: "C-OUT", fromNode: "J-6", toNode: "OF-1", length: 20, roughness: 0.013, geom1: 0.3))
+        let t5Res = designer.autoDesignSWMM(model: t5Plateau, standard: .ilbank)
+        let t5Comp = NetworkReviewer().reviewSWMMCompliance(model: t5Res.model, results: t5Res.results, standard: .ilbank, designResult: t5Res)
+        check(t5Res.results.succeeded && t5Comp.flatSlopeConduitIDs.isEmpty && t5Comp.adverseSlopeConduitIDs.isEmpty,
+              "T5: Flat whole-metre plateau regrades to >= minS with 0 flat and 0 adverse conduits")
+
+        // T6: Steep reach warning severity (never INFO-only) & pipe crown cover check
+        var t6Steep = SWMMModel()
+        t6Steep.options.flowUnits = .lps
+        t6Steep.junctions = [
+            SWMMJunction(id: "J-1", x: 0, y: 0, invertElev: 100.0, maxDepth: 2.5, baseInflow: 5.0, groundRaw: 102.5),
+            SWMMJunction(id: "J-2", x: 10, y: 0, invertElev: 96.0, maxDepth: 2.5, baseInflow: 5.0, groundRaw: 98.5)
+        ]
+        t6Steep.outfalls = [SWMMOutfall(id: "OF-1", x: 30, y: 0, invertElev: 95.5, outfallType: .free, groundRaw: 98.0)]
+        t6Steep.conduits = [
+            SWMMConduit(id: "C-STEEP", fromNode: "J-1", toNode: "J-2", length: 10.7, roughness: 0.013, inOffset: 0.0, outOffset: 1.5, geom1: 0.3),
+            SWMMConduit(id: "C-OUT", fromNode: "J-2", toNode: "OF-1", length: 20.0, roughness: 0.013, geom1: 0.3)
+        ]
+        let t6Rev = NetworkReviewer().review(swmmModel: t6Steep, results: nil, standard: .ilbank)
+        let t6Comp = NetworkReviewer().reviewSWMMCompliance(model: t6Steep, results: nil, standard: .ilbank)
+        check(t6Rev.issues.contains { $0.title.contains("Steep slope on conduit C-STEEP") && $0.severity == .warning },
+              "T6: Steep slope (>15%) is reported as .warning (never .info)")
+        check(t6Comp.shallowPipeCoverConduitIDs.contains("C-STEEP"),
+              "T6: Shallow pipe crown cover from outOffset (2.5 - 1.5 - 0.3 = 0.7 m < 1.5 m) is flagged in shallowPipeCoverConduitIDs")
+
+        // T7: Oversized-for-flow finding states working minimum Ø300 vs standard Dmin 200 mm; Dmin stays 200 mm
+        check(DesignStandard.ilbank.criteria.minSewerMainMM == 200.0, "T7: İLBANK standard minSewerMainMM remains 200 mm")
+        var t7LowFlow = SWMMModel()
+        t7LowFlow.options.flowUnits = .lps
+        t7LowFlow.junctions = [
+            SWMMJunction(id: "J-1", x: 0, y: 0, invertElev: 100.0, maxDepth: 2.5, baseInflow: 0.5, groundRaw: 102.5),
+            SWMMJunction(id: "J-2", x: 40, y: 0, invertElev: 99.6, maxDepth: 2.5, baseInflow: 0.5, groundRaw: 102.1)
+        ]
+        t7LowFlow.outfalls = [SWMMOutfall(id: "OF-1", x: 60, y: 0, invertElev: 99.4, outfallType: .free, groundRaw: 101.9)]
+        t7LowFlow.conduits = [
+            SWMMConduit(id: "C-1", fromNode: "J-1", toNode: "J-2", length: 40, roughness: 0.013, geom1: 0.3),
+            SWMMConduit(id: "C-OUT", fromNode: "J-2", toNode: "OF-1", length: 20, roughness: 0.013, geom1: 0.3)
+        ]
+        let t7Sim = SWMMEngine().run(model: t7LowFlow)
+        let t7Rev = NetworkReviewer().review(swmmModel: t7LowFlow, results: t7Sim, standard: .ilbank)
+        let t7Oversized = t7Rev.issues.first { $0.title.contains("Oversized-for-flow") }
+        check(t7Oversized != nil && (t7Oversized?.detail.contains("Ø300 mm") ?? false) && (t7Oversized?.detail.contains("200 mm") ?? false),
+              "T7: Oversized-for-flow finding explains working minimum Ø300 mm vs standard Dmin 200 mm")
+
+        print("   -> Idempotency, Healing, Part D (1–9), Round-2 (T1–T7), AI Export .zip & Map API Settings OK")
     }
 }

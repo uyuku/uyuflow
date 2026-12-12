@@ -110,6 +110,9 @@ public struct HydraulicDesignCriteria: Sendable {
     public var maxSewerVelocityMS: Double = 3.00
     public var minCoverDepthM: Double = 1.50
     public var maxManholeDepthM: Double = 8.00
+    /// Engineer-set maximum silently accepted ground-fit deviation (m). No default: when `nil`,
+    /// every node where `GroundDesign` deviates from `GroundRaw` is marked "review required".
+    public var maxSilentGroundFitDeviation: Double? = nil
 
     public init(
         standard: DesignStandard = .ilbank,
@@ -125,7 +128,8 @@ public struct HydraulicDesignCriteria: Sendable {
         minSewerVelocityMS: Double = 0.50,
         maxSewerVelocityMS: Double = 3.00,
         minCoverDepthM: Double = 1.50,
-        maxManholeDepthM: Double = 8.00
+        maxManholeDepthM: Double = 8.00,
+        maxSilentGroundFitDeviation: Double? = nil
     ) {
         self.standard = standard
         self.minOperatingPressureM = minOperatingPressureM
@@ -141,6 +145,7 @@ public struct HydraulicDesignCriteria: Sendable {
         self.maxSewerVelocityMS = maxSewerVelocityMS
         self.minCoverDepthM = minCoverDepthM
         self.maxManholeDepthM = maxManholeDepthM
+        self.maxSilentGroundFitDeviation = maxSilentGroundFitDeviation
     }
 
     /// Maximum manhole-to-manhole spacing (m) per municipal standard and nominal pipe diameter.
@@ -363,6 +368,7 @@ public struct SWMMUpsizeLogEntry: Codable, Sendable, Hashable {
     public let fullnessBefore: Double
     public var fullnessAfter: Double
     public let rule: String
+    public let action: String
 
     public init(
         conduitID: String,
@@ -372,7 +378,8 @@ public struct SWMMUpsizeLogEntry: Codable, Sendable, Hashable {
         slope: Double,
         fullnessBefore: Double,
         fullnessAfter: Double,
-        rule: String
+        rule: String,
+        action: String = "Upsized"
     ) {
         self.conduitID = conduitID
         self.oldDiameter = oldDiameter
@@ -382,6 +389,7 @@ public struct SWMMUpsizeLogEntry: Codable, Sendable, Hashable {
         self.fullnessBefore = fullnessBefore
         self.fullnessAfter = fullnessAfter
         self.rule = rule
+        self.action = action
     }
 }
 
@@ -390,14 +398,86 @@ public struct SWMMGroundFitDeviation: Codable, Sendable, Hashable {
     public let groundRaw: Double
     public let groundDesign: Double
     public let delta: Double
+    public let invertMinusGroundRaw: Double
+    public let pipeAboveRawTerrain: Bool
+    public let reviewRequired: Bool
     public let isTerrainJumpSuspect: Bool
 
-    public init(nodeID: String, groundRaw: Double, groundDesign: Double, delta: Double, isTerrainJumpSuspect: Bool) {
+    public init(
+        nodeID: String,
+        groundRaw: Double,
+        groundDesign: Double,
+        delta: Double,
+        invertMinusGroundRaw: Double = 0.0,
+        pipeAboveRawTerrain: Bool = false,
+        reviewRequired: Bool = false,
+        isTerrainJumpSuspect: Bool
+    ) {
         self.nodeID = nodeID
         self.groundRaw = groundRaw
         self.groundDesign = groundDesign
         self.delta = delta
+        self.invertMinusGroundRaw = invertMinusGroundRaw
+        self.pipeAboveRawTerrain = pipeAboveRawTerrain
+        self.reviewRequired = reviewRequired
         self.isTerrainJumpSuspect = isTerrainJumpSuspect
+    }
+}
+
+/// Non-outfall node whose raw ground elevation is strictly lower than all connected neighbors.
+public struct SWMMRawTerrainBasin: Codable, Sendable, Hashable {
+    public let nodeID: String
+    public let groundRaw: Double
+    public let lowestNeighborID: String
+    public let lowestNeighborGroundRaw: Double
+    public let depthBelowLowestNeighbor: Double
+    public let options: [String]
+
+    public init(
+        nodeID: String,
+        groundRaw: Double,
+        lowestNeighborID: String,
+        lowestNeighborGroundRaw: Double,
+        depthBelowLowestNeighbor: Double,
+        options: [String] = [
+            "Add a second outfall at this basin",
+            "Insert a lift station / pump",
+            "Add a new link toward the outfall",
+            "Accept deep trench excavation"
+        ]
+    ) {
+        self.nodeID = nodeID
+        self.groundRaw = groundRaw
+        self.lowestNeighborID = lowestNeighborID
+        self.lowestNeighborGroundRaw = lowestNeighborGroundRaw
+        self.depthBelowLowestNeighbor = depthBelowLowestNeighbor
+        self.options = options
+    }
+}
+
+/// Contiguous oriented path of conduits climbing against raw ground elevation.
+public struct SWMMRawClimbPath: Codable, Sendable, Hashable {
+    public let pathID: String
+    public let conduitIDs: [String]
+    public let startNode: String
+    public let endNode: String
+    public let climbingLength: Double
+    public let totalRawRise: Double
+
+    public init(
+        pathID: String,
+        conduitIDs: [String],
+        startNode: String,
+        endNode: String,
+        climbingLength: Double,
+        totalRawRise: Double
+    ) {
+        self.pathID = pathID
+        self.conduitIDs = conduitIDs
+        self.startNode = startNode
+        self.endNode = endNode
+        self.climbingLength = climbingLength
+        self.totalRawRise = totalRawRise
     }
 }
 
@@ -420,7 +500,13 @@ public struct SWMMAutoDesignResult: Sendable {
     public let costEstimate: NetworkCostEstimate
     public let infeasibleReaches: [SWMMInfeasibleReach]
     public let upsizeLog: [SWMMUpsizeLogEntry]
+    public let downsizeLog: [SWMMUpsizeLogEntry]
     public let groundFitDeviations: [SWMMGroundFitDeviation]
+    public let maxSilentGroundFitDeviation: Double?
+    public let rawGroundClimbingConduitIDs: [String]
+    public let rawGroundClimbingLengthMeters: Double
+    public let rawGroundClimbPaths: [SWMMRawClimbPath]
+    public let rawTerrainBasins: [SWMMRawTerrainBasin]
     public let summary: String
 
     public var infeasibleTotalLength: Double {
@@ -429,6 +515,18 @@ public struct SWMMAutoDesignResult: Sendable {
 
     public var infeasibleConduitIDs: Set<String> {
         Set(infeasibleReaches.map(\.conduitID))
+    }
+
+    public var groundFitReviewNodeIDs: Set<String> {
+        Set(groundFitDeviations.filter(\.reviewRequired).map(\.nodeID))
+    }
+
+    public var pipeAboveRawTerrainNodeIDs: Set<String> {
+        Set(groundFitDeviations.filter(\.pipeAboveRawTerrain).map(\.nodeID))
+    }
+
+    public var rawTerrainBasinNodeIDs: Set<String> {
+        Set(rawTerrainBasins.map(\.nodeID))
     }
 }
 
@@ -1110,27 +1208,27 @@ public struct NetworkAutoDesigner: Sendable {
         var manholesInserted = 0
         var adverseReversed = 0
         var upsizeLog: [SWMMUpsizeLogEntry] = []
+        var downsizeLog: [SWMMUpsizeLogEntry] = []
         var infeasibleReaches: [SWMMInfeasibleReach] = []
         var groundFitDeviations: [SWMMGroundFitDeviation] = []
 
+        // Track initial diameters and sizing rules so final upsizeLog/downsizeLog are reconciled strictly from final model & results (T4)
+        var initialDiameters: [String: Double] = [:]
+        var upsizeRuleByConduit: [String: String] = [:]
+        var downsizeRuleByConduit: [String: String] = [:]
+        var firstFullnessBefore: [String: Double] = [:]
+
         // 1. Baseline: snap conduits to standard diameters (>= minMain) and assign realistic Manning's n
         for i in model.conduits.indices {
-            let isLateral = model.conduits[i].id.hasPrefix("L-")
+            let cid = model.conduits[i].id
+            let isLateral = cid.hasPrefix("L-")
             let minD = isLateral ? (0.15 * lenScale) : minMainM
             let oldD = model.conduits[i].geom1
+            initialDiameters[cid] = oldD
             let target = max(minD, oldD)
             let snapped = stdDiamsM.first(where: { $0 >= target - 1e-4 }) ?? stdDiamsM.last!
-            if snapped > oldD + 1e-3 {
-                upsizeLog.append(SWMMUpsizeLogEntry(
-                    conduitID: model.conduits[i].id,
-                    oldDiameter: oldD,
-                    newDiameter: snapped,
-                    flow: 0,
-                    slope: 0,
-                    fullnessBefore: 0,
-                    fullnessAfter: 0,
-                    rule: "Minimum diameter standard (\(Int(criteria.minSewerMainMM)) mm)"
-                ))
+            if snapped > oldD + 1e-4 {
+                upsizeRuleByConduit[cid] = "Minimum diameter standard (\(Int(criteria.minSewerMainMM)) mm)"
             }
             model.conduits[i].geom1 = snapped
             model.conduits[i].roughness = criteria.sewerManningN(forDiameterMeters: snapped / lenScale)
@@ -1167,46 +1265,58 @@ public struct NetworkAutoDesigner: Sendable {
             rawGroundMap[s.id] = rawG
         }
 
-        // Terrain-First Dijkstra Drainage Potential from all outfalls (100% acyclic DAG & sink-free)
+        // T3: Lexicographic Terrain-First Dijkstra Drainage Potential from all outfalls.
+        // Minimizes cumulative raw-ground climb (primary) then total path length (secondary), guaranteeing a sink-free DAG.
         func computeDrainagePotential(in m: SWMMModel, ground: [String: Double]) -> [String: Double] {
             var adj: [String: [(neighbor: String, length: Double)]] = [:]
             for c in m.conduits {
                 adj[c.fromNode, default: []].append((c.toNode, c.length))
                 adj[c.toNode, default: []].append((c.fromNode, c.length))
             }
-            var dist: [String: Double] = [:]
-            for o in outfallSet { dist[o] = 0.0 }
+            struct LexCost {
+                var climb: Double
+                var dist: Double
+                var scalar: Double { climb * 1_000_000.0 + dist }
+                func isBetter(than other: LexCost) -> Bool {
+                    if abs(climb - other.climb) > 1e-4 { return climb < other.climb }
+                    return dist < other.dist - 1e-6
+                }
+            }
+            var cost: [String: LexCost] = [:]
+            for o in outfallSet { cost[o] = LexCost(climb: 0.0, dist: 0.0) }
             var unvisited = Set(m.allNodeIDs)
             while !unvisited.isEmpty {
                 var bestNode: String? = nil
-                var bestDist = Double.infinity
+                var bestCost = LexCost(climb: .infinity, dist: .infinity)
                 for n in unvisited {
-                    if let d = dist[n], d < bestDist {
-                        bestDist = d
-                        bestNode = n
+                    if let c = cost[n], c.climb.isFinite {
+                        if bestNode == nil || c.isBetter(than: bestCost) {
+                            bestCost = c
+                            bestNode = n
+                        }
                     }
                 }
-                guard let v = bestNode, bestDist.isFinite else { break }
+                guard let v = bestNode else { break }
                 unvisited.remove(v)
                 let rimV = ground[v] ?? (origInvertMap[v] ?? 0)
                 for edge in adj[v] ?? [] {
                     let u = edge.neighbor
                     guard unvisited.contains(u) else { continue }
                     let rimU = ground[u] ?? (origInvertMap[u] ?? 0)
-                    let stepCost: Double
-                    if rimU >= rimV - 0.25 * lenScale {
-                        stepCost = max(0.05, edge.length / (1000.0 * lenScale))
+                    // Flow goes u -> v; climb occurs when rimV > rimU
+                    let stepClimb = max(0.0, (rimV - rimU) / lenScale)
+                    let stepDist = max(0.01, edge.length / lenScale)
+                    let alt = LexCost(climb: bestCost.climb + stepClimb, dist: bestCost.dist + stepDist)
+                    if let cur = cost[u] {
+                        if alt.isBetter(than: cur) { cost[u] = alt }
                     } else {
-                        let uphillRise = (rimV - rimU) / lenScale
-                        stepCost = 50.0 + uphillRise * 25.0 + edge.length / (1000.0 * lenScale)
-                    }
-                    let alt = bestDist + stepCost
-                    if alt < (dist[u] ?? Double.infinity) {
-                        dist[u] = alt
+                        cost[u] = alt
                     }
                 }
             }
-            return dist
+            var out: [String: Double] = [:]
+            for (k, v) in cost { out[k] = v.scalar }
+            return out
         }
 
         var drainPotential = computeDrainagePotential(in: model, ground: rawGroundMap)
@@ -1348,6 +1458,10 @@ public struct NetworkAutoDesigner: Sendable {
 
                 var seg = c
                 seg.id = s == 1 ? c.id : nextUniqueSegmentID(base: c.id, preferredSuffix: s)
+                if s > 1 {
+                    initialDiameters[seg.id] = initialDiameters[c.id] ?? c.geom1
+                    if let r = upsizeRuleByConduit[c.id] { upsizeRuleByConduit[seg.id] = r }
+                }
                 seg.fromNode = prevNode
                 seg.toNode = nextNode
                 seg.vertices = segVerts
@@ -1441,6 +1555,7 @@ public struct NetworkAutoDesigner: Sendable {
             "Reroute alignment along lower-ground corridor"
         ]
 
+        // T5: Floor graded inverts to 0.001 m so short conduits on flat whole-metre plateaus never round below minS.
         for u in topoNodes {
             guard let zU = invertMap[u] else { continue }
             for ci in outEdges[u] ?? [] {
@@ -1450,19 +1565,19 @@ public struct NetworkAutoDesigner: Sendable {
                 let (minS, _) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
                 let reqS = (c.id == "C-OUT" || outfallSet.contains(v)) ? max(0.005, minS) : max(0.003, minS)
                 let reqDrop = max(0.01 * lenScale, c.length * reqS)
-                let desiredZV = ((zU - reqDrop) * 1000.0).rounded() / 1000.0
-                if zV > desiredZV + 1e-4 {
+                let desiredZV = floor((zU - reqDrop) * 1000.0) / 1000.0
+                if zV > desiredZV + 1e-5 {
                     if outfallSet.contains(v) {
                         invertMap[v] = desiredZV
                         invertsGraded += 1
                     } else {
                         let gdV = groundDesignMap[v] ?? (zV + defaultBurial)
-                        let floorZV = ((gdV - maxDepthCap) * 1000.0).rounded() / 1000.0
-                        if desiredZV < floorZV - 1e-4 {
+                        let floorZV = floor((gdV - maxDepthCap) * 1000.0) / 1000.0
+                        if desiredZV < floorZV - 1e-5 {
                             // Because groundDesign[u] >= groundDesign[v] and zU >= gdU - maxDepthCap,
                             // floorZV <= zU is mathematically guaranteed (0 adverse conduits!).
                             let safeZ = min(zU, floorZV)
-                            if zV > safeZ + 1e-4 {
+                            if zV > safeZ + 1e-5 {
                                 invertMap[v] = safeZ
                                 invertsGraded += 1
                             }
@@ -1485,22 +1600,22 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // Write graded inverts and ALWAYS recompute MaxDepth = groundDesign - invertElev so MaxDepth is never stale
+        // Write graded inverts to 0.001 m precision and ALWAYS recompute MaxDepth = groundDesign - invertElev (T5)
         for i in model.junctions.indices {
             let id = model.junctions[i].id
             if let z = invertMap[id] {
-                let roundedZ = (z * 100.0).rounded() / 100.0
+                let roundedZ = (z * 1000.0).rounded() / 1000.0
                 let gd = groundDesignMap[id] ?? (roundedZ + defaultBurial)
                 model.junctions[i].invertElev = roundedZ
                 model.junctions[i].groundDesign = (gd * 100.0).rounded() / 100.0
                 let computedDepth = max(0.5 * lenScale, gd - roundedZ)
-                model.junctions[i].maxDepth = (min(maxDepthCap, computedDepth) * 100.0).rounded() / 100.0
+                model.junctions[i].maxDepth = (min(maxDepthCap, computedDepth) * 1000.0).rounded() / 1000.0
             }
         }
         for i in model.outfalls.indices {
             let id = model.outfalls[i].id
             if let z = invertMap[id] {
-                model.outfalls[i].invertElev = (z * 100.0).rounded() / 100.0
+                model.outfalls[i].invertElev = (z * 1000.0).rounded() / 1000.0
                 if let gd = groundDesignMap[id] {
                     model.outfalls[i].groundDesign = (gd * 100.0).rounded() / 100.0
                 }
@@ -1509,17 +1624,66 @@ public struct NetworkAutoDesigner: Sendable {
         for i in model.storages.indices {
             let id = model.storages[i].id
             if let z = invertMap[id] {
-                let roundedZ = (z * 100.0).rounded() / 100.0
+                let roundedZ = (z * 1000.0).rounded() / 1000.0
                 let gd = groundDesignMap[id] ?? (roundedZ + 3.0 * lenScale)
                 model.storages[i].invertElev = roundedZ
                 model.storages[i].groundDesign = (gd * 100.0).rounded() / 100.0
-                model.storages[i].maxDepth = (min(maxDepthCap, max(0.5 * lenScale, gd - roundedZ)) * 100.0).rounded() / 100.0
+                model.storages[i].maxDepth = (min(maxDepthCap, max(0.5 * lenScale, gd - roundedZ)) * 1000.0).rounded() / 1000.0
             }
         }
+
+        // T2: Enrich groundFitDeviations with invertMinusGroundRaw, pipeAboveRawTerrain, and reviewRequired
+        // using engineer-set maxSilentGroundFitDeviation (no default: when nil, every deviated node requires review).
+        let silentLimitScaled = criteria.maxSilentGroundFitDeviation.map { $0 * lenScale }
+        var enrichedDeviations: [SWMMGroundFitDeviation] = []
+        var seenDevNodes: Set<String> = []
+        for dev in groundFitDeviations {
+            let z = invertMap[dev.nodeID] ?? (dev.groundDesign - defaultBurial)
+            let invMinusRaw = ((z - dev.groundRaw) * 100.0).rounded() / 100.0
+            let aboveRaw = z > dev.groundRaw + 1e-4
+            let needsReview: Bool = {
+                if aboveRaw { return true }
+                if let limit = silentLimitScaled {
+                    return abs(dev.delta) > limit + 1e-6
+                }
+                return abs(dev.delta) > 0.005
+            }()
+            enrichedDeviations.append(SWMMGroundFitDeviation(
+                nodeID: dev.nodeID,
+                groundRaw: dev.groundRaw,
+                groundDesign: dev.groundDesign,
+                delta: dev.delta,
+                invertMinusGroundRaw: invMinusRaw,
+                pipeAboveRawTerrain: aboveRaw,
+                reviewRequired: needsReview,
+                isTerrainJumpSuspect: dev.isTerrainJumpSuspect
+            ))
+            seenDevNodes.insert(dev.nodeID)
+        }
+        for j in model.junctions where !seenDevNodes.contains(j.id) {
+            let raw = j.effectiveGroundRaw
+            if j.invertElev > raw + 1e-4 {
+                let des = j.effectiveGroundDesign
+                let delta = ((des - raw) * 100.0).rounded() / 100.0
+                let invMinusRaw = ((j.invertElev - raw) * 100.0).rounded() / 100.0
+                enrichedDeviations.append(SWMMGroundFitDeviation(
+                    nodeID: j.id,
+                    groundRaw: (raw * 100.0).rounded() / 100.0,
+                    groundDesign: (des * 100.0).rounded() / 100.0,
+                    delta: delta,
+                    invertMinusGroundRaw: invMinusRaw,
+                    pipeAboveRawTerrain: true,
+                    reviewRequired: true,
+                    isTerrainJumpSuspect: false
+                ))
+            }
+        }
+        groundFitDeviations = enrichedDeviations
 
         let infeasibleIDSet = Set(infeasibleReaches.map(\.conduitID))
 
         // 5. Real Drop Manholes (Şütlü Baca, outOffset <= 4.0 m) at existing manholes — NEVER mutates invertElev
+        // T6: Respect full minCoverDepthM above pipe crown so drop offsets never create shallow-cover violations.
         func applyDropOffsets(_ m: inout SWMMModel) -> Int {
             var inv: [String: Double] = [:]
             var depthMap: [String: Double] = [:]
@@ -1542,7 +1706,7 @@ public struct NetworkAutoDesigner: Sendable {
                 let maxAllowedDrop = c.length * slopeCap
                 if rawDrop > maxAllowedDrop + 0.05 * lenScale, let nodeDepth = depthMap[c.toNode] {
                     let neededOffset = rawDrop - maxAllowedDrop
-                    let safeMaxOffset = max(0.0, min(maxRealDrop, nodeDepth - c.geom1 - 0.5 * lenScale))
+                    let safeMaxOffset = max(0.0, min(maxRealDrop, nodeDepth - c.geom1 - minCover))
                     let applied = min(neededOffset, safeMaxOffset)
                     if applied > 0.05 * lenScale {
                         m.conduits[i].outOffset = (applied * 100.0).rounded() / 100.0
@@ -1612,16 +1776,8 @@ public struct NetworkAutoDesigner: Sendable {
                                 : String(format: "V %.2f > %.2f %@", peakVel, maxVelLimit, isSI ? "m/s" : "ft/s")
                             model.conduits[i].geom1 = nextD
                             model.conduits[i].roughness = criteria.sewerManningN(forDiameterMeters: nextD / lenScale)
-                            upsizeLog.append(SWMMUpsizeLogEntry(
-                                conduitID: cid,
-                                oldDiameter: curD,
-                                newDiameter: nextD,
-                                flow: peakFlow,
-                                slope: signedSlope,
-                                fullnessBefore: peakCap,
-                                fullnessAfter: 0,
-                                rule: ruleReason
-                            ))
+                            if firstFullnessBefore[cid] == nil { firstFullnessBefore[cid] = peakCap }
+                            upsizeRuleByConduit[cid] = ruleReason
                             changed = true
                         }
                     }
@@ -1642,7 +1798,7 @@ public struct NetworkAutoDesigner: Sendable {
         let preOptCost = costCatalog.estimateSWMMCost(model: model).totalCostUSD
         if optimizeCost && sim.succeeded {
             let lenToM = isSI ? 1.0 : 0.3048
-            var candidates: [(idx: Int, prevD: Double, saving: Double)] = []
+            var candidates: [(idx: Int, prevD: Double, saving: Double, peakCap: Double)] = []
             for i in model.conduits.indices {
                 let c = model.conduits[i]
                 if c.id.hasPrefix("L-") || infeasibleIDSet.contains(c.id) { continue }
@@ -1656,11 +1812,12 @@ public struct NetworkAutoDesigner: Sendable {
                 let prevMM = (prevD / lenScale) * 1000.0
                 let saving = (costCatalog.sewerPipeUSDPerMeter(diameterMM: curMM) - costCatalog.sewerPipeUSDPerMeter(diameterMM: prevMM)) * c.length * lenToM
                 if saving > 100.0 {
-                    candidates.append((i, prevD, saving))
+                    candidates.append((i, prevD, saving, peakCap))
                 }
             }
 
             for cand in candidates.sorted(by: { $0.saving > $1.saving }).prefix(12) {
+                let cid = model.conduits[cand.idx].id
                 var trial = model
                 trial.conduits[cand.idx].geom1 = cand.prevD
                 trial.conduits[cand.idx].roughness = criteria.sewerManningN(forDiameterMeters: cand.prevD / lenScale)
@@ -1671,39 +1828,89 @@ public struct NetworkAutoDesigner: Sendable {
                 if tCap <= criteria.maxSewerFullness && tVel <= maxVelLimit {
                     model = trial
                     sim = tSim
-                    conduitsDownsized += 1
+                    if firstFullnessBefore[cid] == nil { firstFullnessBefore[cid] = cand.peakCap }
+                    downsizeRuleByConduit[cid] = String(format: "Cost optimization (d/D %.2f <= %.2f)", cand.peakCap, criteria.maxSewerFullness * 0.65)
                 }
             }
         }
 
         // Safety rollback: never turn a runnable SWMM model into an un-runnable one
+        var rolledBack = false
         if !sim.succeeded {
             let origSim = engine.run(model: sanitizedInput)
             if origSim.succeeded {
                 model = sanitizedInput
                 sim = origSim
+                rolledBack = true
                 conduitsDownsized = 0; invertsGraded = 0; dropManholesAdded = 0; manholesInserted = 0; adverseReversed = 0
-                upsizeLog = []; infeasibleReaches = []; groundFitDeviations = []
+                upsizeLog = []; downsizeLog = []; infeasibleReaches = []; groundFitDeviations = []
             }
         }
 
-        // Part A7: Populate fullnessAfter in upsizeLog from the single final post-SWMM result object
-        if sim.succeeded {
-            for idx in upsizeLog.indices {
-                let cid = upsizeLog[idx].conduitID
-                var afterCap = 0.0
-                for p in 0..<sim.periodCount {
-                    if let cap = sim.linkValue(id: cid, parameter: .capacity, period: p) { afterCap = max(afterCap, cap) }
+        // T4: Reconcile upsizeLog and downsizeLog strictly from the FINAL model and FINAL simulation results.
+        // Guarantees logged diameters, slopes, peak flows, and d/D match the exported INP, CSV, and BOQ.
+        if !rolledBack {
+            var finalInvMap: [String: Double] = [:]
+            for j in model.junctions { finalInvMap[j.id] = j.invertElev }
+            for o in model.outfalls { finalInvMap[o.id] = o.invertElev }
+            for s in model.storages { finalInvMap[s.id] = s.invertElev }
+
+            for c in model.conduits {
+                let origD = initialDiameters[c.id] ?? c.geom1
+                let finalD = c.geom1
+                guard abs(finalD - origD) > 1e-4 else { continue }
+
+                let z1 = (finalInvMap[c.fromNode] ?? 0) + c.inOffset
+                let z2 = (finalInvMap[c.toNode] ?? 0) + c.outOffset
+                let finalSlope = c.length > 0 ? (z1 - z2) / c.length : 0.0
+
+                var finalPeakQ = 0.0
+                var finalPeakCap = 0.0
+                if sim.succeeded {
+                    for p in 0..<sim.periodCount {
+                        if let q = sim.linkValue(id: c.id, parameter: .flow, period: p) { finalPeakQ = max(finalPeakQ, abs(q)) }
+                        if let cap = sim.linkValue(id: c.id, parameter: .capacity, period: p) { finalPeakCap = max(finalPeakCap, cap) }
+                    }
                 }
-                upsizeLog[idx].fullnessAfter = afterCap
+                let beforeCap = firstFullnessBefore[c.id] ?? finalPeakCap
+
+                if finalD > origD + 1e-4 {
+                    upsizeLog.append(SWMMUpsizeLogEntry(
+                        conduitID: c.id,
+                        oldDiameter: origD,
+                        newDiameter: finalD,
+                        flow: finalPeakQ,
+                        slope: finalSlope,
+                        fullnessBefore: beforeCap,
+                        fullnessAfter: finalPeakCap,
+                        rule: upsizeRuleByConduit[c.id] ?? "Hydraulic sizing",
+                        action: "Upsized"
+                    ))
+                } else if finalD < origD - 1e-4 {
+                    downsizeLog.append(SWMMUpsizeLogEntry(
+                        conduitID: c.id,
+                        oldDiameter: origD,
+                        newDiameter: finalD,
+                        flow: finalPeakQ,
+                        slope: finalSlope,
+                        fullnessBefore: beforeCap,
+                        fullnessAfter: finalPeakCap,
+                        rule: downsizeRuleByConduit[c.id] ?? "Cost optimization downsize",
+                        action: "Downsized"
+                    ))
+                }
             }
         }
+
+        // T3: Compute raw-terrain climbing conduits, climbing paths, and basin nodes on final oriented model
+        let rawTerrainInfo = NetworkReviewer.analyzeRawTerrainOrientation(model: model)
 
         let finalCostEstimate = costCatalog.estimateSWMMCost(model: model)
         let finalCost = finalCostEstimate.totalCostUSD
         let costSaved = max(0.0, preOptCost - finalCost)
         let (maxCap, maxV) = sim.succeeded ? Self.swmmPeakMetrics(sim: sim) : (0, 0)
         let conduitsUpsized = upsizeLog.count
+        conduitsDownsized = downsizeLog.count
         let depthCapHits = infeasibleReaches.count
 
         var extras: [String] = []
@@ -1739,7 +1946,13 @@ public struct NetworkAutoDesigner: Sendable {
             costEstimate: finalCostEstimate,
             infeasibleReaches: infeasibleReaches,
             upsizeLog: upsizeLog,
+            downsizeLog: downsizeLog,
             groundFitDeviations: groundFitDeviations,
+            maxSilentGroundFitDeviation: criteria.maxSilentGroundFitDeviation,
+            rawGroundClimbingConduitIDs: rawTerrainInfo.climbingConduitIDs,
+            rawGroundClimbingLengthMeters: rawTerrainInfo.climbingLengthMeters,
+            rawGroundClimbPaths: rawTerrainInfo.climbPaths,
+            rawTerrainBasins: rawTerrainInfo.basins,
             summary: summary
         )
     }

@@ -1110,36 +1110,80 @@ public struct OSMNetworkBuilder: Sendable {
         model.conduits[outConduitIdx].vertices = []
     }
 
+    /// T3: Terrain-first least-cost Dijkstra orientation from outfalls over the street graph.
+    /// Strictly minimizes cumulative raw-ground climb first, then total path length, guaranteeing
+    /// an acyclic, sink-free flow tree toward outfalls (basins are reported separately by NetworkReviewer).
     public static func orientSWMMConduitsDownhill(_ model: inout SWMMModel) {
-        var elevMap: [String: Double] = [:]
-        for j in model.junctions { elevMap[j.id] = j.invertElev }
-        for o in model.outfalls { elevMap[o.id] = o.invertElev }
-        for s in model.storages { elevMap[s.id] = s.invertElev }
+        let lenScale = model.options.flowUnits.isSI ? 1.0 : 3.280839895
+        var groundMap: [String: Double] = [:]
+        for j in model.junctions { groundMap[j.id] = j.effectiveGroundRaw }
+        for o in model.outfalls { groundMap[o.id] = o.effectiveGroundRaw }
+        for s in model.storages { groundMap[s.id] = s.effectiveGroundRaw }
         let outfallSet = Set(model.outfalls.map(\.id))
 
-        // Compute BFS hop distance from outfalls to break equal-elevation DEM ties toward the outfall.
-        var adj: [String: [String]] = [:]
+        var adj: [String: [(neighbor: String, length: Double)]] = [:]
         for c in model.conduits {
-            adj[c.fromNode, default: []].append(c.toNode)
-            adj[c.toNode, default: []].append(c.fromNode)
+            let l = max(1.0, c.length)
+            adj[c.fromNode, default: []].append((c.toNode, l))
+            adj[c.toNode, default: []].append((c.fromNode, l))
         }
-        var hopDist: [String: Int] = [:]
-        var queue = Array(outfallSet)
-        for o in outfallSet { hopDist[o] = 0 }
-        var qi = 0
-        while qi < queue.count {
-            let u = queue[qi]; qi += 1
-            let d = hopDist[u] ?? 0
-            for v in adj[u] ?? [] where hopDist[v] == nil {
-                hopDist[v] = d + 1
-                queue.append(v)
+
+        // Lexicographic cost (totalUphillClimbMeters, totalLengthMeters) from outfalls
+        var climbCost: [String: Double] = [:]
+        var lenCost: [String: Double] = [:]
+        for o in outfallSet {
+            climbCost[o] = 0.0
+            lenCost[o] = 0.0
+        }
+        var unvisited = Set(model.allNodeIDs)
+        while !unvisited.isEmpty {
+            var bestNode: String? = nil
+            var bestClimb = Double.infinity
+            var bestLen = Double.infinity
+            for n in unvisited {
+                guard let cc = climbCost[n], let lc = lenCost[n] else { continue }
+                if cc < bestClimb - 1e-6 || (abs(cc - bestClimb) <= 1e-6 && lc < bestLen) {
+                    bestClimb = cc
+                    bestLen = lc
+                    bestNode = n
+                }
             }
+            guard let v = bestNode, bestClimb.isFinite else { break }
+            unvisited.remove(v)
+            let gV = groundMap[v] ?? 0.0
+            for edge in adj[v] ?? [] {
+                let u = edge.neighbor
+                guard unvisited.contains(u) else { continue }
+                let gU = groundMap[u] ?? 0.0
+                // Edge oriented u -> v climbs against raw ground if gV > gU
+                let climb = max(0.0, (gV - gU) / lenScale)
+                let altClimb = bestClimb + climb
+                let altLen = bestLen + edge.length / lenScale
+                let curClimb = climbCost[u] ?? Double.infinity
+                let curLen = lenCost[u] ?? Double.infinity
+                if altClimb < curClimb - 1e-6 || (abs(altClimb - curClimb) <= 1e-6 && altLen < curLen) {
+                    climbCost[u] = altClimb
+                    lenCost[u] = altLen
+                }
+            }
+        }
+
+        func isHigherDrainage(_ a: String, than b: String) -> Bool {
+            let aOut = outfallSet.contains(a) ? 0 : 1
+            let bOut = outfallSet.contains(b) ? 0 : 1
+            if aOut != bOut { return aOut > bOut }
+            let cA = climbCost[a] ?? 1e12, cB = climbCost[b] ?? 1e12
+            if abs(cA - cB) > 1e-6 { return cA > cB }
+            let lA = lenCost[a] ?? 1e12, lB = lenCost[b] ?? 1e12
+            if abs(lA - lB) > 1e-4 { return lA > lB }
+            let gA = groundMap[a] ?? 0.0, gB = groundMap[b] ?? 0.0
+            if abs(gA - gB) > 1e-4 { return gA > gB }
+            return a > b
         }
 
         for i in model.conduits.indices {
             let fromID = model.conduits[i].fromNode
             let toID = model.conduits[i].toNode
-            // Never orient a link OUT of an outfall
             if outfallSet.contains(fromID) && !outfallSet.contains(toID) {
                 model.conduits[i].fromNode = toID
                 model.conduits[i].toNode = fromID
@@ -1147,16 +1191,7 @@ public struct OSMNetworkBuilder: Sendable {
                 continue
             }
             if outfallSet.contains(toID) { continue }
-
-            let eFrom = elevMap[fromID] ?? 0
-            let eTo = elevMap[toID] ?? 0
-            let shouldFlip: Bool
-            if abs(eFrom - eTo) > 1e-4 {
-                shouldFlip = eFrom < eTo
-            } else {
-                shouldFlip = (hopDist[fromID] ?? Int.max) < (hopDist[toID] ?? Int.max)
-            }
-            if shouldFlip {
+            if isHigherDrainage(toID, than: fromID) {
                 model.conduits[i].fromNode = toID
                 model.conduits[i].toNode = fromID
                 model.conduits[i].vertices.reverse()

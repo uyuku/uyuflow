@@ -242,4 +242,238 @@ public struct ElevationService: Sendable {
         }
         return updated
     }
+
+    // MARK: - T1: Post-Design Elevation Guard & Safe Update Policies
+
+    public static func isDesignedSWMMModel(_ model: SWMMModel, hasDesignResult: Bool = false) -> Bool {
+        if hasDesignResult { return true }
+        if model.junctions.contains(where: { $0.groundDesign != nil }) { return true }
+        if model.conduits.contains(where: { $0.outOffset > 0.05 || $0.inOffset > 0.05 }) { return true }
+        return false
+    }
+
+    /// Identifies spacing-inserted intermediate manholes (degree-2 MH-* nodes with zero inflow).
+    public static func insertedSpacingManholeIDs(in model: SWMMModel) -> Set<String> {
+        var deg: [String: Int] = [:]
+        for c in model.conduits {
+            deg[c.fromNode, default: 0] += 1
+            deg[c.toNode, default: 0] += 1
+        }
+        var out: Set<String> = []
+        for j in model.junctions where j.id.hasPrefix("MH-") && abs(j.baseInflow) < 1e-6 && (deg[j.id] ?? 0) == 2 {
+            out.insert(j.id)
+        }
+        return out
+    }
+
+    /// Applies fetched DEM ground elevations to a SWMM model safely under the chosen post-design policy (T1).
+    public static func applyFetchedSWMMElevations(
+        to current: SWMMModel,
+        fetchedGroundByNode: [String: Double],
+        sourceName: String,
+        resolutionMeters: Double,
+        hasDesignResult: Bool,
+        policy: SWMMPostDesignElevationPolicy = .block,
+        standard: DesignStandard = .ilbank
+    ) -> SWMMPostDesignElevationResult {
+        let designed = isDesignedSWMMModel(current, hasDesignResult: hasDesignResult)
+        if designed && policy == .block {
+            return SWMMPostDesignElevationResult(
+                model: current,
+                designResult: nil,
+                wasBlocked: true,
+                message: "Get Altitudes blocked: this network has graded inverts from Auto-Design. Fetching raw DEM altitudes would overwrite the design."
+            )
+        }
+
+        let insertedIDs = insertedSpacingManholeIDs(in: current)
+        var updated = current
+        updated.elevationSource = sourceName
+        updated.elevationResolutionMeters = resolutionMeters
+
+        if designed && policy == .updateOriginalAndInterpolate {
+            var origGround: [String: Double] = [:]
+            for i in updated.junctions.indices {
+                let id = updated.junctions[i].id
+                if !insertedIDs.contains(id), let g = fetchedGroundByNode[id] {
+                    let rg = (g * 100.0).rounded() / 100.0
+                    updated.junctions[i].groundRaw = rg
+                    origGround[id] = rg
+                } else {
+                    origGround[id] = updated.junctions[i].effectiveGroundRaw
+                }
+            }
+            for i in updated.outfalls.indices {
+                let id = updated.outfalls[i].id
+                if let g = fetchedGroundByNode[id] {
+                    let rg = (g * 100.0).rounded() / 100.0
+                    updated.outfalls[i].groundRaw = rg
+                    origGround[id] = rg
+                } else {
+                    origGround[id] = updated.outfalls[i].effectiveGroundRaw
+                }
+            }
+            for i in updated.storages.indices {
+                let id = updated.storages[i].id
+                if let g = fetchedGroundByNode[id] {
+                    let rg = (g * 100.0).rounded() / 100.0
+                    updated.storages[i].groundRaw = rg
+                    origGround[id] = rg
+                } else {
+                    origGround[id] = updated.storages[i].effectiveGroundRaw
+                }
+            }
+            interpolateInsertedNodesGroundRaw(&updated, insertedIDs: insertedIDs, baseGround: origGround)
+            return SWMMPostDesignElevationResult(
+                model: updated,
+                designResult: nil,
+                wasBlocked: false,
+                message: "Updated raw ground on original nodes from \(sourceName) while preserving graded inverts and interpolated MH-* nodes."
+            )
+        }
+
+        // Either ungraded model OR explicit .resetAndRedesign
+        let cover = updated.options.flowUnits.isSI ? 2.5 : 8.0
+        var origGround: [String: Double] = [:]
+        for i in updated.junctions.indices {
+            let id = updated.junctions[i].id
+            if (!designed || !insertedIDs.contains(id)), let g = fetchedGroundByNode[id] {
+                let rg = (g * 100.0).rounded() / 100.0
+                updated.junctions[i].groundRaw = rg
+                updated.junctions[i].groundDesign = nil
+                updated.junctions[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
+                updated.junctions[i].maxDepth = cover
+                origGround[id] = rg
+            } else {
+                origGround[id] = updated.junctions[i].effectiveGroundRaw
+            }
+        }
+        for i in updated.outfalls.indices {
+            let id = updated.outfalls[i].id
+            if let g = fetchedGroundByNode[id] {
+                let rg = (g * 100.0).rounded() / 100.0
+                updated.outfalls[i].groundRaw = rg
+                updated.outfalls[i].groundDesign = nil
+                updated.outfalls[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
+                origGround[id] = rg
+            }
+        }
+        for i in updated.storages.indices {
+            let id = updated.storages[i].id
+            if let g = fetchedGroundByNode[id] {
+                let rg = (g * 100.0).rounded() / 100.0
+                updated.storages[i].groundRaw = rg
+                updated.storages[i].groundDesign = nil
+                updated.storages[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
+                updated.storages[i].maxDepth = max(cover, 3.0)
+                origGround[id] = rg
+            }
+        }
+        if designed && !insertedIDs.isEmpty {
+            interpolateInsertedNodesGroundRaw(&updated, insertedIDs: insertedIDs, baseGround: origGround)
+            for i in updated.junctions.indices where insertedIDs.contains(updated.junctions[i].id) {
+                let rg = updated.junctions[i].effectiveGroundRaw
+                updated.junctions[i].groundDesign = nil
+                updated.junctions[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
+                updated.junctions[i].maxDepth = cover
+            }
+        }
+        for i in updated.conduits.indices {
+            updated.conduits[i].inOffset = 0
+            updated.conduits[i].outOffset = 0
+        }
+        OSMNetworkBuilder.orientSWMMConduitsDownhill(&updated)
+
+        if designed && policy == .resetAndRedesign {
+            let redesigned = NetworkAutoDesigner().autoDesignSWMM(model: updated, standard: standard)
+            return SWMMPostDesignElevationResult(
+                model: redesigned.model,
+                designResult: redesigned,
+                wasBlocked: false,
+                message: "Updated elevations from \(sourceName) and re-ran \(standard.shortName) Auto-Design."
+            )
+        }
+
+        return SWMMPostDesignElevationResult(
+            model: updated,
+            designResult: nil,
+            wasBlocked: false,
+            message: "Updated SWMM terrain elevations from \(sourceName) (\(String(format: "%.1f", cover)) \(updated.options.flowUnits.isSI ? "m" : "ft") cover) & oriented downhill."
+        )
+    }
+
+    private static func interpolateInsertedNodesGroundRaw(
+        _ model: inout SWMMModel,
+        insertedIDs: Set<String>,
+        baseGround: [String: Double]
+    ) {
+        guard !insertedIDs.isEmpty else { return }
+        var adj: [String: [(neighbor: String, length: Double)]] = [:]
+        for c in model.conduits {
+            adj[c.fromNode, default: []].append((c.toNode, max(1.0, c.length)))
+            adj[c.toNode, default: []].append((c.fromNode, max(1.0, c.length)))
+        }
+        var visitedInserted: Set<String> = []
+        var interpGround: [String: Double] = [:]
+
+        for startID in insertedIDs where !visitedInserted.contains(startID) {
+            let neighbors = adj[startID] ?? []
+            guard neighbors.count == 2 else { continue }
+
+            func walk(from prev: String, first: String, firstLen: Double) -> (anchor: String, chain: [(id: String, cumLen: Double)], totalLen: Double) {
+                var curr = first
+                var prevNode = prev
+                var chain: [(id: String, cumLen: Double)] = []
+                var dist = firstLen
+                var guardCount = 0
+                while insertedIDs.contains(curr) && guardCount < 500 {
+                    guardCount += 1
+                    chain.append((curr, dist))
+                    guard let nextEdge = (adj[curr] ?? []).first(where: { $0.neighbor != prevNode }) else { break }
+                    prevNode = curr
+                    curr = nextEdge.neighbor
+                    dist += nextEdge.length
+                }
+                return (curr, chain, dist)
+            }
+
+            let left = walk(from: startID, first: neighbors[0].neighbor, firstLen: neighbors[0].length)
+            let right = walk(from: startID, first: neighbors[1].neighbor, firstLen: neighbors[1].length)
+            guard let gLeft = baseGround[left.anchor], let gRight = baseGround[right.anchor] else { continue }
+            let totalLen = max(1e-6, left.totalLen + right.totalLen)
+
+            interpGround[startID] = ((gLeft + (left.totalLen / totalLen) * (gRight - gLeft)) * 100.0).rounded() / 100.0
+            visitedInserted.insert(startID)
+
+            for item in left.chain {
+                let dFromLeft = left.totalLen - item.cumLen
+                interpGround[item.id] = ((gLeft + (dFromLeft / totalLen) * (gRight - gLeft)) * 100.0).rounded() / 100.0
+                visitedInserted.insert(item.id)
+            }
+            for item in right.chain {
+                let dFromLeft = left.totalLen + item.cumLen
+                interpGround[item.id] = ((gLeft + (dFromLeft / totalLen) * (gRight - gLeft)) * 100.0).rounded() / 100.0
+                visitedInserted.insert(item.id)
+            }
+        }
+
+        for i in model.junctions.indices {
+            if let g = interpGround[model.junctions[i].id] {
+                model.junctions[i].groundRaw = g
+            }
+        }
+    }
+}
+
+public enum SWMMPostDesignElevationPolicy: String, Sendable {
+    case block
+    case updateOriginalAndInterpolate
+    case resetAndRedesign
+}
+
+public struct SWMMPostDesignElevationResult: Sendable {
+    public let model: SWMMModel
+    public let designResult: SWMMAutoDesignResult?
+    public let wasBlocked: Bool
+    public let message: String
 }

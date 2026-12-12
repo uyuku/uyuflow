@@ -203,6 +203,24 @@ public final class AppState: ObservableObject {
         lastSWMMAutoDesignResult?.infeasibleConduitIDs ?? []
     }
 
+    public var groundFitReviewSWMMNodeIDs: Set<String> {
+        lastSWMMAutoDesignResult?.groundFitReviewNodeIDs ?? []
+    }
+
+    public var directionConflictSWMMConduitIDs: Set<String> {
+        if let r = lastSWMMAutoDesignResult {
+            return Set(r.rawGroundClimbingConduitIDs)
+        }
+        return Set(NetworkReviewer.analyzeRawTerrainOrientation(model: swmmModel).climbingConduitIDs)
+    }
+
+    public var rawTerrainBasinSWMMNodeIDs: Set<String> {
+        if let r = lastSWMMAutoDesignResult {
+            return r.rawTerrainBasinNodeIDs
+        }
+        return Set(NetworkReviewer.analyzeRawTerrainOrientation(model: swmmModel).basins.map(\.nodeID))
+    }
+
     // Undo / Redo
     @Published public var undoStack: [NetworkModel] = []
     @Published public var redoStack: [NetworkModel] = []
@@ -1353,51 +1371,61 @@ public final class AppState: ObservableObject {
         lastRunMessage = "Fetching terrain elevations..."
         let crs = projectCRS
         if engineMode == .swmm {
+            let isDesigned = ElevationService.isDesignedSWMMModel(swmmModel, hasDesignResult: lastSWMMAutoDesignResult != nil)
+            var chosenPolicy: SWMMPostDesignElevationPolicy = .resetAndRedesign
+            if isDesigned {
+                // T1: Block Get Altitudes after Auto-Design with a clear warning and safe alternatives.
+                let alert = NSAlert()
+                alert.messageText = "Sewer Auto-Design Already Applied"
+                alert.informativeText = "This sewer network has graded inverts, drop offsets, and/or inserted spacing manholes from Auto-Design. Fetching raw terrain elevations directly would overwrite graded inverts and wipe the design."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Cancel (Keep Design)")
+                alert.addButton(withTitle: "Update Original Ground & Re-Run Auto-Design")
+                alert.addButton(withTitle: "Update Original Ground Only (Keep Graded Inverts)")
+                let response = alert.runModal()
+                switch response {
+                case .alertFirstButtonReturn:
+                    isFetchingElevations = false
+                    lastRunMessage = "Cancelled Get Altitudes — existing Auto-Design preserved"
+                    return
+                case .alertSecondButtonReturn:
+                    chosenPolicy = .resetAndRedesign
+                default:
+                    chosenPolicy = .updateOriginalAndInterpolate
+                }
+            }
             let swmmSnap = swmmModel
+            let policy = chosenPolicy
+            let standard = designStandard
             Task.detached {
                 do {
                     let updated = try await ElevationService().populateNodeElevations(swmmModel: swmmSnap, crs: crs)
+                    var fetchedGround: [String: Double] = [:]
+                    for j in updated.junctions { fetchedGround[j.id] = j.groundRaw ?? j.invertElev }
+                    for o in updated.outfalls { fetchedGround[o.id] = o.groundRaw ?? o.invertElev }
+                    for s in updated.storages { fetchedGround[s.id] = s.groundRaw ?? s.invertElev }
+
+                    let outcome = ElevationService.applyFetchedSWMMElevations(
+                        to: swmmSnap,
+                        fetchedGroundByNode: fetchedGround,
+                        sourceName: updated.elevationSource,
+                        resolutionMeters: updated.elevationResolutionMeters,
+                        hasDesignResult: isDesigned,
+                        policy: policy,
+                        standard: standard
+                    )
                     await MainActor.run {
-                        let jMap = Dictionary(updated.junctions.map { ($0.id, $0.groundRaw ?? $0.invertElev) }, uniquingKeysWith: { first, _ in first })
-                        let oMap = Dictionary(updated.outfalls.map { ($0.id, $0.groundRaw ?? $0.invertElev) }, uniquingKeysWith: { first, _ in first })
-                        let sMap = Dictionary(updated.storages.map { ($0.id, $0.groundRaw ?? $0.invertElev) }, uniquingKeysWith: { first, _ in first })
-                        let cover = updated.options.flowUnits.isSI ? 2.5 : 8.0
                         self.mutateSWMM { m in
-                            m.elevationSource = updated.elevationSource
-                            m.elevationResolutionMeters = updated.elevationResolutionMeters
-                            for i in m.junctions.indices {
-                                if let ground = jMap[m.junctions[i].id] {
-                                    m.junctions[i].groundRaw = (ground * 100).rounded() / 100.0
-                                    m.junctions[i].groundDesign = nil
-                                    m.junctions[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
-                                    m.junctions[i].maxDepth = cover
-                                }
-                            }
-                            for i in m.outfalls.indices {
-                                if let ground = oMap[m.outfalls[i].id] {
-                                    m.outfalls[i].groundRaw = (ground * 100).rounded() / 100.0
-                                    m.outfalls[i].groundDesign = nil
-                                    m.outfalls[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
-                                }
-                            }
-                            for i in m.storages.indices {
-                                if let ground = sMap[m.storages[i].id] {
-                                    m.storages[i].groundRaw = (ground * 100).rounded() / 100.0
-                                    m.storages[i].groundDesign = nil
-                                    m.storages[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
-                                    m.storages[i].maxDepth = max(cover, 3.0)
-                                }
-                            }
-                            // Clear stale drop offsets before re-orienting downhill so leftover offsets never create adverse slopes
-                            for i in m.conduits.indices {
-                                m.conduits[i].inOffset = 0
-                                m.conduits[i].outOffset = 0
-                            }
-                            OSMNetworkBuilder.orientSWMMConduitsDownhill(&m)
+                            m = outcome.model
                         }
-                        self.lastSWMMAutoDesignResult = nil
+                        if let redesign = outcome.designResult {
+                            self.swmmResults = redesign.results
+                            self.lastSWMMAutoDesignResult = redesign
+                        } else if !isDesigned {
+                            self.lastSWMMAutoDesignResult = nil
+                        }
                         self.isFetchingElevations = false
-                        self.lastRunMessage = "Updated SWMM terrain elevations from \(updated.elevationSource) (\(String(format: "%.1f", cover)) \(updated.options.flowUnits.isSI ? "m" : "ft") cover), cleared stale offsets & oriented downhill"
+                        self.lastRunMessage = outcome.message
                     }
                 } catch {
                     await MainActor.run {
