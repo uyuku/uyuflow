@@ -81,11 +81,13 @@ enum Section18Tests {
             designStandard: .ilbank
         )
         do {
-            let epBundle = try packager.packageEPANET(model: epRun1.model, results: epRun1.results, options: aiOpts)
+            let epBundle = try packager.packageEPANET(model: epRun1.model, results: epRun1.results, options: aiOpts, designResult: epRun1)
             check(epBundle.zipData.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04]), "EPANET AI bundle has valid PKZIP local header")
             check(epBundle.zipData.range(of: Data([0x50, 0x4B, 0x01, 0x02])) != nil, "EPANET AI bundle has valid PKZIP central directory")
             check(epBundle.zipData.range(of: Data([0x50, 0x4B, 0x05, 0x06])) != nil, "EPANET AI bundle has valid PKZIP EOCD")
-            check(epBundle.includedFiles.count == 6, "EPANET AI bundle includes all 6 files (got \(epBundle.includedFiles.count))")
+            check(epBundle.includedFiles.count == 8, "EPANET AI bundle includes all 8 files including 05_COMPLIANCE_SUMMARY.json & 06_DESIGN_LOG.md (got \(epBundle.includedFiles.count))")
+            check(epBundle.includedFiles.contains { $0.name == "05_COMPLIANCE_SUMMARY.json" }, "EPANET AI bundle includes 05_COMPLIANCE_SUMMARY.json")
+            check(epBundle.includedFiles.contains { $0.name == "06_DESIGN_LOG.md" }, "EPANET AI bundle includes 06_DESIGN_LOG.md")
             check(epBundle.promptMarkdown.contains("Check peak velocities"), "EPANET AI instructions include engineer prompt")
 
             let swBundle = try packager.packageSWMM(model: swRun1.model, results: swRun1.results, options: aiOpts, designResult: swRun1)
@@ -430,6 +432,127 @@ enum Section18Tests {
         check(t7Oversized != nil && (t7Oversized?.detail.contains("Ø300 mm") ?? false) && (t7Oversized?.detail.contains("200 mm") ?? false),
               "T7: Oversized-for-flow finding explains working minimum Ø300 mm vs standard Dmin 200 mm")
 
-        print("   -> Idempotency, Healing, Part D (1–9), Round-2 (T1–T7), AI Export .zip & Map API Settings OK")
+        // 18i. EPANET Pressurized-Water Engineering Self-Tests (E1–E5)
+        print("18i. Running EPANET Pressurized-Water Self-Tests (E1–E5)...")
+
+        // E1: US Customary (GPM / psi / ft) unit fidelity — psi != ft, PRV setting in psi, reservoir head lift in ft
+        var epUS = NetworkModel()
+        epUS.hydraulics.flowUnits = .gpm
+        epUS.hydraulics.headlossFormula = .hw
+        epUS.reservoirs = [Reservoir(id: "R-1", x: 0, y: 0, totalHead: 550.0)]
+        epUS.junctions = [
+            Junction(id: "J-1", x: 500, y: 0, elevation: 400.0, baseDemand: 150.0),
+            Junction(id: "J-LOW", x: 1000, y: 0, elevation: 150.0, baseDemand: 200.0)
+        ]
+        epUS.pipes = [
+            Pipe(id: "P-1", startNode: "R-1", endNode: "J-1", length: 500, diameter: 8, roughness: 130),
+            Pipe(id: "P-2", startNode: "J-1", endNode: "J-LOW", length: 500, diameter: 8, roughness: 130)
+        ]
+        let e1Res = designer.autoDesignEPANET(model: epUS, standard: .awwa)
+        check(e1Res.results.succeeded, "E1: US Customary (GPM/psi/ft) EPANET Auto-Design converged")
+        check(e1Res.prvsAdded >= 1, "E1: US Customary high-pressure valley (>80 psi) triggered PRV placement")
+        if let prv = e1Res.model.valves.first(where: { $0.valveType == .prv }), let settingVal = Double(prv.setting) {
+            // Mid-slope PRV vault setting is in psi (~14–80 psi), NOT ft (>100 ft), delivering ~60 psi at J-LOW
+            check(settingVal >= 10.0 && settingVal <= 85.0, "E1: US Customary PRV setting is in psi (got \(String(format: "%.1f", settingVal)) psi, not ft)")
+        }
+        if let jLowP = e1Res.results.nodeValue(id: "J-LOW", parameter: .pressure, period: 0, model: e1Res.model) {
+            check(jLowP >= 35.0 && jLowP <= 80.0, "E1: J-LOW valley pressure regulated into AWWA psi window (got \(String(format: "%.1f", jLowP)) psi)")
+        }
+        check(e1Res.maxPressure <= 85.0, "E1: US Customary max pressure reduced to compliant psi range (got \(String(format: "%.1f", e1Res.maxPressure)) psi)")
+
+        // E2: EPANET Auto-Design idempotency & log reconciliation across standard switches
+        let e2Run1 = designer.autoDesignEPANET(model: epRepeat, standard: .ilbank)
+        let e2Run2 = designer.autoDesignEPANET(model: e2Run1.model, standard: .awwa)
+        let e2Run3 = designer.autoDesignEPANET(model: e2Run2.model, standard: .ilbank)
+        check(e2Run1.results.succeeded && e2Run2.results.succeeded && e2Run3.results.succeeded, "E2: Repeated EPANET Auto-Design (İLBANK -> AWWA -> İLBANK) all converged")
+        check(e2Run3.model.valves.count == e2Run1.model.valves.count, "E2: Idempotent PRV count across standard switches (\(e2Run3.model.valves.count) == \(e2Run1.model.valves.count))")
+        check(e2Run3.model.pumps.count == e2Run1.model.pumps.count, "E2: Idempotent booster pump count across standard switches (\(e2Run3.model.pumps.count) == \(e2Run1.model.pumps.count))")
+        check(e2Run1.upsizeLog.allSatisfy { entry in
+            e2Run1.model.pipes.first(where: { $0.id == entry.pipeID }).map { abs($0.diameter - entry.newDiameter) < 0.05 } ?? false
+        }, "E2: Every upsizeLog entry matches final model pipe diameter")
+
+        // E3: EPANET post-design Get Altitudes guard (block, preserve HGL/towers/vaults, resetAndRedesign)
+        var e3Model = e2Run1.model
+        e3Model.tanks.append(Tank(id: "T-TOWER", x: 200, y: 100, elevation: 185.0, initLevel: 5, minLevel: 1, maxLevel: 10, diameter: 15))
+        check(ElevationService.isDesignedEPANETModel(e3Model), "E3: Designed EPANET model detected by isDesignedEPANETModel")
+        let fakeDEM: [String: Double] = [
+            "R-SRC": 120.0,
+            "T-TOWER": 130.0,
+            "J-1": 136.5,
+            "J-2": 121.5,
+            "J-VAL": 66.5
+        ]
+        let e3Blocked = ElevationService.applyFetchedEPANETElevations(
+            to: e3Model, fetchedGroundByNode: fakeDEM, sourceName: "Test DEM", resolutionMeters: 30.0,
+            hasDesignResult: true, policy: .block
+        )
+        check(e3Blocked.wasBlocked && e3Blocked.model.junctions == e3Model.junctions, "E3: .block preserves EPANET design untouched")
+        let origResHead = e3Model.reservoirs.first?.totalHead ?? 0
+        let e3Preserve = ElevationService.applyFetchedEPANETElevations(
+            to: e3Model, fetchedGroundByNode: fakeDEM, sourceName: "Test DEM", resolutionMeters: 30.0,
+            hasDesignResult: true, policy: .updateJunctionsPreserveHGL
+        )
+        check(!e3Preserve.wasBlocked, "E3: .updateJunctionsPreserveHGL succeeds")
+        check(abs((e3Preserve.model.reservoirs.first?.totalHead ?? 0) - origResHead) < 1e-6, "E3: Reservoir totalHead HGL preserved (never dropped to 120 m bare ground)")
+        check(abs((e3Preserve.model.tanks.first(where: { $0.id == "T-TOWER" })?.elevation ?? 0) - 185.0) < 1e-6, "E3: Elevated tank tower elevation (185 m) preserved above 130 m ground")
+        check(abs((e3Preserve.model.junctions.first(where: { $0.id == "J-1" })?.elevation ?? 0) - 136.5) < 1e-6, "E3: Regular demand junction J-1 updated to 136.5 m")
+        let e3Redesign = ElevationService.applyFetchedEPANETElevations(
+            to: e3Model, fetchedGroundByNode: fakeDEM, sourceName: "Test DEM", resolutionMeters: 30.0,
+            hasDesignResult: true, policy: .resetAndRedesign, standard: .ilbank
+        )
+        check(!e3Redesign.wasBlocked && (e3Redesign.designResult?.results.succeeded ?? false), "E3: .resetAndRedesign cleanly re-runs EPANET Auto-Design")
+
+        // E4: EPANET Error 220 valve topology check + post-simulation EPS compliance audit
+        var e4Bad = NetworkModel()
+        e4Bad.hydraulics.flowUnits = .lps
+        e4Bad.reservoirs = [Reservoir(id: "R-1", x: 0, y: 0, totalHead: 105.0)]
+        e4Bad.junctions = [
+            Junction(id: "J-HIGH", x: 100, y: 0, elevation: 120.0, baseDemand: 10.0),
+            Junction(id: "J-LOW", x: 200, y: 0, elevation: 20.0, baseDemand: 10.0)
+        ]
+        e4Bad.valves = [Valve(id: "V-BAD", startNode: "R-1", endNode: "J-HIGH", diameter: 150, valveType: .prv, setting: "40")]
+        e4Bad.pipes = [Pipe(id: "P-TINY", startNode: "J-HIGH", endNode: "J-LOW", length: 100, diameter: 50, roughness: 130)]
+        let e4PreRev = NetworkReviewer().review(model: e4Bad, results: nil, standard: .ilbank)
+        check(e4PreRev.issues.contains { $0.title.contains("Error 220") && $0.severity == .error }, "E4: NetworkReviewer catches EPANET Error 220 (valve directly connected to reservoir)")
+        var e4SimModel = NetworkModel()
+        e4SimModel.hydraulics.flowUnits = .lps
+        e4SimModel.reservoirs = [Reservoir(id: "R-1", x: 0, y: 0, totalHead: 110.0)]
+        e4SimModel.junctions = [
+            Junction(id: "J-NEG", x: 100, y: 0, elevation: 125.0, baseDemand: 15.0),
+            Junction(id: "J-OVER", x: 200, y: 0, elevation: 10.0, baseDemand: 15.0)
+        ]
+        e4SimModel.pipes = [
+            Pipe(id: "P-1", startNode: "R-1", endNode: "J-NEG", length: 100, diameter: 50, roughness: 130),
+            Pipe(id: "P-2", startNode: "R-1", endNode: "J-OVER", length: 100, diameter: 200, roughness: 130)
+        ]
+        let e4Sim = EpanetEngine().run(model: e4SimModel)
+        let e4Comp = NetworkReviewer().reviewEPANETCompliance(model: e4SimModel, results: e4Sim, standard: .ilbank)
+        let e4FullRev = NetworkReviewer().review(model: e4SimModel, results: e4Sim, standard: .ilbank)
+        check(e4Comp.negativePressureNodeIDs.contains("J-NEG"), "E4: EPANET compliance flags negative pressure at J-NEG")
+        check(e4Comp.highPressureNodeIDs.contains("J-OVER"), "E4: EPANET compliance flags over-pressure at J-OVER (>80 m)")
+        check(e4Comp.undersizedMainPipeIDs.contains("P-1"), "E4: EPANET compliance flags undersized main P-1 (50 mm < 100 mm)")
+        check(e4FullRev.issues.contains { $0.title.contains("Negative pressure") && $0.severity == .error }, "E4: Post-sim negative pressure surfaced in NetworkReviewReport")
+
+        // E5: EPANET AI Export 8-file bundle, EPS peak CSV columns, BOQ timestamp, and design-log consistency guard
+        let e5Bundle = try! packager.packageEPANET(model: e2Run1.model, results: e2Run1.results, options: aiOpts, designResult: e2Run1)
+        let e5Text = String(data: e5Bundle.zipData, encoding: .isoLatin1) ?? ""
+        check(e5Bundle.includedFiles.count == 8, "E5: EPANET AI bundle contains 8 files")
+        check(e5Text.contains("MinPressure,MaxPressure") && e5Text.contains("PeakFlow,SimVelocity,PeakVelocity,SimUnitHeadloss,PeakUnitHeadloss"),
+              "E5: EPANET CSV includes EPS min/max pressure & peak velocity/headloss columns")
+        check(e5Text.contains("Recomputed from exported model at"), "E5: EPANET 04_STANDARDS_AND_BOQ.md includes recomputed timestamp")
+        var e5Tampered = e2Run1.model
+        if let logged = e2Run1.upsizeLog.first ?? e2Run1.downsizeLog.first,
+           let idx = e5Tampered.pipes.firstIndex(where: { $0.id == logged.pipeID }) {
+            e5Tampered.pipes[idx].diameter += 50.0
+            var threwE5 = false
+            do {
+                _ = try packager.packageEPANET(model: e5Tampered, results: e2Run1.results, options: aiOpts, designResult: e2Run1)
+            } catch AIExportError.designLogConsistencyMismatch {
+                threwE5 = true
+            } catch {}
+            check(threwE5, "E5: EPANET AIExportPackager throws designLogConsistencyMismatch when logged pipe diameter != final model")
+        }
+
+        print("   -> Idempotency, Healing, Part D (1–9), Round-2 (T1–T7), EPANET (E1–E5), AI Export .zip & Map API Settings OK")
     }
 }

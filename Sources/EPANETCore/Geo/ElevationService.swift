@@ -172,34 +172,45 @@ public struct ElevationService: Sendable {
         return all
     }
 
-    /// Populates ground elevations on all nodes in `model` using `crs`.
-    public func populateNodeElevations(model: NetworkModel, crs: CRSDefinition) async throws -> NetworkModel {
+    /// Fetches raw DEM ground elevations per node ID in the EPANET model's length units (`m` or `ft`).
+    public func fetchNodeGroundElevations(
+        model: NetworkModel,
+        crs: CRSDefinition
+    ) async throws -> (groundByNode: [String: Double], sourceName: String, resolutionMeters: Double) {
         let tf = CoordinateTransform(crs: crs)
         let isSI = model.hydraulics.flowUnits.isSI
         let scale = isSI ? 1.0 : 3.280839895
 
+        var ids: [String] = []
         var coords: [GeoCoordinate] = []
-        coords.reserveCapacity(model.junctions.count + model.tanks.count + model.reservoirs.count)
-        for j in model.junctions { coords.append(tf.toWGS84(Point2D(x: j.x, y: j.y))) }
-        for t in model.tanks { coords.append(tf.toWGS84(Point2D(x: t.x, y: t.y))) }
-        for r in model.reservoirs { coords.append(tf.toWGS84(Point2D(x: r.x, y: r.y))) }
+        let total = model.junctions.count + model.tanks.count + model.reservoirs.count
+        ids.reserveCapacity(total)
+        coords.reserveCapacity(total)
+        for j in model.junctions { ids.append(j.id); coords.append(tf.toWGS84(Point2D(x: j.x, y: j.y))) }
+        for t in model.tanks { ids.append(t.id); coords.append(tf.toWGS84(Point2D(x: t.x, y: t.y))) }
+        for r in model.reservoirs { ids.append(r.id); coords.append(tf.toWGS84(Point2D(x: r.x, y: r.y))) }
 
-        let meters = try await fetchElevationsMeters(for: coords)
-        var updated = model
-        var offset = 0
-        for i in updated.junctions.indices {
-            updated.junctions[i].elevation = (meters[offset] * scale * 100).rounded() / 100.0
-            offset += 1
+        let fetched = try await fetchElevationsWithMetadata(for: coords)
+        var map: [String: Double] = [:]
+        for (idx, id) in ids.enumerated() where idx < fetched.meters.count {
+            map[id] = (fetched.meters[idx] * scale * 100.0).rounded() / 100.0
         }
-        for i in updated.tanks.indices {
-            updated.tanks[i].elevation = (meters[offset] * scale * 100).rounded() / 100.0
-            offset += 1
-        }
-        for i in updated.reservoirs.indices {
-            updated.reservoirs[i].totalHead = (meters[offset] * scale * 100).rounded() / 100.0
-            offset += 1
-        }
-        return updated
+        return (map, fetched.sourceName, fetched.resolutionMeters)
+    }
+
+    /// Populates ground elevations on all nodes in `model` using `crs`, safely preserving reservoir supply HGL
+    /// (never dropping totalHead to bare ground) and elevated tank tower height.
+    public func populateNodeElevations(model: NetworkModel, crs: CRSDefinition) async throws -> NetworkModel {
+        let fetched = try await fetchNodeGroundElevations(model: model, crs: crs)
+        let outcome = Self.applyFetchedEPANETElevations(
+            to: model,
+            fetchedGroundByNode: fetched.groundByNode,
+            sourceName: fetched.sourceName,
+            resolutionMeters: fetched.resolutionMeters,
+            hasDesignResult: false,
+            policy: .updateJunctionsPreserveHGL
+        )
+        return outcome.model
     }
 
     /// Populates ground/invert elevations and raw ground provenance on all nodes in a SWMM model using `crs`.
@@ -463,6 +474,115 @@ public struct ElevationService: Sendable {
             }
         }
     }
+    // MARK: - E3: EPANET Post-Design Elevation Guard (Preserve Reservoir HGL, Elevated Tanks & PRV/Booster Vaults)
+
+    public static func isDesignedEPANETModel(_ model: NetworkModel, hasDesignResult: Bool = false) -> Bool {
+        if hasDesignResult { return true }
+        if model.valves.contains(where: { $0.description.lowercased().contains("auto-placed") || $0.id.hasPrefix("PRV-") }) { return true }
+        if model.pumps.contains(where: { $0.description.lowercased().contains("auto-placed") || $0.id.hasPrefix("PMP-BOOST-") }) { return true }
+        if model.tanks.contains(where: { $0.description.lowercased().contains("auto-placed") || $0.id.hasPrefix("T-HILL-") }) { return true }
+        return false
+    }
+
+    public static func isAutoVaultJunction(_ j: Junction) -> Bool {
+        j.id.hasPrefix("J-PRV-IN-") || j.id.hasPrefix("J-PRV-OUT-")
+            || j.id.hasPrefix("J-PMP-IN-") || j.id.hasPrefix("J-PMP-OUT-")
+            || j.description.lowercased().contains("auto-placed")
+    }
+
+    /// Applies fetched DEM ground elevations to an EPANET model safely under the chosen post-design policy (E3).
+    /// Never collapses Reservoir totalHead to bare ground (which would zero out system pressure), never drops
+    /// elevated water towers to ground, and never overwrites calibrated PRV/Booster vault elevations with DEM noise.
+    public static func applyFetchedEPANETElevations(
+        to current: NetworkModel,
+        fetchedGroundByNode: [String: Double],
+        sourceName: String,
+        resolutionMeters: Double,
+        hasDesignResult: Bool,
+        policy: EPANETPostDesignElevationPolicy = .block,
+        standard: DesignStandard = .ilbank
+    ) -> EPANETPostDesignElevationResult {
+        let designed = isDesignedEPANETModel(current, hasDesignResult: hasDesignResult)
+        if designed && policy == .block {
+            return EPANETPostDesignElevationResult(
+                model: current,
+                designResult: nil,
+                wasBlocked: true,
+                message: "Get Altitudes blocked: this water network has calibrated Auto-Design HGL/PRVs/boosters. Fetching raw DEM altitudes directly would shift pressure zones."
+            )
+        }
+
+        let isSI = current.hydraulics.flowUnits.isSI
+        let lenScale = isSI ? 1.0 : 3.280839895
+        let defaultHeadOffset = 35.0 * lenScale // 35 m (~115 ft) default supply head above ground when reservoir had no head
+
+        var updated = current
+        var updatedJunctions = 0
+
+        // 1. Update regular demand/street junctions from DEM; skip auto-placed PRV/booster vault junctions
+        for i in updated.junctions.indices {
+            let j = updated.junctions[i]
+            if isAutoVaultJunction(j) { continue }
+            if let g = fetchedGroundByNode[j.id] {
+                updated.junctions[i].elevation = (g * 100.0).rounded() / 100.0
+                updatedJunctions += 1
+            }
+        }
+
+        // 2. Tanks: preserve elevated tower height (if tank already sits above ground, keep its elevated base!)
+        for i in updated.tanks.indices {
+            let t = updated.tanks[i]
+            if t.description.lowercased().contains("auto-placed") || t.id.hasPrefix("T-HILL-") { continue }
+            if let g = fetchedGroundByNode[t.id] {
+                if t.elevation <= 0.01 || t.elevation < g {
+                    updated.tanks[i].elevation = (g * 100.0).rounded() / 100.0
+                }
+            }
+        }
+
+        // 3. Reservoirs: NEVER overwrite totalHead with bare ground elevation!
+        //    Keep existing HGL if it sits above the new ground; otherwise lift to ground + 35 m.
+        let maxJunctionGround = updated.junctions.filter { !isAutoVaultJunction($0) }.map(\.elevation).max() ?? 0.0
+        for i in updated.reservoirs.indices {
+            let r = updated.reservoirs[i]
+            if let g = fetchedGroundByNode[r.id] {
+                let minSafeHGL = ((max(g, maxJunctionGround) + defaultHeadOffset) * 100.0).rounded() / 100.0
+                if policy == .resetAndRedesign || r.totalHead <= g + 1.0 * lenScale {
+                    updated.reservoirs[i].totalHead = max(r.totalHead, minSafeHGL)
+                }
+            }
+        }
+
+        if designed && policy == .resetAndRedesign {
+            let redesigned = NetworkAutoDesigner().autoDesignEPANET(model: updated, standard: standard)
+            return EPANETPostDesignElevationResult(
+                model: redesigned.model,
+                designResult: redesigned,
+                wasBlocked: false,
+                message: "Updated junction ground elevations from \(sourceName) and re-ran \(standard.shortName) Water Auto-Design."
+            )
+        }
+
+        return EPANETPostDesignElevationResult(
+            model: updated,
+            designResult: nil,
+            wasBlocked: false,
+            message: "Updated elevations for \(updatedJunctions) junction(s) from \(sourceName) while preserving reservoir HGL, elevated tanks & PRV/booster vaults."
+        )
+    }
+}
+
+public enum EPANETPostDesignElevationPolicy: String, Sendable {
+    case block
+    case updateJunctionsPreserveHGL
+    case resetAndRedesign
+}
+
+public struct EPANETPostDesignElevationResult: Sendable {
+    public let model: NetworkModel
+    public let designResult: EPANETAutoDesignResult?
+    public let wasBlocked: Bool
+    public let message: String
 }
 
 public enum SWMMPostDesignElevationPolicy: String, Sendable {

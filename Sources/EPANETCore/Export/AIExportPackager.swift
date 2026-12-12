@@ -51,14 +51,23 @@ public struct AIExportPackager: Sendable {
         model: NetworkModel,
         results: SimulationResults?,
         period: Int = 0,
-        options: AIExportOptions
+        options: AIExportOptions,
+        designResult: EPANETAutoDesignResult? = nil
     ) throws -> AIExportBundle {
         let safeBase = Self.sanitizeFilename(options.projectName.isEmpty ? "WaterNetwork" : options.projectName)
         let inpName = "\(safeBase).inp"
         let inpText = INPWriter().serialize(model)
-        let review = NetworkReviewer().review(model: model)
+        let reviewer = NetworkReviewer()
+        let review = reviewer.review(model: model, results: results, standard: options.designStandard)
+        let compliance = reviewer.reviewEPANETCompliance(
+            model: model,
+            results: results,
+            standard: options.designStandard,
+            designResult: designResult
+        )
         let cost = PipeUnitCostCatalog().estimateEPANETCost(model: model)
         let criteria = options.designStandard.criteria
+        let exportTimestamp = ISO8601DateFormatter().string(from: Date())
 
         var entries: [(name: String, data: Data)] = []
 
@@ -67,6 +76,7 @@ public struct AIExportPackager: Sendable {
             model: model,
             results: results,
             review: review,
+            compliance: compliance,
             cost: cost,
             criteria: criteria,
             options: options
@@ -75,7 +85,7 @@ public struct AIExportPackager: Sendable {
         entries.append((inpName, Data(inpText.utf8)))
 
         if options.includeDiagnostics {
-            let diag = formatReviewMarkdown(review, title: "EPANET 2.3 Network Diagnostics")
+            let diag = formatEPANETDiagnosticsMarkdown(review: review, compliance: compliance)
             entries.append(("01_NETWORK_DIAGNOSTICS.md", Data(diag.utf8)))
         }
 
@@ -84,13 +94,25 @@ public struct AIExportPackager: Sendable {
             entries.append(("02_SIMULATION_REPORT.md", Data(simDoc.utf8)))
         }
 
+        let csv = formatEPANETElementsCSV(model: model, results: results, period: period)
         if options.includeElementsCSV {
-            let csv = formatEPANETElementsCSV(model: model, results: results, period: period)
             entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
         }
 
-        let boq = formatEPANETStandardsAndBOQ(model: model, criteria: criteria, cost: cost)
+        let boq = formatEPANETStandardsAndBOQ(model: model, criteria: criteria, cost: cost, timestamp: exportTimestamp)
         entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
+
+        // E5: Export consistency check — fail if upsizeLog/downsizeLog disagrees with final model, CSV, or BOQ
+        try validateEPANETDesignLogConsistency(compliance: compliance, model: model, results: results, csv: csv, boq: boq)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let complianceJSON = try? encoder.encode(compliance) {
+            entries.append(("05_COMPLIANCE_SUMMARY.json", complianceJSON))
+        }
+
+        let designLog = formatEPANETDesignLogMarkdown(compliance: compliance, model: model)
+        entries.append(("06_DESIGN_LOG.md", Data(designLog.utf8)))
 
         let zipData = PureSwiftZIPWriter.createArchive(entries: entries)
         let manifest = entries.map { ($0.name, $0.data.count) }
@@ -177,50 +199,59 @@ public struct AIExportPackager: Sendable {
         model: NetworkModel,
         results: SimulationResults?,
         review: NetworkReviewReport,
+        compliance: EPANETComplianceReport,
         cost: NetworkCostEstimate,
         criteria: HydraulicDesignCriteria,
         options: AIExportOptions
     ) -> String {
         let q = options.engineerQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         let userGoal = q.isEmpty
-            ? "Review this water distribution network, diagnose any hydraulic or topological problems (low/high pressures, excessive velocities/headlosses, disconnected nodes, or pump/PRV issues), and produce a fixed, ready-to-import `\(inpName)` file."
+            ? "Review this pressurized water distribution network across all EPS periods, diagnose any negative/low/high pressures, excessive velocities/headlosses, Error 220 valve topology issues, or booster/PRV zoning problems, and produce a fixed, ready-to-import `\(inpName)` file."
             : q
 
         let simStatus: String = {
             guard let r = results else { return "Not run yet" }
             if !r.succeeded { return "FAILED — \(r.errorMessage ?? "see 02_SIMULATION_REPORT.md")" }
-            return "Succeeded (\(r.periodCount) periods, \(r.warnings.count) warning(s))"
+            return "Succeeded (\(r.periodCount) periods, \(compliance.epanetReportWarnings.count) warning(s))"
+        }()
+        let pRangeDesc: String = {
+            guard let lo = compliance.minObservedPressure, let hi = compliance.maxObservedPressure else { return "n/a" }
+            return String(format: "%.1f–%.1f %@", lo, hi, compliance.pressureUnit)
         }()
 
         return """
-        # AI Hydraulic Engineering Assistant Context — EPANET 2.3 (`uyuflow`)
+        # Role
+        Pressurized water distribution design reviewer for EPANET 2.3 networks generated by uyuflow.
+        Objective order: (1) hydraulic validity & zero negative pressures, (2) compliance with the active standard across all EPS periods,
+        (3) pressure zoning, tank turnover & water age, (4) cost.
 
         ## Engineer's Request
         \(userGoal)
 
-        ## Project Overview
+        ## Project Snapshot
         - **Engine**: OWA-EPANET 2.3 (Pressurized Water Distribution)
-        - **Network File**: `\(inpName)`
-        - **Flow Units**: `\(model.hydraulics.flowUnits.rawValue)` | **Headloss Formula**: `\(model.hydraulics.headlossFormula.rawValue)` | **Demand Model**: `\(model.hydraulics.demandModel.rawValue)`
+        - **Network File**: `\(inpName)` (`\(model.hydraulics.flowUnits.rawValue)` | `\(model.hydraulics.headlossFormula.rawValue)` | `\(model.hydraulics.demandModel.rawValue)`)
         - **Elements**: \(model.junctions.count) junctions, \(model.reservoirs.count) reservoirs, \(model.tanks.count) tanks, \(model.pipes.count) pipes, \(model.pumps.count) pumps, \(model.valves.count) valves
-        - **Simulation Status**: \(simStatus)
-        - **Diagnostics Summary**: \(review.errorCount) error(s), \(review.warningCount) warning(s), \(review.infoCount) info
-        - **Active Design Standard**: \(criteria.standard.rawValue) (P: \(String(format: "%.1f–%.1f", criteria.minOperatingPressureM, criteria.maxStaticPressureM)) m, Vmax: \(String(format: "%.2f", criteria.maxWaterVelocityMS)) m/s, Jmax: \(String(format: "%.1f", criteria.maxUnitHeadlossMPerKm)) m/km, Dmin: \(String(format: "%.0f", criteria.minWaterMainMM)) mm)
-        - **Estimated Cost**: $\(Int(cost.totalCostUSD)) (\(String(format: "%.0f", cost.totalLengthMeters)) m total pipe)
+        - **Simulation Status**: \(simStatus) | Observed P: \(pRangeDesc) | Vmax: \(String(format: "%.2f", compliance.maxObservedVelocity)) \(compliance.velocityUnit)
+        - **Active Standard**: \(criteria.standard.rawValue) (P: \(String(format: "%.1f–%.1f", compliance.minOperatingPressureLimit, compliance.maxStaticPressureLimit)) \(compliance.pressureUnit), V: \(String(format: "%.2f–%.2f", compliance.minVelocityLimit, compliance.maxVelocityLimit)) \(compliance.velocityUnit), Jmax: \(String(format: "%.1f", criteria.maxUnitHeadlossMPerKm)) m/km, Dmin: \(String(format: "%.0f", criteria.minWaterMainMM)) mm)
+        - **Pre-Audit Summary**: \(review.errorCount) error(s), \(compliance.negativePressureNodeIDs.count) negative-P, \(compliance.lowPressureNodeIDs.count) low-P, \(compliance.highPressureNodeIDs.count) high-P, \(compliance.highVelocityPipeIDs.count) high-V, \(compliance.highHeadlossPipeIDs.count) high-J, \(compliance.error220ValveIDs.count) Error-220 valve(s), Est. $\(Int(cost.totalCostUSD))
 
-        ## Files Included in This Bundle
+        ## Inputs Included in This Bundle
         1. `\(inpName)` — Full EPANET 2.3 input file (exact project state).
-        2. `01_NETWORK_DIAGNOSTICS.md` — Pre-simulation topology & engineering checks.
+        2. `01_NETWORK_DIAGNOSTICS.md` — Pre-simulation topology, Error 220 & EPS hydraulic compliance checks.
         3. `02_SIMULATION_REPORT.md` — Computed pressure/velocity summary and full EPANET status report.
-        4. `03_ELEMENTS_AND_RESULTS.csv` — Complete node & link table with geometry and simulation results.
-        5. `04_STANDARDS_AND_BOQ.md` — Municipal standard limits and diameter Bill of Quantities.
+        4. `03_ELEMENTS_AND_RESULTS.csv` — Complete node & link table with geometry, snapshot results, and EPS min/max peaks.
+        5. `04_STANDARDS_AND_BOQ.md` — Municipal standard limits and recomputed diameter/appurtenance Bill of Quantities.
+        6. `05_COMPLIANCE_SUMMARY.json` — Machine-readable EPANET compliance metrics and violation element IDs.
+        7. `06_DESIGN_LOG.md` — Pipe upsize/downsize log, auto-placed PRVs/boosters/tanks, and residual pressure violations.
 
         ## Rules When Editing `\(inpName)`
         1. Return a **complete, valid EPANET 2.2/2.3 `.inp` file** (not a partial snippet) so the engineer can open it directly in `uyuflow`.
         2. Preserve all `[COORDINATES]` and `[VERTICES]` so the network stays georeferenced on Apple Maps.
-        3. Never introduce duplicate node/link IDs, self-loops (`Node1 == Node2`), or dangling node references.
-        4. If adding pumps or PRVs, include required `[CURVES]` and dedicated inlet/outlet junctions so EPANET does not raise Error 220 (valve connected to another valve/pump/reservoir).
-        5. List every parameter change you made (pipe diameters, roughness, PRV settings, pump curves, elevations) in a short changelog above the `.inp` file.
+        3. Never invent missing demands, fire-flow requirements, C-factors, or pump curves — list missing engineering inputs as explicit questions.
+        4. Never introduce duplicate node/link IDs, self-loops (`Node1 == Node2`), dangling references, or Error 220 valve connections (valves directly attached to reservoirs, tanks, pumps, or other valves).
+        5. Respect unit conventions: in US Customary units (`GPM`/`CFS`/`MGD`), elevations and heads are in `ft` while pressures and PRV settings are in `psi` (`1 psi = 2.307 ft`).
+        6. Mark any metric not re-simulated in EPANET as `unverified`, and include a Findings table + Changelog above the `.inp` file.
         """
     }
 
@@ -467,35 +498,90 @@ public struct AIExportPackager: Sendable {
         return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func formatEPANETDiagnosticsMarkdown(review: NetworkReviewReport, compliance: EPANETComplianceReport) -> String {
+        var out = formatReviewMarkdown(review, title: "EPANET 2.3 Network Diagnostics")
+        out += "\n## Pressurized Water Compliance & EPS Audit (\(compliance.standard))\n\n"
+        out += String(format: "- **Total Pipe Length**: %.1f m across %d pipes, %d junctions, %d pumps, %d valves, %d tanks, %d reservoirs\n", compliance.totalLengthMeters, compliance.pipeCount, compliance.junctionCount, compliance.pumpCount, compliance.valveCount, compliance.tankCount, compliance.reservoirCount)
+        if let lo = compliance.minObservedPressure, let hi = compliance.maxObservedPressure {
+            out += String(format: "- **EPS Pressure Range**: %.2f to %.2f %@ (Limits: %.1f – %.1f %@)\n", lo, hi, compliance.pressureUnit, compliance.minOperatingPressureLimit, compliance.maxStaticPressureLimit, compliance.pressureUnit)
+        }
+        out += String(format: "- **Peak Velocity**: %.2f %@ (Limit: %.2f %@) | **Peak Unit Headloss**: %.2f m/km\n", compliance.maxObservedVelocity, compliance.velocityUnit, compliance.maxVelocityLimit, compliance.velocityUnit, compliance.maxObservedUnitHeadloss)
+        out += "- **Negative Pressure Nodes (< 0)**: \(compliance.negativePressureNodeIDs.count) \(Self.formatIDList(compliance.negativePressureNodeIDs))\n"
+        out += "- **Low Pressure Nodes**: \(compliance.lowPressureNodeIDs.count) \(Self.formatIDList(compliance.lowPressureNodeIDs))\n"
+        out += "- **High Pressure Nodes**: \(compliance.highPressureNodeIDs.count) \(Self.formatIDList(compliance.highPressureNodeIDs))\n"
+        out += "- **High Velocity Pipes**: \(compliance.highVelocityPipeIDs.count) \(Self.formatIDList(compliance.highVelocityPipeIDs))\n"
+        out += "- **High Unit Headloss Pipes**: \(compliance.highHeadlossPipeIDs.count) \(Self.formatIDList(compliance.highHeadlossPipeIDs))\n"
+        out += "- **Undersized Water Mains**: \(compliance.undersizedMainPipeIDs.count) \(Self.formatIDList(compliance.undersizedMainPipeIDs))\n"
+        out += "- **Low-Velocity / Stagnant Mains**: \(compliance.lowVelocityPipeIDs.count) \(Self.formatIDList(compliance.lowVelocityPipeIDs))\n"
+        out += "- **EPANET Error 220 Valves (Connected to Reservoir/Tank)**: \(compliance.error220ValveIDs.count) \(Self.formatIDList(compliance.error220ValveIDs))\n"
+        out += "\n## Raw EPANET Status Report Warnings / Errors\n"
+        if compliance.epanetReportErrors.isEmpty && compliance.epanetReportWarnings.isEmpty {
+            out += "None.\n"
+        } else {
+            for e in compliance.epanetReportErrors { out += "- [ERROR] \(e)\n" }
+            for w in compliance.epanetReportWarnings { out += "- [WARNING] \(w)\n" }
+        }
+        return out
+    }
+
     private func formatEPANETElementsCSV(model: NetworkModel, results: SimulationResults?, period: Int) -> String {
-        var lines = ["Kind,ID,FromNode,ToNode,ElevationOrHead,BaseDemand,Length,Diameter,Roughness,StatusOrSetting,SimHead,SimPressure,SimFlow,SimVelocity,SimUnitHeadloss"]
+        var lines = ["Kind,ID,FromNode,ToNode,ElevationOrHead,BaseDemand,Length,Diameter,Roughness,StatusOrSetting,SimHead,SimPressure,MinPressure,MaxPressure,SimFlow,PeakFlow,SimVelocity,PeakVelocity,SimUnitHeadloss,PeakUnitHeadloss"]
+        let pCount = max(1, results?.periodCount ?? 0)
+
+        func nodePressurePeaks(_ id: String) -> (minP: Double?, maxP: Double?) {
+            guard let res = results, res.succeeded, res.periodCount > 0 else { return (nil, nil) }
+            var lo = Double.infinity, hi = -Double.infinity
+            for p in 0..<pCount {
+                if let v = res.nodeValue(id: id, parameter: .pressure, period: p, model: model), v.isFinite {
+                    lo = min(lo, v); hi = max(hi, v)
+                }
+            }
+            return (lo.isFinite ? lo : nil, hi.isFinite ? hi : nil)
+        }
+
+        func linkPeaks(_ id: String) -> (peakQ: Double?, peakV: Double?, peakHL: Double?) {
+            guard let res = results, res.succeeded, res.periodCount > 0 else { return (nil, nil, nil) }
+            var hiQ = 0.0, hiV = 0.0, hiHL = 0.0
+            for p in 0..<pCount {
+                if let q = res.linkValue(id: id, parameter: .flow, period: p, model: model), q.isFinite { hiQ = max(hiQ, abs(q)) }
+                if let v = res.linkValue(id: id, parameter: .velocity, period: p, model: model), v.isFinite { hiV = max(hiV, abs(v)) }
+                if let hl = res.linkValue(id: id, parameter: .unitHeadloss, period: p, model: model), hl.isFinite { hiHL = max(hiHL, abs(hl)) }
+            }
+            return (hiQ, hiV, hiHL)
+        }
+
         for j in model.junctions {
             let h = results?.nodeValue(id: j.id, parameter: .head, period: period, model: model)
             let p = results?.nodeValue(id: j.id, parameter: .pressure, period: period, model: model)
-            lines.append("Junction,\(j.id),,,\(fmt(j.elevation)),\(fmt(j.baseDemand)),,,,,\(fmtOpt(h)),\(fmtOpt(p)),,,")
+            let pk = nodePressurePeaks(j.id)
+            lines.append("Junction,\(j.id),,,\(fmt(j.elevation)),\(fmt(j.baseDemand)),,,,,\(fmtOpt(h)),\(fmtOpt(p)),\(fmtOpt(pk.minP)),\(fmtOpt(pk.maxP)),,,,,,")
         }
         for r in model.reservoirs {
             let h = results?.nodeValue(id: r.id, parameter: .head, period: period, model: model)
-            lines.append("Reservoir,\(r.id),,,\(fmt(r.totalHead)),,,,,,\(fmtOpt(h)),,,,")
+            lines.append("Reservoir,\(r.id),,,\(fmt(r.totalHead)),,,,,,\(fmtOpt(h)),,,,,,,,,")
         }
         for t in model.tanks {
             let h = results?.nodeValue(id: t.id, parameter: .head, period: period, model: model)
             let p = results?.nodeValue(id: t.id, parameter: .pressure, period: period, model: model)
-            lines.append("Tank,\(t.id),,,\(fmt(t.elevation)),,,,\(fmt(t.diameter)),,\(fmtOpt(h)),\(fmtOpt(p)),,,")
+            let pk = nodePressurePeaks(t.id)
+            lines.append("Tank,\(t.id),,,\(fmt(t.elevation)),,,,\(fmt(t.diameter)),,\(fmtOpt(h)),\(fmtOpt(p)),\(fmtOpt(pk.minP)),\(fmtOpt(pk.maxP)),,,,,,")
         }
         for p in model.pipes {
             let q = results?.linkValue(id: p.id, parameter: .flow, period: period, model: model)
             let v = results?.linkValue(id: p.id, parameter: .velocity, period: period, model: model)
             let hl = results?.linkValue(id: p.id, parameter: .unitHeadloss, period: period, model: model)
-            lines.append("Pipe,\(p.id),\(p.startNode),\(p.endNode),,,\(fmt(p.length)),\(fmt(p.diameter)),\(fmt(p.roughness)),\(p.initialStatus.rawValue),,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(hl))")
+            let pk = linkPeaks(p.id)
+            lines.append("Pipe,\(p.id),\(p.startNode),\(p.endNode),,,\(fmt(p.length)),\(fmt(p.diameter)),\(fmt(p.roughness)),\(p.initialStatus.rawValue),,,,,\(fmtOpt(q)),\(fmtOpt(pk.peakQ)),\(fmtOpt(v)),\(fmtOpt(pk.peakV)),\(fmtOpt(hl)),\(fmtOpt(pk.peakHL))")
         }
         for pm in model.pumps {
             let q = results?.linkValue(id: pm.id, parameter: .flow, period: period, model: model)
-            lines.append("Pump,\(pm.id),\(pm.startNode),\(pm.endNode),,,,,,\(pm.pumpCurve),,,\(fmtOpt(q)),,")
+            let pk = linkPeaks(pm.id)
+            lines.append("Pump,\(pm.id),\(pm.startNode),\(pm.endNode),,,,,,\(pm.pumpCurve),,,,,\(fmtOpt(q)),\(fmtOpt(pk.peakQ)),,,,")
         }
         for v in model.valves {
             let q = results?.linkValue(id: v.id, parameter: .flow, period: period, model: model)
-            lines.append("Valve-\(v.valveType.rawValue),\(v.id),\(v.startNode),\(v.endNode),,,,\(fmt(v.diameter)),,\(v.setting),,,\(fmtOpt(q)),,")
+            let pk = linkPeaks(v.id)
+            lines.append("Valve-\(v.valveType.rawValue),\(v.id),\(v.startNode),\(v.endNode),,,,\(fmt(v.diameter)),,\(v.setting),,,,,\(fmtOpt(q)),\(fmtOpt(pk.peakQ)),,,,")
         }
         return lines.joined(separator: "\n")
     }
@@ -586,21 +672,141 @@ public struct AIExportPackager: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    private func formatEPANETStandardsAndBOQ(model: NetworkModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate) -> String {
+    private func formatEPANETStandardsAndBOQ(model: NetworkModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate, timestamp: String) -> String {
+        let isSI = model.hydraulics.flowUnits.isSI
+        let diamUnit = isSI ? "mm" : "in"
+        let lenUnit = isSI ? "m" : "ft"
         var byDiam: [Int: Double] = [:]
         for p in model.pipes {
             let key = Int(p.diameter.rounded())
             byDiam[key, default: 0] += p.length
         }
         var out = "# Design Standard & Bill of Quantities\n\n"
+        out += "- **BOQ & Cost Status**: Recomputed from exported model at `\(timestamp)`\n"
         out += "- **Standard**: \(criteria.standard.rawValue)\n"
         out += String(format: "- **Operating Pressure**: %.1f – %.1f m\n", criteria.minOperatingPressureM, criteria.maxStaticPressureM)
         out += String(format: "- **Velocity**: %.2f – %.2f m/s | **Max Unit Headloss**: %.1f m/km\n\n", criteria.minWaterVelocityMS, criteria.maxWaterVelocityMS, criteria.maxUnitHeadlossMPerKm)
-        out += "## Pipe Quantities\n| Diameter | Total Length |\n|---|---|\n"
+        out += "## Pipe Quantities\n| Diameter (\(diamUnit)) | Total Length (\(lenUnit)) |\n|---|---|\n"
         for d in byDiam.keys.sorted() {
             out += String(format: "| Ø%d | %.1f |\n", d, byDiam[d] ?? 0)
         }
-        out += String(format: "\n- **Pipe Cost**: $%.0f\n- **Excavation Cost**: $%.0f\n- **Appurtenances (PRVs/Pumps/Tanks)**: $%.0f\n- **Estimated Total**: $%.0f\n", cost.pipeCostUSD, cost.excavationCostUSD, cost.appurtenanceCostUSD, cost.totalCostUSD)
+        out += String(format: "\n- **Appurtenances**: %d Valve(s), %d Pump(s), %d Tank(s)\n", model.valves.count, model.pumps.count, model.tanks.count)
+        out += String(format: "- **Pipe Cost**: $%.0f\n- **Excavation Cost**: $%.0f\n- **Appurtenances (PRVs/Pumps/Tanks)**: $%.0f\n- **Estimated Total**: $%.0f\n", cost.pipeCostUSD, cost.excavationCostUSD, cost.appurtenanceCostUSD, cost.totalCostUSD)
+        return out
+    }
+
+    /// E5: Export consistency check comparing EPANET upsizeLog/downsizeLog against the final model, CSV, and BOQ.
+    private func validateEPANETDesignLogConsistency(
+        compliance: EPANETComplianceReport,
+        model: NetworkModel,
+        results: SimulationResults?,
+        csv: String,
+        boq: String
+    ) throws {
+        let allEntries = compliance.upsizeLog + compliance.downsizeLog
+        guard !allEntries.isEmpty else { return }
+
+        let pipeMap = Dictionary(uniqueKeysWithValues: model.pipes.map { ($0.id, $0) })
+        var csvDiamByID: [String: Double] = [:]
+        for line in csv.components(separatedBy: .newlines).dropFirst() {
+            let cols = line.split(separator: ",", omittingEmptySubsequences: false)
+            if cols.count > 7, cols[0] == "Pipe", let d = Double(cols[7]) {
+                csvDiamByID[String(cols[1])] = d
+            }
+        }
+
+        for entry in allEntries {
+            guard let p = pipeMap[entry.pipeID] else {
+                throw AIExportError.designLogConsistencyMismatch("Logged pipe \(entry.pipeID) does not exist in final EPANET model.")
+            }
+            if abs(p.diameter - entry.newDiameter) > 1e-2 {
+                throw AIExportError.designLogConsistencyMismatch(
+                    String(format: "Pipe %@ logged diameter %.2f != final model diameter %.2f.", entry.pipeID, entry.newDiameter, p.diameter)
+                )
+            }
+            if let csvD = csvDiamByID[entry.pipeID], abs(csvD - entry.newDiameter) > 1e-2 {
+                throw AIExportError.designLogConsistencyMismatch(
+                    String(format: "Pipe %@ logged diameter %.2f != CSV diameter %.2f.", entry.pipeID, entry.newDiameter, csvD)
+                )
+            }
+            let dInt = Int(entry.newDiameter.rounded())
+            if !boq.contains("Ø\(dInt)") {
+                throw AIExportError.designLogConsistencyMismatch("Pipe \(entry.pipeID) logged diameter Ø\(dInt) missing from BOQ.")
+            }
+            if let sim = results, sim.succeeded, sim.periodCount > 0 {
+                var peakQ = 0.0
+                for per in 0..<sim.periodCount {
+                    if let q = sim.linkValue(id: entry.pipeID, parameter: .flow, period: per, model: model) {
+                        peakQ = max(peakQ, abs(q))
+                    }
+                }
+                if abs(peakQ - entry.peakFlow) > max(0.2, peakQ * 0.05) {
+                    throw AIExportError.designLogConsistencyMismatch(
+                        String(format: "Pipe %@ logged peak flow %.2f != final simulation peak flow %.2f.", entry.pipeID, entry.peakFlow, peakQ)
+                    )
+                }
+            }
+        }
+    }
+
+    private func formatEPANETDesignLogMarkdown(compliance: EPANETComplianceReport, model: NetworkModel) -> String {
+        let isSI = model.hydraulics.flowUnits.isSI
+        let diamUnit = isSI ? "mm" : "in"
+        let flowUnit = model.hydraulics.flowUnits.rawValue
+        let velUnit = compliance.velocityUnit
+
+        var out = "# EPANET Auto-Design Log\n\n"
+        out += "- **Standard**: \(compliance.standard) (`\(compliance.flowUnits)` / `\(compliance.headlossFormula)`)\n"
+        out += "- **Upsized Pipes Logged**: \(compliance.upsizeLog.count) | **Downsized Pipes Logged**: \(compliance.downsizeLog.count)\n"
+        out += "- **Appurtenances Added (PRVs/Boosters/Tanks)**: \(compliance.appurtenancesAdded.count)\n"
+        out += "- **Residual Pressure Violations**: \(compliance.residualViolations.count)\n\n"
+
+        out += "## 1. Pipe Upsize Log (Final Model)\n"
+        if compliance.upsizeLog.isEmpty {
+            out += "No pipes were upsized in the final model.\n\n"
+        } else {
+            out += "| Pipe | Old D (\(diamUnit)) | New D (\(diamUnit)) | Peak Flow (\(flowUnit)) | Peak V (\(velUnit)) | Peak J (m/km) | Rule |\n"
+            out += "|---|---|---|---|---|---|---|\n"
+            for e in compliance.upsizeLog {
+                out += String(format: "| %@ | %.1f | %.1f | %.2f | %.2f | %.2f | %@ |\n", e.pipeID, e.oldDiameter, e.newDiameter, e.peakFlow, e.peakVelocity, e.peakUnitHeadloss, e.rule)
+            }
+            out += "\n"
+        }
+
+        out += "## 2. Pipe Downsize Log (Final Model)\n"
+        if compliance.downsizeLog.isEmpty {
+            out += "No pipes were downsized in the final model.\n\n"
+        } else {
+            out += "| Pipe | Old D (\(diamUnit)) | New D (\(diamUnit)) | Peak Flow (\(flowUnit)) | Peak V (\(velUnit)) | Peak J (m/km) | Rule |\n"
+            out += "|---|---|---|---|---|---|---|\n"
+            for e in compliance.downsizeLog {
+                out += String(format: "| %@ | %.1f | %.1f | %.2f | %.2f | %.2f | %@ |\n", e.pipeID, e.oldDiameter, e.newDiameter, e.peakFlow, e.peakVelocity, e.peakUnitHeadloss, e.rule)
+            }
+            out += "\n"
+        }
+
+        out += "## 3. Auto-Placed Appurtenances (PRVs, Booster Pumps, Tanks)\n"
+        if compliance.appurtenancesAdded.isEmpty {
+            out += "No PRVs, booster pumps, or balancing tanks were added.\n\n"
+        } else {
+            out += "| Kind | ID | Upstream | Downstream | Setting / Head | Reason |\n"
+            out += "|---|---|---|---|---|---|\n"
+            for a in compliance.appurtenancesAdded {
+                out += "| \(a.kind) | \(a.elementID) | \(a.upstreamNode) | \(a.downstreamNode) | \(a.settingOrHead) | \(a.reason) |\n"
+            }
+            out += "\n"
+        }
+
+        out += "## 4. Residual Pressure Violations\n"
+        if compliance.residualViolations.isEmpty {
+            out += "None — all junctions remained within operating pressure limits across all EPS periods.\n"
+        } else {
+            out += "| Node | Issue | Observed | Limit | Engineer Options |\n"
+            out += "|---|---|---|---|---|\n"
+            for v in compliance.residualViolations {
+                out += String(format: "| %@ | %@ | %.2f %@ | %.2f %@ | %@ |\n", v.nodeID, v.violationType, v.observedPressure, v.unit, v.limitPressure, v.unit, v.options.joined(separator: "; "))
+            }
+        }
         return out
     }
 

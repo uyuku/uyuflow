@@ -71,12 +71,20 @@ struct AIExportSheet: View {
                         .font(.caption)
                     Label("04_STANDARDS_AND_BOQ.md — Active standard limits & recomputed BOQ", systemImage: "list.bullet.rectangle")
                         .font(.caption)
-                    if state.engineMode == .swmm {
-                        Label("05_COMPLIANCE_SUMMARY.json — Machine-readable compliance, continuity & infeasible reaches", systemImage: "curlybraces")
-                            .font(.caption)
-                        Label("06_DESIGN_LOG.md — Conduit upsize log, infeasible reaches & ground-fit table", systemImage: "doc.plaintext")
-                            .font(.caption)
-                    }
+                    Label(
+                        state.engineMode == .swmm
+                            ? "05_COMPLIANCE_SUMMARY.json — Machine-readable compliance, continuity & infeasible reaches"
+                            : "05_COMPLIANCE_SUMMARY.json — Machine-readable EPS pressure, velocity, headloss & Error 220 audit",
+                        systemImage: "curlybraces"
+                    )
+                    .font(.caption)
+                    Label(
+                        state.engineMode == .swmm
+                            ? "06_DESIGN_LOG.md — Conduit upsize/downsize log, infeasible reaches & ground-fit table"
+                            : "06_DESIGN_LOG.md — Pipe upsize/downsize log, PRVs/boosters/tanks & residual pressure warnings",
+                        systemImage: "doc.plaintext"
+                    )
+                    .font(.caption)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -141,7 +149,8 @@ struct AIExportSheet: View {
                 model: state.model,
                 results: state.results,
                 period: state.currentPeriod,
-                options: opts
+                options: opts,
+                designResult: state.lastEPANETAutoDesignResult
             )
         }
     }

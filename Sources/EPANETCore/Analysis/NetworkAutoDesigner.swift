@@ -312,6 +312,87 @@ public struct PipeUnitCostCatalog: Sendable {
     }
 }
 
+public struct EPANETPipeSizingLogEntry: Codable, Sendable, Hashable {
+    public let pipeID: String
+    public let oldDiameter: Double
+    public let newDiameter: Double
+    public let peakFlow: Double
+    public let peakVelocity: Double
+    public let peakUnitHeadloss: Double
+    public let rule: String
+    public let action: String
+
+    public init(
+        pipeID: String,
+        oldDiameter: Double,
+        newDiameter: Double,
+        peakFlow: Double,
+        peakVelocity: Double,
+        peakUnitHeadloss: Double,
+        rule: String,
+        action: String
+    ) {
+        self.pipeID = pipeID
+        self.oldDiameter = oldDiameter
+        self.newDiameter = newDiameter
+        self.peakFlow = peakFlow
+        self.peakVelocity = peakVelocity
+        self.peakUnitHeadloss = peakUnitHeadloss
+        self.rule = rule
+        self.action = action
+    }
+}
+
+public struct EPANETAppurtenanceLogEntry: Codable, Sendable, Hashable {
+    public let kind: String
+    public let elementID: String
+    public let upstreamNode: String
+    public let downstreamNode: String
+    public let settingOrHead: String
+    public let reason: String
+
+    public init(
+        kind: String,
+        elementID: String,
+        upstreamNode: String,
+        downstreamNode: String,
+        settingOrHead: String,
+        reason: String
+    ) {
+        self.kind = kind
+        self.elementID = elementID
+        self.upstreamNode = upstreamNode
+        self.downstreamNode = downstreamNode
+        self.settingOrHead = settingOrHead
+        self.reason = reason
+    }
+}
+
+public struct EPANETPressureViolation: Codable, Sendable, Hashable {
+    public let nodeID: String
+    public let violationType: String
+    public let observedPressure: Double
+    public let limitPressure: Double
+    public let unit: String
+    public let options: [String]
+
+    public init(
+        nodeID: String,
+        violationType: String,
+        observedPressure: Double,
+        limitPressure: Double,
+        unit: String,
+        options: [String]
+    ) {
+        self.nodeID = nodeID
+        self.violationType = violationType
+        self.observedPressure = observedPressure
+        self.limitPressure = limitPressure
+        self.unit = unit
+        self.options = options
+    }
+}
+
 public struct EPANETAutoDesignResult: Sendable {
     public let standard: DesignStandard
     public let model: NetworkModel
@@ -328,6 +409,11 @@ public struct EPANETAutoDesignResult: Sendable {
     public let maxVelocity: Double
     public let estimatedCostUSD: Double
     public let costSavedUSD: Double
+    public let costEstimate: NetworkCostEstimate
+    public let upsizeLog: [EPANETPipeSizingLogEntry]
+    public let downsizeLog: [EPANETPipeSizingLogEntry]
+    public let appurtenancesAdded: [EPANETAppurtenanceLogEntry]
+    public let residualViolations: [EPANETPressureViolation]
     public let summary: String
 }
 
@@ -559,31 +645,58 @@ public struct NetworkAutoDesigner: Sendable {
         allowHilltopTank: Bool = true,
         optimizeCost: Bool = true
     ) -> EPANETAutoDesignResult {
-        var model = inputModel
+        var sanitizedInput = Self.sanitizeEPANETTopology(inputModel)
+        Self.collapseAutoPlacedEPANETAppurtenances(&sanitizedInput)
+        var model = sanitizedInput
         let engine = EpanetEngine()
         let costCatalog = PipeUnitCostCatalog()
         let isSI = model.hydraulics.flowUnits.isSI
-        let lenScale = isSI ? 1.0 : 3.280839895
-        let velScale = isSI ? 1.0 : 3.280839895
-        let diamScale = isSI ? 1.0 : (1.0 / 25.4) // mm -> inches
+        let lenScale = isSI ? 1.0 : 3.280839895             // m -> ft
+        let velScale = isSI ? 1.0 : 3.280839895             // m/s -> ft/s
+        let diamScale = isSI ? 1.0 : (1.0 / 25.4)           // mm -> inches
+        let pressureScale = isSI ? 1.0 : 1.42233433         // m H2O -> psi
+        let pressureToHead = isSI ? 1.0 : 2.3066587         // psi -> ft (or mSS -> m)
+        let flowScaleFromLPS: Double = {
+            switch model.hydraulics.flowUnits {
+            case .lps: return 1.0
+            case .lpm: return 60.0
+            case .mld: return 0.0864
+            case .cmh: return 3.6
+            case .cmd: return 86.4
+            case .cms: return 0.001
+            case .cfs: return 0.0353147
+            case .gpm: return 15.8503
+            case .mgd: return 0.0228245
+            case .imgd: return 0.0190053
+            case .afd: return 0.0700456
+            }
+        }()
 
         let stdDiams = criteria.waterStandardDiametersMM.map { $0 * diamScale }
         let minMainD = criteria.minWaterMainMM * diamScale
 
-        var pipesUpsized = 0
-        var pipesDownsized = 0
         var prvsAdded = 0
         var boostersAdded = 0
         var tanksAdded = 0
         var reservoirAdjusted = false
+        var appurtenancesAdded: [EPANETAppurtenanceLogEntry] = []
+
+        // Track initial diameters and sizing rules for final reconciliation
+        var initialDiameters: [String: Double] = [:]
+        var upsizeRuleByPipe: [String: String] = [:]
+        var downsizeRuleByPipe: [String: String] = [:]
 
         // 1. Baseline: snap street mains to standard diameters (>= minMain) and assign materials
         for i in model.pipes.indices {
-            let isLateral = model.pipes[i].description.lowercased().contains("lateral") || model.pipes[i].id.hasPrefix("L-")
+            let pid = model.pipes[i].id
+            initialDiameters[pid] = model.pipes[i].diameter
+            let isLateral = model.pipes[i].description.lowercased().contains("lateral") || pid.hasPrefix("L-")
             if !isLateral {
                 let target = max(minMainD, model.pipes[i].diameter)
                 let snapped = stdDiams.first(where: { $0 >= target - 1e-6 }) ?? stdDiams.last!
-                if snapped > model.pipes[i].diameter + 1e-3 { pipesUpsized += 1 }
+                if snapped > model.pipes[i].diameter + 1e-3 {
+                    upsizeRuleByPipe[pid] = "Minimum water main standard (\(Int(criteria.minWaterMainMM)) mm)"
+                }
                 model.pipes[i].diameter = snapped
             }
             if model.hydraulics.headlossFormula == .hw {
@@ -627,7 +740,9 @@ public struct NetworkAutoDesigner: Sendable {
                             if model.hydraulics.headlossFormula == .hw {
                                 model.pipes[i].roughness = criteria.waterMaterial(forDiameterMM: nextD / diamScale).roughnessHW
                             }
-                            pipesUpsized += 1
+                            upsizeRuleByPipe[pid] = peakV > maxVelLimit
+                                ? String(format: "Velocity %.2f > %.2f %@", peakV, maxVelLimit, isSI ? "m/s" : "ft/s")
+                                : String(format: "Unit headloss %.1f > %.1f", peakHL, criteria.maxUnitHeadlossMPerKm)
                             changed = true
                         }
                     } else if iter <= 2 && !isLateral && pid != "P-SRC" && peakV < minDownsizeVel && curD > minMainD + 1e-3 {
@@ -636,7 +751,7 @@ public struct NetworkAutoDesigner: Sendable {
                             if model.hydraulics.headlossFormula == .hw {
                                 model.pipes[i].roughness = criteria.waterMaterial(forDiameterMM: prevD / diamScale).roughnessHW
                             }
-                            pipesDownsized += 1
+                            downsizeRuleByPipe[pid] = String(format: "Low velocity %.2f < %.2f %@", peakV, minDownsizeVel, isSI ? "m/s" : "ft/s")
                             changed = true
                         }
                     }
@@ -652,17 +767,22 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 3. Tune auto-placed reservoir head (ONLY if doing so won't blow past maxStaticPressureM on the main zone;
-        //    otherwise let Step 3b insert a Hilltop Booster Pump!)
+        // 3. Tune auto-placed reservoir head (using proper psi <-> ft conversion in US Customary units!)
+        //    ONLY raise R-SRC if doing so won't blow past maxStaticPressureM on the main zone;
+        //    otherwise let Step 3b insert a Hilltop Booster Pump!
+        let minPLimit = criteria.minOperatingPressureM * pressureScale
+        let maxPLimit = criteria.maxStaticPressureM * pressureScale
+        let prvTargetP = criteria.targetPRVSettingM * pressureScale
+        let targetMinP = (criteria.minOperatingPressureM + 3.0) * pressureScale
+
         if sim.succeeded, let rIdx = model.reservoirs.firstIndex(where: { $0.id == "R-SRC" }) {
             let (minP, maxP) = Self.epanetPressureRange(model: model, sim: sim)
-            let targetMin = (criteria.minOperatingPressureM + 3.0) * lenScale
-            if minP < criteria.minOperatingPressureM * lenScale {
-                let delta = targetMin - minP
-                // Only raise R-SRC if the resulting max pressure stays <= maxStaticPressureM (otherwise let Step 3b place a Booster Pump)
-                if maxP + delta <= criteria.maxStaticPressureM * lenScale {
+            if minP < minPLimit {
+                let deltaP = targetMinP - minP
+                if maxP + deltaP <= maxPLimit {
+                    let deltaHead = deltaP * pressureToHead
                     var candidate = model
-                    candidate.reservoirs[rIdx].totalHead = ((candidate.reservoirs[rIdx].totalHead + delta) * 100).rounded() / 100.0
+                    candidate.reservoirs[rIdx].totalHead = ((candidate.reservoirs[rIdx].totalHead + deltaHead) * 100).rounded() / 100.0
                     let candSim = engine.run(model: candidate)
                     if candSim.succeeded {
                         model = candidate
@@ -670,11 +790,12 @@ public struct NetworkAutoDesigner: Sendable {
                         reservoirAdjusted = true
                     }
                 }
-            } else if maxP > criteria.maxStaticPressureM * lenScale && minP > targetMin + 2.0 * lenScale {
-                let trim = min(minP - targetMin, maxP - criteria.maxStaticPressureM * lenScale)
-                if trim > 2.0 * lenScale {
+            } else if maxP > maxPLimit && minP > targetMinP + 2.0 * pressureScale {
+                let trimP = min(minP - targetMinP, maxP - maxPLimit)
+                if trimP > 2.0 * pressureScale {
+                    let trimHead = trimP * pressureToHead
                     var candidate = model
-                    candidate.reservoirs[rIdx].totalHead = ((candidate.reservoirs[rIdx].totalHead - trim) * 100).rounded() / 100.0
+                    candidate.reservoirs[rIdx].totalHead = ((candidate.reservoirs[rIdx].totalHead - trimHead) * 100).rounded() / 100.0
                     let candSim = engine.run(model: candidate)
                     if candSim.succeeded {
                         model = candidate
@@ -687,7 +808,6 @@ public struct NetworkAutoDesigner: Sendable {
 
         // 3b. Auto Booster Pump & Hilltop Elevated Tank Placement for high-elevation pressure-deficient zones
         if sim.succeeded {
-            let minPLimit = criteria.minOperatingPressureM * lenScale
             var minNodeP: [String: Double] = [:]
             for j in model.junctions {
                 var lo = Double.infinity
@@ -740,17 +860,23 @@ public struct NetworkAutoDesigner: Sendable {
                         .filter { highZone.contains($0.id) }
                         .reduce(0.0) { $0 + max(0.0, $1.baseDemand) }
                     let worstHighP = highZone.compactMap { minNodeP[$0] }.min() ?? 0
-                    let targetBoost = max(12.0 * lenScale, min(65.0 * lenScale, (criteria.minOperatingPressureM + 10.0) * lenScale - worstHighP))
+                    let deficitHead = max(0.0, ((criteria.minOperatingPressureM + 10.0) * pressureScale - worstHighP) * pressureToHead)
+                    let targetBoostHead = max(12.0 * lenScale, min(65.0 * lenScale, deficitHead))
                     let activeCuts = Array(boostCuts.sorted(by: { $0.deficit > $1.deficit }).prefix(4))
-                    let qPerPump = max(5.0, (zoneDemand * 1.15) / Double(activeCuts.count))
+                    let minQFloor = 5.0 * flowScaleFromLPS
+                    let qPerPump = max(minQFloor, (zoneDemand * 1.15) / Double(activeCuts.count))
 
                     var addedPumps = 0
+                    var suctionIDs: [String] = []
+                    var pendingAppurtenances: [EPANETAppurtenanceLogEntry] = []
+
                     for cut in activeCuts {
                         guard let pIdx = trial.pipes.firstIndex(where: { $0.id == cut.pipeID }) else { continue }
                         let pipe = trial.pipes[pIdx]
                         guard let p1 = trial.nodeCoordinate(cut.lowSideID),
                               let p2 = trial.nodeCoordinate(cut.highSideID) else { continue }
                         let eLow = trial.junctions.first(where: { $0.id == cut.lowSideID })?.elevation
+                            ?? trial.tanks.first(where: { $0.id == cut.lowSideID })?.elevation
                             ?? trial.reservoirs.first(where: { $0.id == cut.lowSideID })?.totalHead ?? 0
                         let eHigh = trial.junctions.first(where: { $0.id == cut.highSideID })?.elevation ?? eLow
 
@@ -764,15 +890,15 @@ public struct NetworkAutoDesigner: Sendable {
                         let ptOut = Point2D(x: p1.x + 0.45 * (p2.x - p1.x), y: p1.y + 0.45 * (p2.y - p1.y))
                         let vaultElev = ((eLow + 0.35 * (eHigh - eLow)) * 100).rounded() / 100.0
 
-                        trial.junctions.append(Junction(id: inID, x: (ptIn.x * 100).rounded() / 100.0, y: (ptIn.y * 100).rounded() / 100.0, description: "Booster pump suction", elevation: vaultElev, baseDemand: 0))
-                        trial.junctions.append(Junction(id: outID, x: (ptOut.x * 100).rounded() / 100.0, y: (ptOut.y * 100).rounded() / 100.0, description: "Booster pump discharge", elevation: vaultElev, baseDemand: 0))
+                        trial.junctions.append(Junction(id: inID, x: (ptIn.x * 100).rounded() / 100.0, y: (ptIn.y * 100).rounded() / 100.0, description: "Auto-placed booster pump suction", elevation: vaultElev, baseDemand: 0))
+                        trial.junctions.append(Junction(id: outID, x: (ptOut.x * 100).rounded() / 100.0, y: (ptOut.y * 100).rounded() / 100.0, description: "Auto-placed booster pump discharge", elevation: vaultElev, baseDemand: 0))
                         trial.curves.append(DataCurve(
                             id: crvID,
                             curveType: .pump,
                             comment: "Auto-sized \(criteria.standard.shortName) booster curve",
                             points: [
-                                Point2D(x: 0.0, y: ((targetBoost * 1.33) * 10).rounded() / 10.0),
-                                Point2D(x: (qPerPump * 10).rounded() / 10.0, y: (targetBoost * 10).rounded() / 10.0),
+                                Point2D(x: 0.0, y: ((targetBoostHead * 1.33) * 10).rounded() / 10.0),
+                                Point2D(x: (qPerPump * 10).rounded() / 10.0, y: (targetBoostHead * 10).rounded() / 10.0),
                                 Point2D(x: (qPerPump * 2.0 * 10).rounded() / 10.0, y: 0.0)
                             ]
                         ))
@@ -795,6 +921,16 @@ public struct NetworkAutoDesigner: Sendable {
                             diameter: pipe.diameter,
                             roughness: pipe.roughness
                         ))
+                        if initialDiameters[tailID] == nil { initialDiameters[tailID] = initialDiameters[pipe.id] ?? pipe.diameter }
+                        suctionIDs.append(inID)
+                        pendingAppurtenances.append(EPANETAppurtenanceLogEntry(
+                            kind: "Booster Pump",
+                            elementID: pmpID,
+                            upstreamNode: cut.lowSideID,
+                            downstreamNode: cut.highSideID,
+                            settingOrHead: String(format: "H=%.1f %@, Q=%.1f %@", targetBoostHead, isSI ? "m" : "ft", qPerPump, model.hydraulics.flowUnits.rawValue),
+                            reason: String(format: "High-zone pressure deficit (min P < %.1f %@)", minPLimit, isSI ? "mSS" : "psi")
+                        ))
                         addedPumps += 1
                     }
 
@@ -803,10 +939,16 @@ public struct NetworkAutoDesigner: Sendable {
                         if boostSim.succeeded {
                             let (oldMinP, _) = Self.epanetPressureRange(model: model, sim: sim)
                             let (newMinP, _) = Self.epanetPressureRange(model: trial, sim: boostSim)
-                            if newMinP > oldMinP + 2.0 * lenScale {
+                            let suctionOK = suctionIDs.allSatisfy { sid in
+                                (0..<boostSim.periodCount).allSatisfy { p in
+                                    (boostSim.nodeValue(id: sid, parameter: .pressure, period: p, model: trial) ?? 0.0) >= -0.5
+                                }
+                            }
+                            if suctionOK && newMinP > oldMinP + 2.0 * pressureScale {
                                 model = trial
                                 sim = boostSim
                                 boostersAdded += addedPumps
+                                appurtenancesAdded.append(contentsOf: pendingAppurtenances)
 
                                 // Optionally attach a hilltop elevated balancing tank at the highest boosted junction
                                 if allowHilltopTank && highZone.count >= 2 && model.tanks.isEmpty,
@@ -830,7 +972,7 @@ public struct NetworkAutoDesigner: Sendable {
                                         id: riserID,
                                         startNode: topJ.id,
                                         endNode: tankID,
-                                        description: "Elevated tank riser",
+                                        description: "Auto-placed elevated tank riser",
                                         length: 20.0 * lenScale,
                                         diameter: max(minMainD, 200.0 * diamScale),
                                         roughness: criteria.waterMaterial(forDiameterMM: 200.0).roughnessHW
@@ -838,10 +980,18 @@ public struct NetworkAutoDesigner: Sendable {
                                     let tankSim = engine.run(model: tankTrial)
                                     if tankSim.succeeded {
                                         let (tMinP, _) = Self.epanetPressureRange(model: tankTrial, sim: tankSim)
-                                        if tMinP >= criteria.minOperatingPressureM * lenScale - 1.0 {
+                                        if tMinP >= minPLimit - 1.0 * pressureScale {
                                             model = tankTrial
                                             sim = tankSim
                                             tanksAdded += 1
+                                            appurtenancesAdded.append(EPANETAppurtenanceLogEntry(
+                                                kind: "Elevated Tank",
+                                                elementID: tankID,
+                                                upstreamNode: topJ.id,
+                                                downstreamNode: tankID,
+                                                settingOrHead: String(format: "Base=%.1f %@, Init=%.1f %@", tankBaseElev, isSI ? "m" : "ft", 6.0 * lenScale, isSI ? "m" : "ft"),
+                                                reason: "High-zone balancing storage at peak elevation node \(topJ.id)"
+                                            ))
                                         }
                                     }
                                 }
@@ -852,11 +1002,12 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 4. Pressure-Zone Cut-Set PRV Placement (handles both branched AND looped valley feeds!)
+        // 4. Pressure-Zone Cut-Set PRV Placement (handles branched & looped valley feeds, reservoirs/tanks, and all EPS periods)
         if sim.succeeded {
-            let maxPLimit = criteria.maxStaticPressureM * lenScale
-            let prvSetting = criteria.targetPRVSettingM * lenScale
-            let elevMap = Dictionary(model.junctions.map { ($0.id, $0.elevation) }, uniquingKeysWith: { a, _ in a })
+            var elevMap: [String: Double] = [:]
+            for j in model.junctions { elevMap[j.id] = j.elevation }
+            for t in model.tanks { elevMap[t.id] = t.elevation }
+            for r in model.reservoirs { elevMap[r.id] = r.totalHead }
 
             var maxNodeP: [String: Double] = [:]
             for j in model.junctions {
@@ -884,16 +1035,23 @@ public struct NetworkAutoDesigner: Sendable {
                     if sInLow == eInLow { continue }
                     let upID = sInLow ? pipe.endNode : pipe.startNode
                     let downID = sInLow ? pipe.startNode : pipe.endNode
-                    // CRITICAL: Only place a PRV if water actually flows FROM !lowZone INTO lowZone (never block uphill supply!).
-                    let hUp = sim.nodeValue(id: upID, parameter: .head, period: 0, model: model) ?? 0
-                    let hDown = sim.nodeValue(id: downID, parameter: .head, period: 0, model: model) ?? 0
-                    if hUp <= hDown + 1e-3 { continue }
+                    // CRITICAL: Only place a PRV if water flows FROM !lowZone INTO lowZone across simulated periods
+                    var forwardCount = 0
+                    var reverseCount = 0
+                    for p in 0..<sim.periodCount {
+                        let hUp = sim.nodeValue(id: upID, parameter: .head, period: p, model: model) ?? 0
+                        let hDown = sim.nodeValue(id: downID, parameter: .head, period: p, model: model) ?? 0
+                        if hUp > hDown + 1e-3 { forwardCount += 1 }
+                        else if hDown > hUp + 1e-3 { reverseCount += 1 }
+                    }
+                    if forwardCount == 0 || reverseCount > forwardCount { continue }
                     let downP = maxNodeP[downID] ?? 0
                     cutPipes.append((pipe.id, upID, downID, downP))
                 }
 
                 var trial = model
                 var addedInBatch = 0
+                var pendingPRVs: [EPANETAppurtenanceLogEntry] = []
                 var usedNodeIDs = Set(trial.allNodeIDs)
                 var usedLinkIDs = Set(trial.allLinkIDs)
                 func uniqueNodeID(_ base: String) -> String {
@@ -918,9 +1076,14 @@ public struct NetworkAutoDesigner: Sendable {
                           let eUp = elevMap[cut.upID], let eDown = elevMap[cut.downID] else { continue }
 
                     let auxInID = uniqueNodeID("J-PRV-IN-")
-                    let headUp = sim.nodeValue(id: cut.upID, parameter: .head, period: 0, model: model) ?? (eUp + 30.0 * lenScale)
+                    var maxHeadUp = eUp + 30.0 * lenScale
+                    for p in 0..<sim.periodCount {
+                        if let h = sim.nodeValue(id: cut.upID, parameter: .head, period: p, model: model) {
+                            maxHeadUp = max(maxHeadUp, h)
+                        }
+                    }
                     let safeUpstreamHeadGap = (criteria.maxStaticPressureM - 7.0) * lenScale
-                    let targetAuxElev = max(eDown + 1.0 * lenScale, min(eUp, headUp - safeUpstreamHeadGap))
+                    let targetAuxElev = max(eDown + 1.0 * lenScale, min(eUp, maxHeadUp - safeUpstreamHeadGap))
                     let elevSpan = max(1.0, abs(eUp - eDown))
                     let frac = max(0.20, min(0.75, abs(eUp - targetAuxElev) / elevSpan))
                     let auxInPt = Point2D(x: p1.x + frac * (p2.x - p1.x), y: p1.y + frac * (p2.y - p1.y))
@@ -931,19 +1094,20 @@ public struct NetworkAutoDesigner: Sendable {
                         id: auxInID,
                         x: (auxInPt.x * 100).rounded() / 100.0,
                         y: (auxInPt.y * 100).rounded() / 100.0,
-                        description: "PRV vault inlet",
+                        description: "Auto-placed PRV vault inlet",
                         elevation: (targetAuxElev * 100).rounded() / 100.0,
                         baseDemand: 0
                     ))
                     let auxOutID = uniqueNodeID("J-PRV-OUT-")
-                    let desiredDownHGL = eDown + prvSetting
+                    let desiredDownHGL = eDown + prvTargetP * pressureToHead
                     let auxOutElev = min(targetAuxElev, max(eDown, desiredDownHGL - 10.0 * lenScale))
-                    let localPRVSetting = max(10.0 * lenScale, desiredDownHGL - auxOutElev)
+                    // Convert head difference (ft or m) back to EPANET pressure units (psi or mSS) for PRV setting!
+                    let localPRVSetting = max(10.0 * pressureScale, (desiredDownHGL - auxOutElev) / pressureToHead)
                     trial.junctions.append(Junction(
                         id: auxOutID,
                         x: (auxOutPt.x * 100).rounded() / 100.0,
                         y: (auxOutPt.y * 100).rounded() / 100.0,
-                        description: "PRV vault outlet",
+                        description: "Auto-placed PRV vault outlet",
                         elevation: (auxOutElev * 100).rounded() / 100.0,
                         baseDemand: 0
                     ))
@@ -970,17 +1134,28 @@ public struct NetworkAutoDesigner: Sendable {
                         diameter: pipe.diameter,
                         roughness: pipe.roughness
                     ))
+                    if initialDiameters[tailPipeID] == nil { initialDiameters[tailPipeID] = initialDiameters[pipe.id] ?? pipe.diameter }
+                    pendingPRVs.append(EPANETAppurtenanceLogEntry(
+                        kind: "PRV",
+                        elementID: prvID,
+                        upstreamNode: cut.upID,
+                        downstreamNode: cut.downID,
+                        settingOrHead: String(format: "%.1f %@", localPRVSetting, isSI ? "mSS" : "psi"),
+                        reason: String(format: "Valley overpressure %.1f > %.1f %@", cut.downP, maxPLimit, isSI ? "mSS" : "psi")
+                    ))
                     addedInBatch += 1
                 }
 
                 if addedInBatch > 0 {
                     let batchSim = engine.run(model: trial)
                     if batchSim.succeeded {
-                        let (newMinP, _) = Self.epanetPressureRange(model: trial, sim: batchSim)
-                        if newMinP > 0.0 {
+                        let (_, oldMaxP) = Self.epanetPressureRange(model: model, sim: sim)
+                        let (newMinP, newMaxP) = Self.epanetPressureRange(model: trial, sim: batchSim)
+                        if newMinP > 0.0 && newMaxP <= oldMaxP + 0.5 * pressureScale {
                             model = trial
                             sim = batchSim
                             prvsAdded += addedInBatch
+                            appurtenancesAdded.append(contentsOf: pendingPRVs)
                         }
                     }
                 }
@@ -991,8 +1166,8 @@ public struct NetworkAutoDesigner: Sendable {
         let preOptCost = costCatalog.estimateEPANETCost(model: model).totalCostUSD
         if optimizeCost && sim.succeeded {
             let (baseMinP, baseMaxP) = Self.epanetPressureRange(model: model, sim: sim)
-            let minPFloor = min(baseMinP - 0.1, criteria.minOperatingPressureM * lenScale)
-            let maxPCeil = max(baseMaxP + 0.1, criteria.maxStaticPressureM * lenScale)
+            let minPFloor = min(baseMinP - 0.1 * pressureScale, minPLimit)
+            let maxPCeil = max(baseMaxP + 0.1 * pressureScale, maxPLimit)
             let lenToM = isSI ? 1.0 : 0.3048
 
             var candidates: [(idx: Int, prevD: Double, saving: Double)] = []
@@ -1010,6 +1185,7 @@ public struct NetworkAutoDesigner: Sendable {
             }
 
             for cand in candidates.sorted(by: { $0.saving > $1.saving }).prefix(16) {
+                let pid = model.pipes[cand.idx].id
                 var trial = model
                 trial.pipes[cand.idx].diameter = cand.prevD
                 if trial.hydraulics.headlossFormula == .hw {
@@ -1023,32 +1199,124 @@ public struct NetworkAutoDesigner: Sendable {
                 if tMinP >= minPFloor && tMaxP <= maxPCeil && tMaxV <= maxVelLimit && tMaxHL <= criteria.maxUnitHeadlossMPerKm {
                     model = trial
                     sim = tSim
-                    pipesDownsized += 1
+                    downsizeRuleByPipe[pid] = String(format: "Cost optimization (saved $%.0f within limits)", cand.saving)
                 }
             }
         }
 
         // Safety rollback: never turn a runnable model into an un-runnable one
+        var rolledBack = false
         if !sim.succeeded {
-            let origSim = engine.run(model: inputModel)
+            let origSim = engine.run(model: sanitizedInput)
             if origSim.succeeded {
-                model = inputModel
+                model = sanitizedInput
                 sim = origSim
-                pipesUpsized = 0; pipesDownsized = 0; prvsAdded = 0; boostersAdded = 0; tanksAdded = 0; reservoirAdjusted = false
+                rolledBack = true
+                prvsAdded = 0; boostersAdded = 0; tanksAdded = 0; reservoirAdjusted = false
+                appurtenancesAdded = []
             }
         }
 
-        let finalCost = costCatalog.estimateEPANETCost(model: model).totalCostUSD
+        // Reconcile upsizeLog and downsizeLog strictly from FINAL model & FINAL simulation results
+        var upsizeLog: [EPANETPipeSizingLogEntry] = []
+        var downsizeLog: [EPANETPipeSizingLogEntry] = []
+        if !rolledBack {
+            for p in model.pipes {
+                let origD = initialDiameters[p.id] ?? p.diameter
+                let finalD = p.diameter
+                guard abs(finalD - origD) > 1e-3 else { continue }
+
+                var peakQ = 0.0, peakV = 0.0, peakHL = 0.0
+                if sim.succeeded {
+                    for per in 0..<sim.periodCount {
+                        if let q = sim.linkValue(id: p.id, parameter: .flow, period: per, model: model) { peakQ = max(peakQ, abs(q)) }
+                        if let v = sim.linkValue(id: p.id, parameter: .velocity, period: per, model: model) { peakV = max(peakV, abs(v)) }
+                        if let hl = sim.linkValue(id: p.id, parameter: .unitHeadloss, period: per, model: model) { peakHL = max(peakHL, abs(hl)) }
+                    }
+                }
+                if finalD > origD + 1e-3 {
+                    upsizeLog.append(EPANETPipeSizingLogEntry(
+                        pipeID: p.id,
+                        oldDiameter: origD,
+                        newDiameter: finalD,
+                        peakFlow: peakQ,
+                        peakVelocity: peakV,
+                        peakUnitHeadloss: peakHL,
+                        rule: upsizeRuleByPipe[p.id] ?? "Hydraulic sizing",
+                        action: "Upsized"
+                    ))
+                } else if finalD < origD - 1e-3 {
+                    downsizeLog.append(EPANETPipeSizingLogEntry(
+                        pipeID: p.id,
+                        oldDiameter: origD,
+                        newDiameter: finalD,
+                        peakFlow: peakQ,
+                        peakVelocity: peakV,
+                        peakUnitHeadloss: peakHL,
+                        rule: downsizeRuleByPipe[p.id] ?? "Cost optimization downsize",
+                        action: "Downsized"
+                    ))
+                }
+            }
+        }
+
+        // Compute residual pressure violations on final model
+        let unitP = isSI ? "mSS" : "psi"
+        let unitV = isSI ? "m/s" : "ft/s"
+        var residualViolations: [EPANETPressureViolation] = []
+        if sim.succeeded {
+            for j in model.junctions {
+                var lo = Double.infinity, hi = -Double.infinity
+                for per in 0..<sim.periodCount {
+                    if let val = sim.nodeValue(id: j.id, parameter: .pressure, period: per, model: model), val.isFinite {
+                        lo = min(lo, val); hi = max(hi, val)
+                    }
+                }
+                if lo.isFinite && lo < 0.0 {
+                    residualViolations.append(EPANETPressureViolation(
+                        nodeID: j.id,
+                        violationType: "Negative Pressure (Vacuum/Cavitation)",
+                        observedPressure: (lo * 100).rounded() / 100.0,
+                        limitPressure: 0.0,
+                        unit: unitP,
+                        options: ["Add booster pump upstream", "Raise source reservoir/tank head", "Upsize supply trunk main"]
+                    ))
+                } else if lo.isFinite && lo < minPLimit - 0.1 * pressureScale {
+                    residualViolations.append(EPANETPressureViolation(
+                        nodeID: j.id,
+                        violationType: "Low Operating Pressure",
+                        observedPressure: (lo * 100).rounded() / 100.0,
+                        limitPressure: (minPLimit * 100).rounded() / 100.0,
+                        unit: unitP,
+                        options: ["Create boosted high-pressure zone", "Add hilltop elevated tank", "Upsize feeding main"]
+                    ))
+                }
+                if hi.isFinite && hi > maxPLimit + 0.1 * pressureScale {
+                    residualViolations.append(EPANETPressureViolation(
+                        nodeID: j.id,
+                        violationType: "Excessive Static/Operating Pressure",
+                        observedPressure: (hi * 100).rounded() / 100.0,
+                        limitPressure: (maxPLimit * 100).rounded() / 100.0,
+                        unit: unitP,
+                        options: ["Install PRV on valley feed(s)", "Split pressure zone with closed boundary valve", "Lower supply reservoir/tank HGL"]
+                    ))
+                }
+            }
+        }
+
+        let finalCostEstimate = costCatalog.estimateEPANETCost(model: model)
+        let finalCost = finalCostEstimate.totalCostUSD
         let costSaved = max(0.0, preOptCost - finalCost)
         let (minP, maxP) = sim.succeeded ? Self.epanetPressureRange(model: model, sim: sim) : (0, 0)
         let maxV = sim.succeeded ? Self.epanetMaxVelocity(model: model, sim: sim) : 0
-        let unitP = isSI ? "mSS" : "psi"
-        let unitV = isSI ? "m/s" : "ft/s"
+        let pipesUpsized = upsizeLog.count
+        let pipesDownsized = downsizeLog.count
 
         var extras: [String] = []
         if prvsAdded > 0 { extras.append("\(prvsAdded) PRV(s)") }
         if boostersAdded > 0 { extras.append("\(boostersAdded) booster(s)") }
         if tanksAdded > 0 { extras.append("\(tanksAdded) tank(s)") }
+        if !residualViolations.isEmpty { extras.append("\(residualViolations.count) residual pressure warning(s)") }
         let extraStr = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
 
         let summary = String(
@@ -1072,8 +1340,103 @@ public struct NetworkAutoDesigner: Sendable {
             maxVelocity: maxV,
             estimatedCostUSD: finalCost,
             costSavedUSD: costSaved,
+            costEstimate: finalCostEstimate,
+            upsizeLog: upsizeLog,
+            downsizeLog: downsizeLog,
+            appurtenancesAdded: appurtenancesAdded,
+            residualViolations: residualViolations,
             summary: summary
         )
+    }
+
+    /// Removes duplicate node/link IDs and self-loops so EPANET never fails on malformed topology.
+    private static func sanitizeEPANETTopology(_ input: NetworkModel) -> NetworkModel {
+        var m = input
+        var seenNodes = Set<String>()
+        m.junctions = m.junctions.filter { seenNodes.insert($0.id).inserted }
+        m.reservoirs = m.reservoirs.filter { seenNodes.insert($0.id).inserted }
+        m.tanks = m.tanks.filter { seenNodes.insert($0.id).inserted }
+
+        var seenLinks = Set<String>()
+        m.pipes = m.pipes.filter { p in
+            p.startNode != p.endNode && seenNodes.contains(p.startNode) && seenNodes.contains(p.endNode) && seenLinks.insert(p.id).inserted
+        }
+        m.pumps = m.pumps.filter { p in
+            p.startNode != p.endNode && seenNodes.contains(p.startNode) && seenNodes.contains(p.endNode) && seenLinks.insert(p.id).inserted
+        }
+        m.valves = m.valves.filter { v in
+            v.startNode != v.endNode && seenNodes.contains(v.startNode) && seenNodes.contains(v.endNode) && seenLinks.insert(v.id).inserted
+        }
+        return m
+    }
+
+    /// Collapses prior `Auto-placed` PRV vaults, booster vaults, and hilltop balancing tanks so re-running
+    /// `autoDesignEPANET` (or switching standards) is cleanly idempotent without touching user-placed equipment.
+    private static func collapseAutoPlacedEPANETAppurtenances(_ m: inout NetworkModel) {
+        // 1. Remove auto-placed hilltop tank (T-HILL-*) and its riser pipe
+        let autoTanks = m.tanks.filter { $0.description.lowercased().contains("auto-placed") }
+        for tank in autoTanks {
+            m.pipes.removeAll { $0.startNode == tank.id || $0.endNode == tank.id }
+            m.tanks.removeAll { $0.id == tank.id }
+        }
+
+        // 2. Collapse auto-placed PRVs: upPipe (u -> J-PRV-IN) + PRV (J-PRV-IN -> J-PRV-OUT) + tailPipe (J-PRV-OUT -> v)
+        let autoPRVs = m.valves.filter { $0.description.lowercased().contains("auto-placed") && $0.valveType == .prv }
+        for prv in autoPRVs {
+            let inNode = prv.startNode
+            let outNode = prv.endNode
+            guard let upIdx = m.pipes.firstIndex(where: { $0.endNode == inNode || $0.startNode == inNode }),
+                  let dnIdx = m.pipes.firstIndex(where: { $0.startNode == outNode || $0.endNode == outNode }),
+                  upIdx != dnIdx else { continue }
+            let upPipe = m.pipes[upIdx]
+            let dnPipe = m.pipes[dnIdx]
+            let u = upPipe.endNode == inNode ? upPipe.startNode : upPipe.endNode
+            let v = dnPipe.startNode == outNode ? dnPipe.endNode : dnPipe.startNode
+            guard u != v else { continue }
+            var merged = upPipe
+            merged.startNode = u
+            merged.endNode = v
+            merged.length = ((upPipe.length + dnPipe.length) * 10.0).rounded() / 10.0
+            merged.diameter = max(upPipe.diameter, dnPipe.diameter)
+            let hi = max(upIdx, dnIdx), lo = min(upIdx, dnIdx)
+            m.pipes.remove(at: hi)
+            m.pipes.remove(at: lo)
+            m.pipes.append(merged)
+            m.valves.removeAll { $0.id == prv.id }
+            m.junctions.removeAll { $0.id == inNode || $0.id == outNode }
+        }
+
+        // 3. Collapse auto-placed Booster Pumps: upPipe (u -> J-PMP-IN) + Pump (J-PMP-IN -> J-PMP-OUT) + tailPipe (J-PMP-OUT -> v)
+        let autoPumps = m.pumps.filter { $0.description.lowercased().contains("auto-placed") }
+        var removedCurves: Set<String> = []
+        for pmp in autoPumps {
+            let inNode = pmp.startNode
+            let outNode = pmp.endNode
+            guard let upIdx = m.pipes.firstIndex(where: { $0.endNode == inNode || $0.startNode == inNode }),
+                  let dnIdx = m.pipes.firstIndex(where: { $0.startNode == outNode || $0.endNode == outNode }),
+                  upIdx != dnIdx else { continue }
+            let upPipe = m.pipes[upIdx]
+            let dnPipe = m.pipes[dnIdx]
+            let u = upPipe.endNode == inNode ? upPipe.startNode : upPipe.endNode
+            let v = dnPipe.startNode == outNode ? dnPipe.endNode : dnPipe.startNode
+            guard u != v else { continue }
+            var merged = upPipe
+            merged.startNode = u
+            merged.endNode = v
+            merged.length = ((upPipe.length + dnPipe.length) * 10.0).rounded() / 10.0
+            merged.diameter = max(upPipe.diameter, dnPipe.diameter)
+            let hi = max(upIdx, dnIdx), lo = min(upIdx, dnIdx)
+            m.pipes.remove(at: hi)
+            m.pipes.remove(at: lo)
+            m.pipes.append(merged)
+            if !pmp.pumpCurve.isEmpty { removedCurves.insert(pmp.pumpCurve) }
+            m.pumps.removeAll { $0.id == pmp.id }
+            m.junctions.removeAll { $0.id == inNode || $0.id == outNode }
+        }
+        if !removedCurves.isEmpty {
+            let stillUsed = Set(m.pumps.map(\.pumpCurve))
+            m.curves.removeAll { removedCurves.contains($0.id) && !stillUsed.contains($0.id) }
+        }
     }
 
     // MARK: - SWMM 5.2 Auto-Design (Gravity Sewer & Stormwater)

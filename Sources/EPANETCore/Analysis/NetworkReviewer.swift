@@ -73,7 +73,12 @@ public struct NetworkReviewer: Sendable {
 
     // MARK: - EPANET 2.3 Review
 
-    public func review(model: NetworkModel, proximityTolerance: Double? = nil) -> NetworkReviewReport {
+    public func review(
+        model: NetworkModel,
+        results: SimulationResults? = nil,
+        standard: DesignStandard = .ilbank,
+        proximityTolerance: Double? = nil
+    ) -> NetworkReviewReport {
         var issues: [NetworkReviewIssue] = []
 
         // 0. Duplicate node / link IDs
@@ -270,6 +275,43 @@ public struct NetworkReviewer: Sendable {
             }
         }
 
+        // 4b. EPANET Error 220 Valve Topology Check (valve connected directly to reservoir, tank, pump, or another valve)
+        let pumpEndpoints = Set(model.pumps.flatMap { [$0.startNode, $0.endNode] })
+        var valveEndpointsCount: [String: Int] = [:]
+        for v in model.valves {
+            valveEndpointsCount[v.startNode, default: 0] += 1
+            valveEndpointsCount[v.endNode, default: 0] += 1
+        }
+        for v in model.valves {
+            if sourceNodes.contains(v.startNode) || sourceNodes.contains(v.endNode) {
+                issues.append(NetworkReviewIssue(
+                    severity: .error,
+                    category: .topology,
+                    title: "Valve \(v.id) directly connected to Reservoir/Tank (EPANET Error 220)",
+                    detail: "EPANET does not allow a valve (\(v.valveType.rawValue)) to connect directly to a fixed-grade node. Insert a short pipe and junction between the source and \(v.id).",
+                    linkIDs: [v.id]
+                ))
+            }
+            if pumpEndpoints.contains(v.startNode) || pumpEndpoints.contains(v.endNode) {
+                issues.append(NetworkReviewIssue(
+                    severity: .warning,
+                    category: .topology,
+                    title: "Valve \(v.id) shares node with a Pump (EPANET Error 220 risk)",
+                    detail: "Connecting a valve directly to a pump node can trigger EPANET Error 220 or hydraulic instability. Separate them with a short pipe segment.",
+                    linkIDs: [v.id]
+                ))
+            }
+            if (valveEndpointsCount[v.startNode] ?? 0) > 1 || (valveEndpointsCount[v.endNode] ?? 0) > 1 {
+                issues.append(NetworkReviewIssue(
+                    severity: .warning,
+                    category: .topology,
+                    title: "Valve \(v.id) connected directly to another Valve (EPANET Error 220 risk)",
+                    detail: "Place a short pipe segment between series/parallel valves so EPANET can solve each valve head independently.",
+                    linkIDs: [v.id]
+                ))
+            }
+        }
+
         // 5. Proximity anomalies (close nodes not directly connected)
         let tol = proximityTolerance ?? defaultProximityTolerance(bounds: model.computedBounds)
         let connectedPairs = Set(pairCounts.keys)
@@ -279,11 +321,230 @@ public struct NetworkReviewer: Sendable {
         let polySpecs = links.map { ($0.id, $0.start, $0.end, $0.polyline) }
         issues.append(contentsOf: findCrossingLinks(links: polySpecs))
 
+        // 7. E4: Post-simulation & Standard Compliance checks (pressures, velocities, headlosses, Error 220, EPANET warnings)
+        let compliance = reviewEPANETCompliance(model: model, results: results, standard: standard)
+        for errLine in compliance.epanetReportErrors {
+            issues.append(NetworkReviewIssue(severity: .error, category: .attribute, title: "EPANET Engine Error", detail: errLine))
+        }
+        for warnLine in compliance.epanetReportWarnings {
+            issues.append(NetworkReviewIssue(severity: .warning, category: .attribute, title: "EPANET Engine Warning", detail: warnLine))
+        }
+        if !compliance.negativePressureNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .attribute,
+                title: "Negative pressure nodes (\(compliance.negativePressureNodeIDs.count))",
+                detail: "Sub-atmospheric pressure (< 0 \(compliance.pressureUnit); intrusion/cavitation risk) at: \(compliance.negativePressureNodeIDs.prefix(10).joined(separator: ", ")).",
+                nodeIDs: compliance.negativePressureNodeIDs
+            ))
+        }
+        if !compliance.lowPressureNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Low operating pressure nodes (\(compliance.lowPressureNodeIDs.count))",
+                detail: String(format: "Minimum EPS pressure below %.1f %@ at: %@.", compliance.minOperatingPressureLimit, compliance.pressureUnit, compliance.lowPressureNodeIDs.prefix(10).joined(separator: ", ")),
+                nodeIDs: compliance.lowPressureNodeIDs
+            ))
+        }
+        if !compliance.highPressureNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Excessive pressure nodes (\(compliance.highPressureNodeIDs.count))",
+                detail: String(format: "Maximum EPS pressure exceeds %.1f %@ (burst/leakage risk) at: %@.", compliance.maxStaticPressureLimit, compliance.pressureUnit, compliance.highPressureNodeIDs.prefix(10).joined(separator: ", ")),
+                nodeIDs: compliance.highPressureNodeIDs
+            ))
+        }
+        if !compliance.highVelocityPipeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "High velocity pipes (\(compliance.highVelocityPipeIDs.count))",
+                detail: String(format: "Peak velocity exceeds %.2f %@ (water hammer/scour risk) on: %@.", compliance.maxVelocityLimit, compliance.velocityUnit, compliance.highVelocityPipeIDs.prefix(10).joined(separator: ", ")),
+                linkIDs: compliance.highVelocityPipeIDs
+            ))
+        }
+        if !compliance.highHeadlossPipeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "High unit headloss pipes (\(compliance.highHeadlossPipeIDs.count))",
+                detail: String(format: "Unit headloss exceeds %.1f m/km (ft/kft) on: %@.", standard.criteria.maxUnitHeadlossMPerKm, compliance.highHeadlossPipeIDs.prefix(10).joined(separator: ", ")),
+                linkIDs: compliance.highHeadlossPipeIDs
+            ))
+        }
+        if !compliance.undersizedMainPipeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Undersized water mains (\(compliance.undersizedMainPipeIDs.count))",
+                detail: String(format: "Street main diameter below %@ Dmin (%.0f mm) on: %@.", standard.shortName, standard.criteria.minWaterMainMM, compliance.undersizedMainPipeIDs.prefix(10).joined(separator: ", ")),
+                linkIDs: compliance.undersizedMainPipeIDs
+            ))
+        }
+        if !compliance.lowVelocityPipeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .info,
+                category: .attribute,
+                title: "Low-velocity / stagnant mains (\(compliance.lowVelocityPipeIDs.count))",
+                detail: String(format: "Peak velocity below %.2f %@ (water age / chlorine decay risk) on: %@.", compliance.minVelocityLimit, compliance.velocityUnit, compliance.lowVelocityPipeIDs.prefix(10).joined(separator: ", ")),
+                linkIDs: compliance.lowVelocityPipeIDs
+            ))
+        }
+
         return NetworkReviewReport(
             issues: sortIssues(issues),
             subnetworkCount: subnetworkCount,
             nodeCount: model.allNodeIDs.count,
             linkCount: model.allLinkIDs.count
+        )
+    }
+
+    // MARK: - E4: EPANET Standard Compliance & Pressurized-Water QA Engine
+
+    public func reviewEPANETCompliance(
+        model: NetworkModel,
+        results: SimulationResults?,
+        standard: DesignStandard = .ilbank,
+        designResult: EPANETAutoDesignResult? = nil
+    ) -> EPANETComplianceReport {
+        let criteria = standard.criteria
+        let isSI = model.hydraulics.flowUnits.isSI
+        let lenToM = isSI ? 1.0 : 0.3048
+        let diamToMM = isSI ? 1.0 : 25.4
+        let pressureScale = isSI ? 1.0 : 1.42233433 // m H2O -> psi
+        let velScale = isSI ? 1.0 : 3.280839895     // m/s -> ft/s
+
+        let minPLimit = criteria.minOperatingPressureM * pressureScale
+        let maxPLimit = criteria.maxStaticPressureM * pressureScale
+        let minVLimit = criteria.minWaterVelocityMS * velScale
+        let maxVLimit = criteria.maxWaterVelocityMS * velScale
+        let maxHLLimit = criteria.maxUnitHeadlossMPerKm
+
+        var totalLengthM = 0.0
+        var undersizedMainIDs: [String] = []
+        var highVelocityIDs: [String] = []
+        var lowVelocityIDs: [String] = []
+        var highHeadlossIDs: [String] = []
+        var negativePressureIDs: [String] = []
+        var lowPressureIDs: [String] = []
+        var highPressureIDs: [String] = []
+        var error220ValveIDs: [String] = []
+
+        let sourceNodes = Set(model.reservoirs.map(\.id) + model.tanks.map(\.id))
+        for v in model.valves {
+            if sourceNodes.contains(v.startNode) || sourceNodes.contains(v.endNode) {
+                error220ValveIDs.append(v.id)
+            }
+        }
+
+        var minObsP = Double.infinity
+        var maxObsP = -Double.infinity
+        var maxObsV = 0.0
+        var maxObsHL = 0.0
+
+        for p in model.pipes {
+            totalLengthM += max(0.0, p.length * lenToM)
+            let dMM = p.diameter * diamToMM
+            let isLateral = p.description.lowercased().contains("lateral") || p.id.hasPrefix("L-")
+            if !isLateral && dMM < criteria.minWaterMainMM - 1.0 {
+                undersizedMainIDs.append(p.id)
+            }
+            if let sim = results, sim.succeeded {
+                var peakV = 0.0, peakHL = 0.0, peakQ = 0.0
+                for per in 0..<max(1, sim.periodCount) {
+                    if let v = sim.linkValue(id: p.id, parameter: .velocity, period: per, model: model), v.isFinite {
+                        peakV = max(peakV, abs(v))
+                    }
+                    if let hl = sim.linkValue(id: p.id, parameter: .unitHeadloss, period: per, model: model), hl.isFinite {
+                        peakHL = max(peakHL, abs(hl))
+                    }
+                    if let q = sim.linkValue(id: p.id, parameter: .flow, period: per, model: model), q.isFinite {
+                        peakQ = max(peakQ, abs(q))
+                    }
+                }
+                maxObsV = max(maxObsV, peakV)
+                maxObsHL = max(maxObsHL, peakHL)
+                if peakV > maxVLimit + 1e-3 { highVelocityIDs.append(p.id) }
+                if peakHL > maxHLLimit + 1e-2 { highHeadlossIDs.append(p.id) }
+                if !isLateral && peakQ > 1e-4 && peakV < minVLimit - 1e-3 { lowVelocityIDs.append(p.id) }
+            }
+        }
+
+        if let sim = results, sim.succeeded {
+            for j in model.junctions {
+                var lo = Double.infinity, hi = -Double.infinity
+                for per in 0..<max(1, sim.periodCount) {
+                    if let pVal = sim.nodeValue(id: j.id, parameter: .pressure, period: per, model: model), pVal.isFinite {
+                        lo = min(lo, pVal)
+                        hi = max(hi, pVal)
+                    }
+                }
+                if lo.isFinite {
+                    minObsP = min(minObsP, lo)
+                    maxObsP = max(maxObsP, hi)
+                    if lo < -1e-4 {
+                        negativePressureIDs.append(j.id)
+                    } else if lo < minPLimit - 0.1 * pressureScale {
+                        lowPressureIDs.append(j.id)
+                    }
+                    if hi > maxPLimit + 0.1 * pressureScale {
+                        highPressureIDs.append(j.id)
+                    }
+                }
+            }
+        }
+
+        var reportWarnings: [String] = []
+        var reportErrors: [String] = []
+        if let sim = results {
+            reportWarnings.append(contentsOf: sim.warnings)
+            for line in sim.statusReport.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("WARNING") || t.contains("Negative pressures") || t.contains("System unbalanced") || t.contains("cannot deliver") {
+                    if !reportWarnings.contains(t) { reportWarnings.append(t) }
+                } else if t.hasPrefix("Error ") || t.hasPrefix("ERROR ") {
+                    if !reportErrors.contains(t) { reportErrors.append(t) }
+                }
+            }
+        }
+
+        return EPANETComplianceReport(
+            standard: standard.rawValue,
+            flowUnits: model.hydraulics.flowUnits.rawValue,
+            headlossFormula: model.hydraulics.headlossFormula.rawValue,
+            pressureUnit: isSI ? "mSS" : "psi",
+            velocityUnit: isSI ? "m/s" : "ft/s",
+            junctionCount: model.junctions.count,
+            pipeCount: model.pipes.count,
+            pumpCount: model.pumps.count,
+            valveCount: model.valves.count,
+            tankCount: model.tanks.count,
+            reservoirCount: model.reservoirs.count,
+            totalLengthMeters: (totalLengthM * 10.0).rounded() / 10.0,
+            minOperatingPressureLimit: (minPLimit * 100.0).rounded() / 100.0,
+            maxStaticPressureLimit: (maxPLimit * 100.0).rounded() / 100.0,
+            minVelocityLimit: (minVLimit * 100.0).rounded() / 100.0,
+            maxVelocityLimit: (maxVLimit * 100.0).rounded() / 100.0,
+            minObservedPressure: minObsP.isFinite ? (minObsP * 100.0).rounded() / 100.0 : nil,
+            maxObservedPressure: maxObsP.isFinite ? (maxObsP * 100.0).rounded() / 100.0 : nil,
+            maxObservedVelocity: (maxObsV * 1000.0).rounded() / 1000.0,
+            maxObservedUnitHeadloss: (maxObsHL * 100.0).rounded() / 100.0,
+            negativePressureNodeIDs: negativePressureIDs,
+            lowPressureNodeIDs: lowPressureIDs,
+            highPressureNodeIDs: highPressureIDs,
+            highVelocityPipeIDs: highVelocityIDs,
+            lowVelocityPipeIDs: lowVelocityIDs,
+            highHeadlossPipeIDs: highHeadlossIDs,
+            undersizedMainPipeIDs: undersizedMainIDs,
+            error220ValveIDs: error220ValveIDs,
+            epanetReportWarnings: reportWarnings,
+            epanetReportErrors: reportErrors,
+            upsizeLog: designResult?.upsizeLog ?? [],
+            downsizeLog: designResult?.downsizeLog ?? [],
+            appurtenancesAdded: designResult?.appurtenancesAdded ?? [],
+            residualViolations: designResult?.residualViolations ?? []
         )
     }
 
@@ -1275,5 +1536,48 @@ public struct SWMMComplianceReport: Codable, Sendable {
             + highFullnessConduitIDs.count + shallowCoverManholeIDs.count + shallowPipeCoverConduitIDs.count
             + deepManholeIDs.count + undersizedDiameterConduitIDs.count + adverseSlopeConduitIDs.count
             + flatSlopeConduitIDs.count + steepSlopeConduitIDs.count + excessSpacingConduitIDs.count
+    }
+}
+
+public struct EPANETComplianceReport: Codable, Sendable {
+    public let standard: String
+    public let flowUnits: String
+    public let headlossFormula: String
+    public let pressureUnit: String
+    public let velocityUnit: String
+    public let junctionCount: Int
+    public let pipeCount: Int
+    public let pumpCount: Int
+    public let valveCount: Int
+    public let tankCount: Int
+    public let reservoirCount: Int
+    public let totalLengthMeters: Double
+    public let minOperatingPressureLimit: Double
+    public let maxStaticPressureLimit: Double
+    public let minVelocityLimit: Double
+    public let maxVelocityLimit: Double
+    public let minObservedPressure: Double?
+    public let maxObservedPressure: Double?
+    public let maxObservedVelocity: Double
+    public let maxObservedUnitHeadloss: Double
+    public let negativePressureNodeIDs: [String]
+    public let lowPressureNodeIDs: [String]
+    public let highPressureNodeIDs: [String]
+    public let highVelocityPipeIDs: [String]
+    public let lowVelocityPipeIDs: [String]
+    public let highHeadlossPipeIDs: [String]
+    public let undersizedMainPipeIDs: [String]
+    public let error220ValveIDs: [String]
+    public let epanetReportWarnings: [String]
+    public let epanetReportErrors: [String]
+    public let upsizeLog: [EPANETPipeSizingLogEntry]
+    public let downsizeLog: [EPANETPipeSizingLogEntry]
+    public let appurtenancesAdded: [EPANETAppurtenanceLogEntry]
+    public let residualViolations: [EPANETPressureViolation]
+
+    public var totalViolationCount: Int {
+        negativePressureNodeIDs.count + lowPressureNodeIDs.count + highPressureNodeIDs.count
+            + highVelocityPipeIDs.count + highHeadlossPipeIDs.count + undersizedMainPipeIDs.count
+            + error220ValveIDs.count
     }
 }

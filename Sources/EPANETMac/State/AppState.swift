@@ -198,6 +198,7 @@ public final class AppState: ObservableObject {
     @Published public var swmmUndoStack: [SWMMModel] = []
     @Published public var swmmRedoStack: [SWMMModel] = []
     @Published public var lastSWMMAutoDesignResult: SWMMAutoDesignResult? = nil
+    @Published public var lastEPANETAutoDesignResult: EPANETAutoDesignResult? = nil
 
     public var infeasibleSWMMConduitIDs: Set<String> {
         lastSWMMAutoDesignResult?.infeasibleConduitIDs ?? []
@@ -425,6 +426,7 @@ public final class AppState: ObservableObject {
         results = nil
         swmmResults = nil
         lastSWMMAutoDesignResult = nil
+        lastEPANETAutoDesignResult = nil
         selectedElement = nil
         swmmSelection = nil
         regionSelectedNodes.removeAll()
@@ -524,6 +526,7 @@ public final class AppState: ObservableObject {
             model = parsed
             currentFileURL = url
             results = nil
+            lastEPANETAutoDesignResult = nil
             selectedElement = nil
             regionSelectedNodes.removeAll()
             regionSelectedLinks.removeAll()
@@ -915,6 +918,7 @@ public final class AppState: ObservableObject {
                     self.redoStack.removeAll()
                     self.model = res.model
                     self.results = res.results
+                    self.lastEPANETAutoDesignResult = res
                     self.currentPeriod = 0
                     self.activeTrace = nil
                     self.regionSelectedNodes.removeAll()
@@ -926,10 +930,17 @@ public final class AppState: ObservableObject {
                     self.isDirty = true
                     self.lastRunMessage = res.results.succeeded ? res.summary : "Auto-Design finished with solver error"
                     if showPopup {
+                        var detailMsg = res.summary
+                        if !res.residualViolations.isEmpty {
+                            let ids = res.residualViolations.prefix(8).map { "\($0.nodeID) (\($0.violationType))" }.joined(separator: ", ")
+                            let extra = res.residualViolations.count - 8
+                            let more = extra > 0 ? " (+\(extra) more)" : ""
+                            detailMsg += "\n\nResidual Pressure Violations (\(res.residualViolations.count)): \(ids)\(more).\nReview Network Review or export AI Bundle for detailed EPS pressure diagnostics."
+                        }
                         if res.results.succeeded {
-                            self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Complete", message: res.summary)
+                            self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Complete", message: detailMsg)
                         } else {
-                            self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Warning", message: "\(res.summary)\n\nSolver error: \(res.results.errorMessage ?? "Check Report -> Status")")
+                            self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Warning", message: "\(detailMsg)\n\nSolver error: \(res.results.errorMessage ?? "Check Report -> Status")")
                         }
                     }
                     onComplete?()
@@ -1114,7 +1125,7 @@ public final class AppState: ObservableObject {
         let reviewer = NetworkReviewer()
         let report = engineMode == .swmm
             ? reviewer.review(swmmModel: swmmModel, results: swmmResults, standard: designStandard)
-            : reviewer.review(model: model)
+            : reviewer.review(model: model, results: results, standard: designStandard)
         lastReviewReport = report
         return report
     }
@@ -1437,27 +1448,55 @@ public final class AppState: ObservableObject {
             }
             return
         }
+        let isDesignedEP = ElevationService.isDesignedEPANETModel(model, hasDesignResult: lastEPANETAutoDesignResult != nil)
+        var epPolicy: EPANETPostDesignElevationPolicy = .updateJunctionsPreserveHGL
+        if isDesignedEP {
+            let alert = NSAlert()
+            alert.messageText = "Water Auto-Design Already Applied"
+            alert.informativeText = "This pressurized water network has calibrated Reservoir HGL, elevated tanks, and/or auto-placed PRVs/boosters. How should fetched terrain elevations be applied?"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Cancel (Keep Design)")
+            alert.addButton(withTitle: "Update Junctions Only (Preserve HGL & Vaults)")
+            alert.addButton(withTitle: "Update Ground & Re-Run Auto-Design")
+            let response = alert.runModal()
+            switch response {
+            case .alertFirstButtonReturn:
+                isFetchingElevations = false
+                lastRunMessage = "Cancelled Get Altitudes — existing Water Auto-Design preserved"
+                return
+            case .alertSecondButtonReturn:
+                epPolicy = .updateJunctionsPreserveHGL
+            default:
+                epPolicy = .resetAndRedesign
+            }
+        }
         let snapshot = model
+        let chosenPolicy = epPolicy
+        let standard = designStandard
         Task.detached {
             do {
-                let updated = try await ElevationService().populateNodeElevations(model: snapshot, crs: crs)
+                let fetched = try await ElevationService().fetchNodeGroundElevations(model: snapshot, crs: crs)
+                let outcome = ElevationService.applyFetchedEPANETElevations(
+                    to: snapshot,
+                    fetchedGroundByNode: fetched.groundByNode,
+                    sourceName: fetched.sourceName,
+                    resolutionMeters: fetched.resolutionMeters,
+                    hasDesignResult: isDesignedEP,
+                    policy: chosenPolicy,
+                    standard: standard
+                )
                 await MainActor.run {
-                    let junctionElev = Dictionary(updated.junctions.map { ($0.id, $0.elevation) }, uniquingKeysWith: { first, _ in first })
-                    let tankElev = Dictionary(updated.tanks.map { ($0.id, $0.elevation) }, uniquingKeysWith: { first, _ in first })
-                    let reservoirHead = Dictionary(updated.reservoirs.map { ($0.id, $0.totalHead) }, uniquingKeysWith: { first, _ in first })
                     self.mutateModel { m in
-                        for i in m.junctions.indices {
-                            if let e = junctionElev[m.junctions[i].id] { m.junctions[i].elevation = e }
-                        }
-                        for i in m.tanks.indices {
-                            if let e = tankElev[m.tanks[i].id] { m.tanks[i].elevation = e }
-                        }
-                        for i in m.reservoirs.indices {
-                            if let h = reservoirHead[m.reservoirs[i].id] { m.reservoirs[i].totalHead = h }
-                        }
+                        m = outcome.model
+                    }
+                    if let redesign = outcome.designResult {
+                        self.results = redesign.results
+                        self.lastEPANETAutoDesignResult = redesign
+                    } else if !isDesignedEP {
+                        self.lastEPANETAutoDesignResult = nil
                     }
                     self.isFetchingElevations = false
-                    self.lastRunMessage = "Updated elevations for \(updated.allNodeIDs.count) nodes"
+                    self.lastRunMessage = outcome.message
                 }
             } catch {
                 await MainActor.run {
