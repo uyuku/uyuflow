@@ -21,6 +21,23 @@ final class EPANETAppDelegate: NSObject, NSApplicationDelegate {
                     return nil
                 }
             }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return or Numpad Enter
+                let mods = event.modifierFlags.intersection([.command, .option, .control])
+                if mods.isEmpty,
+                   let state = self?.appState,
+                   !(NSApp.keyWindow?.firstResponder is NSTextView),
+                   !(NSApp.keyWindow?.firstResponder is NSTextField) {
+                    let handled = MainActor.assumeIsolated { () -> Bool in
+                        guard state.activeSheet == nil,
+                              state.engineMode == .swmm,
+                              state.activeTool == .addSubcatchment,
+                              state.pendingSubcatchmentVertices.count >= 3 else { return false }
+                        state.finishPendingSubcatchment()
+                        return true
+                    }
+                    if handled { return nil }
+                }
+            }
             if event.keyCode == 51 || event.keyCode == 117 { // Backspace (⌫) or Forward Delete (⌦)
                 let mods = event.modifierFlags.intersection([.command, .option, .control])
                 if mods.isEmpty,
@@ -83,13 +100,18 @@ struct EPANETMacApp: App {
                 Button("Open...") { state.openPanelAndLoad() }
                     .keyboardShortcut("o", modifiers: .command)
                 Menu("Open Sample Network") {
-                    ForEach(state.sampleURLs(), id: \.self) { url in
-                        Button(url.lastPathComponent) {
+                    ForEach(state.epanetSampleURLs(), id: \.self) { url in
+                        Button("EPANET: \(url.lastPathComponent)") {
                             state.openFile(url: url, autoRun: true)
                         }
                     }
                     Divider()
-                    Button("Sample Gravity Sewer (SWMM 5.2)") {
+                    ForEach(state.swmmSampleURLs(), id: \.self) { url in
+                        Button("SWMM: \(url.lastPathComponent)") {
+                            state.openFile(url: url, autoRun: true)
+                        }
+                    }
+                    Button("SWMM: Sample Gravity Sewer (Built-in)") {
                         state.openSampleSWMM()
                     }
                 }
@@ -101,7 +123,9 @@ struct EPANETMacApp: App {
                 Divider()
                 Menu("Import") {
                     Button("Network (.inp / .net)...") { state.openPanelAndLoad() }
+                    Button("AutoCAD DXF (.dxf)...") { state.activeSheet = .dxfImport }
                     Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
+                    Button("GeoPackage (.gpkg)...") { state.importGeoPackagePanel() }
                     Button("Auto-Build from Map Area (OSM)...") { state.activeSheet = .mapAreaAutoBuild }
                         .keyboardShortcut("m", modifiers: [.command, .shift])
                     Button("Backdrop Image...") { state.loadBackdropImagePanel() }
@@ -114,6 +138,7 @@ struct EPANETMacApp: App {
                         .keyboardShortcut("d", modifiers: [.command, .shift])
                     Button("KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
                     Button("GeoJSON (.geojson)...") { state.exportGeoJSONPanel() }
+                    Button("GeoPackage (.gpkg)...") { state.exportGeoPackagePanel() }
                     Button("Results Table (.csv)...") { state.exportResultsCSVPanel() }
                     Button("WNTR Python Script (.py)...") { state.exportWNTRScriptPanel() }
                     Divider()
@@ -164,7 +189,7 @@ struct EPANETMacApp: App {
                     .disabled(state.backdropImage == nil)
                     Toggle("Show Backdrop Image", isOn: $state.showBackdropImage)
                     Divider()
-                    Picker("Apple MapKit Underlay", selection: $state.mapUnderlayMode) {
+                    Picker("Map Underlay", selection: $state.mapUnderlayMode) {
                         ForEach(MapUnderlayMode.allCases) { m in Text(m.rawValue).tag(m) }
                     }
                 }
@@ -352,6 +377,8 @@ struct MainWorkspaceView: View {
             KMLExportSheet(state: state)
         case .dxfExport:
             DXFExportSheet(state: state)
+        case .dxfImport:
+            DXFImportSheet(state: state)
         case .mapAreaAutoBuild:
             MapAreaAutoBuildSheet(state: state)
         case .resilienceAnalyzer:

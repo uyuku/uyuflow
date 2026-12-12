@@ -46,14 +46,20 @@ struct NewProjectChooserSheet: View {
 
             HStack(spacing: 10) {
                 Menu("Open Sample...") {
-                    ForEach(state.sampleURLs(), id: \.self) { url in
+                    ForEach(state.epanetSampleURLs(), id: \.self) { url in
                         Button("EPANET: \(url.lastPathComponent)") {
                             state.openFile(url: url, autoRun: true)
                             dismiss()
                         }
                     }
                     Divider()
-                    Button("SWMM: Sample Gravity Sewer") {
+                    ForEach(state.swmmSampleURLs(), id: \.self) { url in
+                        Button("SWMM: \(url.lastPathComponent)") {
+                            state.openFile(url: url, autoRun: true)
+                            dismiss()
+                        }
+                    }
+                    Button("SWMM: Sample Gravity Sewer (Built-in)") {
                         state.openSampleSWMM()
                         dismiss()
                     }
@@ -118,9 +124,14 @@ struct NewProjectChooserSheet: View {
 struct SWMMCanvasView: View {
     @ObservedObject var state: AppState
     @State private var viewportSize: CGSize = CGSize(width: 900, height: 600)
+    private enum DraggingVertexTarget {
+        case conduit(id: String, index: Int)
+        case subcatchment(id: String, index: Int)
+    }
+
     @State private var dragStartOffset: CGSize? = nil
     @State private var draggingNodeID: String? = nil
-    @State private var draggingVertex: (conduitID: String, index: Int)? = nil
+    @State private var draggingVertex: DraggingVertexTarget? = nil
     @State private var regionDragRect: CGRect? = nil
     @State private var hasRecordedDragUndo: Bool = false
     @State private var hoverPoint: CGPoint? = nil
@@ -135,7 +146,7 @@ struct SWMMCanvasView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                if state.mapUnderlayMode != .none {
+                if state.mapUnderlayMode.usesAppleMapKit {
                     geoMapView(size: geo.size)
                 } else {
                     schematicView(size: geo.size)
@@ -215,7 +226,7 @@ struct SWMMCanvasView: View {
                 fitMapToSWMM()
             }
             .onChange(of: state.mapZoomRequest.token) { _, _ in
-                guard state.mapUnderlayMode != .none, let reg = latestMapRegion else { return }
+                guard state.mapUnderlayMode.usesAppleMapKit, let reg = latestMapRegion else { return }
                 let f = state.mapZoomRequest.factor
                 let newSpan = MKCoordinateSpan(
                     latitudeDelta: max(0.0002, min(120, reg.span.latitudeDelta / f)),
@@ -225,7 +236,7 @@ struct SWMMCanvasView: View {
             }
             .onChange(of: state.centerOnWorldPoint) { _, pt in
                 guard let pt else { return }
-                if state.mapUnderlayMode != .none {
+                if state.mapUnderlayMode.usesAppleMapKit {
                     let g = CoordinateTransform(crs: state.projectCRS).toWGS84(pt)
                     mapPosition = .region(MKCoordinateRegion(
                         center: CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude),
@@ -238,10 +249,10 @@ struct SWMMCanvasView: View {
                 }
                 state.centerOnWorldPoint = nil
             }
-            .onChange(of: state.mapUnderlayMode) { _, mode in if mode != .none { fitMapToSWMM() } }
-            .onChange(of: state.projectCRS) { _, _ in if state.mapUnderlayMode != .none { fitMapToSWMM() } }
+            .onChange(of: state.mapUnderlayMode) { _, mode in if mode.usesAppleMapKit { fitMapToSWMM() } }
+            .onChange(of: state.projectCRS) { _, _ in if state.mapUnderlayMode.usesAppleMapKit { fitMapToSWMM() } }
             .onChange(of: state.swmmModel) { _, _ in
-                if state.mapUnderlayMode != .none {
+                if state.mapUnderlayMode.usesAppleMapKit {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                         mapCameraTick &+= 1
                     }
@@ -251,8 +262,20 @@ struct SWMMCanvasView: View {
     }
 
     private func schematicView(size: CGSize) -> some View {
-        ZStack {
-            (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white)
+        let isOSM = state.mapUnderlayMode == .openStreetMap
+        return ZStack {
+            (isOSM
+                ? Color(red: 0.95, green: 0.96, blue: 0.94)
+                : (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white))
+            if isOSM {
+                OSMTileBackdropView(
+                    crs: state.projectCRS,
+                    bounds: state.swmmModel.computedBounds,
+                    zoomScale: state.zoomScale,
+                    panOffset: state.panOffset,
+                    viewportSize: size
+                )
+            }
             swmmCanvas(size: size, geoProjector: nil, renderTick: 0)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 3).onChanged { v in
@@ -268,32 +291,69 @@ struct SWMMCanvasView: View {
                         let y = min(v.startLocation.y, v.location.y)
                         regionDragRect = CGRect(x: x, y: y, width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
                     case .selectVertex:
-                        if draggingVertex == nil, let sel = state.swmmSelection, sel.kind == .conduit,
-                           let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
-                            for (vi, vp) in state.swmmModel.conduits[idx].vertices.enumerated() {
-                                let sp = worldToScreen(vp, size: size)
-                                if hypot(sp.x - v.startLocation.x, sp.y - v.startLocation.y) < 12 {
-                                    draggingVertex = (sel.id, vi)
-                                    if !hasRecordedDragUndo {
-                                        state.swmmUndoStack.append(state.swmmModel)
-                                        if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
-                                        state.swmmRedoStack.removeAll()
-                                        hasRecordedDragUndo = true
+                        if draggingVertex == nil, let sel = state.swmmSelection {
+                            if sel.kind == .conduit,
+                               let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
+                                for (vi, vp) in state.swmmModel.conduits[idx].vertices.enumerated() {
+                                    let sp = worldToScreen(vp, size: size)
+                                    if hypot(sp.x - v.startLocation.x, sp.y - v.startLocation.y) < 12 {
+                                        draggingVertex = .conduit(id: sel.id, index: vi)
+                                        if !hasRecordedDragUndo {
+                                            state.swmmUndoStack.append(state.swmmModel)
+                                            if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
+                                            state.swmmRedoStack.removeAll()
+                                            hasRecordedDragUndo = true
+                                        }
+                                        break
                                     }
-                                    break
+                                }
+                            } else if sel.kind == .subcatchment,
+                                      let idx = state.swmmModel.subcatchments.firstIndex(where: { $0.id == sel.id }) {
+                                for (vi, vp) in state.swmmModel.subcatchments[idx].polygon.enumerated() {
+                                    let sp = worldToScreen(vp, size: size)
+                                    if hypot(sp.x - v.startLocation.x, sp.y - v.startLocation.y) < 12 {
+                                        draggingVertex = .subcatchment(id: sel.id, index: vi)
+                                        if !hasRecordedDragUndo {
+                                            state.swmmUndoStack.append(state.swmmModel)
+                                            if state.swmmUndoStack.count > 60 { state.swmmUndoStack.removeFirst() }
+                                            state.swmmRedoStack.removeAll()
+                                            hasRecordedDragUndo = true
+                                        }
+                                        break
+                                    }
                                 }
                             }
                         }
-                        if let dv = draggingVertex,
-                           let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == dv.conduitID }),
-                           dv.index < state.swmmModel.conduits[idx].vertices.count {
-                            state.swmmModel.conduits[idx].vertices[dv.index] = screenToWorld(v.location, size: size)
-                            if state.model.defaults.autoLength {
-                                let pts = state.swmmModel.polyline(for: dv.conduitID)
-                                let len = swmmPolylineLength(pts)
-                                if len > 0.1 { state.swmmModel.conduits[idx].length = (len * 100).rounded() / 100.0 }
+                        switch draggingVertex {
+                        case .conduit(let cid, let vi):
+                            if let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == cid }),
+                               vi < state.swmmModel.conduits[idx].vertices.count {
+                                state.swmmModel.conduits[idx].vertices[vi] = screenToWorld(v.location, size: size)
+                                if state.model.defaults.autoLength {
+                                    let pts = state.swmmModel.polyline(for: cid)
+                                    let len = swmmPolylineLength(pts)
+                                    if len > 0.1 { state.swmmModel.conduits[idx].length = (len * 100).rounded() / 100.0 }
+                                }
+                                state.isDirty = true
                             }
-                            state.isDirty = true
+                        case .subcatchment(let sid, let vi):
+                            if let idx = state.swmmModel.subcatchments.firstIndex(where: { $0.id == sid }),
+                               vi < state.swmmModel.subcatchments[idx].polygon.count {
+                                state.swmmModel.subcatchments[idx].polygon[vi] = screenToWorld(v.location, size: size)
+                                let isSI = state.swmmModel.options.flowUnits.isSI
+                                let area = SWMMSubcatchment.computedArea(
+                                    polygon: state.swmmModel.subcatchments[idx].polygon,
+                                    isSI: isSI,
+                                    crs: state.projectCRS
+                                )
+                                if area > 0 {
+                                    state.swmmModel.subcatchments[idx].area = (area * 10_000).rounded() / 10_000.0
+                                    state.swmmModel.subcatchments[idx].width = SWMMSubcatchment.suggestedWidth(areaInModelUnits: area, isSI: isSI)
+                                }
+                                state.isDirty = true
+                            }
+                        case nil:
+                            break
                         }
                     default:
                         if draggingNodeID == nil && dragStartOffset == nil {
@@ -339,7 +399,9 @@ struct SWMMCanvasView: View {
                         }
                 )
                 .onTapGesture { loc in
-                    handleTap(at: loc, size: size, worldPt: screenToWorld(loc, size: size), geo: nil, geoProjector: nil)
+                    let worldPt = screenToWorld(loc, size: size)
+                    let geo: GeoCoordinate? = isOSM ? CoordinateTransform(crs: state.projectCRS).toWGS84(worldPt) : nil
+                    handleTap(at: loc, size: size, worldPt: worldPt, geo: geo, geoProjector: nil)
                 }
                 .onContinuousHover { phase in
                     switch phase {
@@ -368,6 +430,37 @@ struct SWMMCanvasView: View {
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX, y: rect.midY)
                     .allowsHitTesting(false)
+            }
+
+            if isOSM {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        TextField("Jump to city or address...", text: $mapSearchQuery)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11))
+                            .frame(width: 160)
+                            .onSubmit { searchLocation() }
+                        Divider().frame(height: 14)
+                        Image(systemName: "map.fill").foregroundStyle(.green)
+                        Text(state.projectCRS.displayName).font(.system(size: 11))
+                        Button("CRS...") { showCRSPopover.toggle() }
+                            .controlSize(.mini)
+                            .popover(isPresented: $showCRSPopover) {
+                                SWMMQuickCRSPopover(state: state)
+                            }
+                        Button("Fit") { state.requestFullExtent() }.controlSize(.mini)
+                        Divider().frame(height: 14)
+                        Text("© OpenStreetMap")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.18)))
+                    .padding(.bottom, 12)
+                }
             }
         }
     }
@@ -447,6 +540,7 @@ struct SWMMCanvasView: View {
         let polygon: [CLLocationCoordinate2D]
         let centroid: CLLocationCoordinate2D
         let outletLeader: [CLLocationCoordinate2D]
+        let isSelected: Bool
         let labelText: String?
     }
 
@@ -554,20 +648,23 @@ struct SWMMCanvasView: View {
         }
 
         var subcatchments: [GeoSWMMSubcatchmentItem] = []
-        for sc in m.subcatchments {
-            let poly = sc.polygon.compactMap(toCL)
-            guard poly.count >= 3 else { continue }
-            let avgLat = poly.reduce(0.0) { $0 + $1.latitude } / Double(poly.count)
-            let avgLon = poly.reduce(0.0) { $0 + $1.longitude } / Double(poly.count)
-            let center = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
-            let leader: [CLLocationCoordinate2D] = clNodes[sc.outlet].map { [center, $0] } ?? []
-            subcatchments.append(GeoSWMMSubcatchmentItem(
-                id: sc.id,
-                polygon: poly,
-                centroid: center,
-                outletLeader: leader,
-                labelText: opts.showMapLabels ? sc.id : nil
-            ))
+        if opts.showSubcatchments {
+            for sc in m.subcatchments {
+                let poly = sc.polygon.compactMap(toCL)
+                guard poly.count >= 3 else { continue }
+                let avgLat = poly.reduce(0.0) { $0 + $1.latitude } / Double(poly.count)
+                let avgLon = poly.reduce(0.0) { $0 + $1.longitude } / Double(poly.count)
+                let center = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+                let leader: [CLLocationCoordinate2D] = clNodes[sc.outlet].map { [center, $0] } ?? []
+                subcatchments.append(GeoSWMMSubcatchmentItem(
+                    id: sc.id,
+                    polygon: poly,
+                    centroid: center,
+                    outletLeader: leader,
+                    isSelected: sel == SWMMSelection(kind: .subcatchment, id: sc.id),
+                    labelText: opts.showMapLabels ? sc.id : nil
+                ))
+            }
         }
         return (subcatchments, links, nodes)
     }
@@ -578,7 +675,7 @@ struct SWMMCanvasView: View {
             case .standard: return .standard
             case .hybrid: return .hybrid
             case .satellite: return .imagery
-            case .none: return .standard
+            case .none, .openStreetMap: return .standard
             }
         }()
         let tf = CoordinateTransform(crs: state.projectCRS)
@@ -598,27 +695,53 @@ struct SWMMCanvasView: View {
                 return Self.webMercatorProject(g, region: fallbackRegion, size: size)
             }
             ZStack {
+                let pendingCL: [CLLocationCoordinate2D] = state.pendingSubcatchmentVertices.compactMap { wp in
+                    let g = tf.toWGS84(wp)
+                    guard g.latitude.isFinite, g.longitude.isFinite, abs(g.latitude) <= 85.0, abs(g.longitude) <= 180.0 else { return nil }
+                    return CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude)
+                }
                 Map(position: $mapPosition, interactionModes: .all) {
                     ForEach(renderData.subcatchments) { sc in
                         MapPolygon(coordinates: sc.polygon)
-                            .foregroundStyle(Color.cyan.opacity(0.14))
-                            .stroke(Color.teal.opacity(0.75), style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                            .foregroundStyle(sc.isSelected ? Color.accentColor.opacity(0.22) : Color.cyan.opacity(0.16))
+                            .stroke(
+                                sc.isSelected ? Color.accentColor : Color.teal.opacity(0.85),
+                                style: StrokeStyle(lineWidth: sc.isSelected ? 2.4 : 1.5, dash: sc.isSelected ? [] : [5, 3])
+                            )
                         if sc.outletLeader.count == 2 {
                             MapPolyline(coordinates: sc.outletLeader)
-                                .stroke(Color.teal.opacity(0.55), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+                                .stroke(sc.isSelected ? Color.accentColor : Color.teal.opacity(0.65), style: StrokeStyle(lineWidth: 1.1, dash: [3, 3]))
                         }
                         if let lbl = sc.labelText {
                             Annotation("", coordinate: sc.centroid, anchor: .center) {
                                 Text(lbl)
                                     .font(.system(size: max(8, opts.fontSize - 2), weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.teal)
+                                    .foregroundStyle(sc.isSelected ? .white : .teal)
                                     .padding(.horizontal, 3)
                                     .padding(.vertical, 0.5)
-                                    .background(Color.black.opacity(0.52), in: RoundedRectangle(cornerRadius: 3))
+                                    .background((sc.isSelected ? Color.accentColor : Color.black).opacity(0.62), in: RoundedRectangle(cornerRadius: 3))
                                     .allowsHitTesting(false)
                             }
                             .annotationTitles(.hidden)
                         }
+                    }
+                    if pendingCL.count >= 2 {
+                        MapPolyline(coordinates: pendingCL)
+                            .stroke(Color.teal, style: StrokeStyle(lineWidth: 2.0, dash: [6, 4]))
+                    }
+                    if pendingCL.count >= 3 {
+                        MapPolygon(coordinates: pendingCL)
+                            .foregroundStyle(Color.teal.opacity(0.14))
+                    }
+                    ForEach(Array(pendingCL.enumerated()), id: \.offset) { idx, coord in
+                        Annotation("", coordinate: coord, anchor: .center) {
+                            Circle()
+                                .fill(idx == 0 && pendingCL.count >= 3 ? Color.orange : Color.teal)
+                                .frame(width: idx == 0 && pendingCL.count >= 3 ? 11 : 8, height: idx == 0 && pendingCL.count >= 3 ? 11 : 8)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                .allowsHitTesting(false)
+                        }
+                        .annotationTitles(.hidden)
                     }
                     ForEach(renderData.links.filter { $0.isTraced || $0.isSelected }) { l in
                         MapPolyline(coordinates: l.coordinates)
@@ -781,11 +904,16 @@ struct SWMMCanvasView: View {
             Task { @MainActor in
                 if let item = resp?.mapItems.first {
                     let c = item.placemark.coordinate
-                    let reg = MKCoordinateRegion(center: c, span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015))
-                    self.latestMapRegion = reg
-                    self.mapPosition = .region(reg)
+                    let geo = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
                     if self.state.swmmModel.allNodeIDs.isEmpty {
-                        self.state.projectCRS = KMLImporter.suggestedUTM(for: GeoCoordinate(latitude: c.latitude, longitude: c.longitude))
+                        self.state.projectCRS = KMLImporter.suggestedUTM(for: geo)
+                    }
+                    if self.state.mapUnderlayMode == .openStreetMap {
+                        self.state.centerOnWorldPoint = CoordinateTransform(crs: self.state.projectCRS).fromWGS84(geo)
+                    } else {
+                        let reg = MKCoordinateRegion(center: c, span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015))
+                        self.latestMapRegion = reg
+                        self.mapPosition = .region(reg)
                     }
                 }
             }
@@ -835,7 +963,7 @@ struct SWMMCanvasView: View {
         let regLinks = state.regionSelectedLinks
         let activeTool = state.activeTool
         let trace = state.activeTrace
-        let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .hybrid || state.mapUnderlayMode == .satellite
+        let dark = state.mapUnderlayMode == .openStreetMap ? false : (opts.darkCanvasBackground || state.mapUnderlayMode == .hybrid || state.mapUnderlayMode == .satellite)
         let isGeo = geoProjector != nil
         var projNodes: [String: CGPoint] = [:]
         var projVerts: [String: [CGPoint]] = [:]
@@ -859,33 +987,159 @@ struct SWMMCanvasView: View {
             let nodeR = CGFloat(opts.nodeSize)
             let lw = CGFloat(opts.linkWidth)
 
+            // -1. OpenSWMM 2D Surface Mesh Flood Depth & Overland Velocity Preview
+            if state.showSWMM2DMesh && !m.surfaceMesh.isEmpty {
+                let preview = m.surfaceMesh.evaluatePreview(model: m, results: res, period: period)
+                let maxD = max(0.05, preview.maxDepth)
+                let maxV = max(0.1, preview.maxSpeed)
+                let edgeCol = dark ? Color.white.opacity(0.14) : Color.teal.opacity(0.22)
+                for tri in preview.triangles {
+                    let s1: CGPoint?
+                    let s2: CGPoint?
+                    let s3: CGPoint?
+                    if let geoProjector {
+                        s1 = geoProjector(tri.p1)
+                        s2 = geoProjector(tri.p2)
+                        s3 = geoProjector(tri.p3)
+                    } else {
+                        s1 = CGPoint(x: t.ox + tri.p1.x * t.s, y: t.oy - tri.p1.y * t.s)
+                        s2 = CGPoint(x: t.ox + tri.p2.x * t.s, y: t.oy - tri.p2.y * t.s)
+                        s3 = CGPoint(x: t.ox + tri.p3.x * t.s, y: t.oy - tri.p3.y * t.s)
+                    }
+                    guard let a = s1, let b = s2, let c = s3 else { continue }
+                    var tp = Path()
+                    tp.move(to: a); tp.addLine(to: b); tp.addLine(to: c); tp.closeSubpath()
+                    if tri.depth > 0.003 {
+                        let norm = min(1.0, tri.depth / maxD)
+                        let fillCol = Color(
+                            red: 0.08 + 0.72 * max(0, norm - 0.5) * 2.0,
+                            green: 0.75 * (1.0 - norm * 0.65),
+                            blue: 0.92 * (1.0 - max(0, norm - 0.7) * 1.4)
+                        ).opacity(0.28 + 0.42 * norm)
+                        ctx.fill(tp, with: .color(fillCol))
+                    } else if tri.isCoupled {
+                        ctx.fill(tp, with: .color(Color.teal.opacity(dark ? 0.08 : 0.06)))
+                    }
+                    ctx.stroke(tp, with: .color(edgeCol), lineWidth: 0.6)
+                    if tri.speed > 0.02 {
+                        let sc: CGPoint? = geoProjector != nil
+                            ? geoProjector?(tri.centroid)
+                            : CGPoint(x: t.ox + tri.centroid.x * t.s, y: t.oy - tri.centroid.y * t.s)
+                        if let center = sc {
+                            let ang = atan2(-tri.vy, tri.vx)
+                            let len = CGFloat(8.0 + 10.0 * min(1.0, tri.speed / maxV))
+                            let tip = CGPoint(x: center.x + cos(ang) * len, y: center.y + sin(ang) * len)
+                            var vec = Path()
+                            vec.move(to: center); vec.addLine(to: tip)
+                            let hLen: CGFloat = 4.2
+                            vec.move(to: tip)
+                            vec.addLine(to: CGPoint(x: tip.x - cos(ang - 0.5) * hLen, y: tip.y - sin(ang - 0.5) * hLen))
+                            vec.move(to: tip)
+                            vec.addLine(to: CGPoint(x: tip.x - cos(ang + 0.5) * hLen, y: tip.y - sin(ang + 0.5) * hLen))
+                            let vCol = tri.speed > 0.8 ? Color.yellow : Color(red: 0.12, green: 0.35, blue: 0.85)
+                            ctx.stroke(vec, with: .color(vCol.opacity(0.85)), lineWidth: 1.2)
+                        }
+                    }
+                }
+            }
+
             // 0. Stormwater Subcatchments
-            for sc in m.subcatchments {
-                let polyPts: [CGPoint] = sc.polygon.compactMap { wp in
+            if opts.showSubcatchments {
+                for sc in m.subcatchments {
+                    let polyPts: [CGPoint] = sc.polygon.compactMap { wp in
+                        if let geoProjector { return geoProjector(wp) }
+                        return CGPoint(x: t.ox + wp.x * t.s, y: t.oy - wp.y * t.s)
+                    }
+                    guard polyPts.count >= 3 else { continue }
+                    let isSel = (sel == SWMMSelection(kind: .subcatchment, id: sc.id))
+                    var poly = Path()
+                    poly.move(to: polyPts[0])
+                    for p in polyPts.dropFirst() { poly.addLine(to: p) }
+                    poly.closeSubpath()
+                    ctx.fill(poly, with: .color((isSel ? Color.accentColor : Color.cyan).opacity(dark ? (isSel ? 0.22 : 0.13) : (isSel ? 0.18 : 0.10))))
+                    if opts.hatchSubcatchments {
+                        let xs = polyPts.map(\.x), ys = polyPts.map(\.y)
+                        if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() {
+                            let h = maxY - minY
+                            let spacing: CGFloat = 10.0
+                            var hatch = Path()
+                            var x = minX - h
+                            while x <= maxX + spacing {
+                                hatch.move(to: CGPoint(x: x, y: maxY))
+                                hatch.addLine(to: CGPoint(x: x + h, y: minY))
+                                x += spacing
+                            }
+                            ctx.drawLayer { layer in
+                                layer.clip(to: poly)
+                                layer.stroke(
+                                    hatch,
+                                    with: .color((isSel ? Color.accentColor : Color.teal).opacity(dark ? 0.28 : 0.24)),
+                                    lineWidth: 0.85
+                                )
+                            }
+                        }
+                    }
+                    if isSel {
+                        ctx.stroke(poly, with: .color(.accentColor.opacity(0.42)), lineWidth: 5.0)
+                    }
+                    ctx.stroke(
+                        poly,
+                        with: .color(isSel ? Color.accentColor : Color.teal.opacity(0.85)),
+                        style: StrokeStyle(lineWidth: isSel ? 2.0 : 1.35, dash: isSel ? [] : [5, 3])
+                    )
+                    if !isGeo && activeTool == .selectVertex && isSel {
+                        for vPt in polyPts {
+                            let r: CGFloat = 4.5
+                            let rect = CGRect(x: vPt.x - r, y: vPt.y - r, width: r * 2, height: r * 2)
+                            ctx.fill(Path(rect), with: .color(.white))
+                            ctx.stroke(Path(rect), with: .color(.accentColor), lineWidth: 1.5)
+                        }
+                    }
+                    let cx = polyPts.reduce(0.0) { $0 + $1.x } / CGFloat(polyPts.count)
+                    let cy = polyPts.reduce(0.0) { $0 + $1.y } / CGFloat(polyPts.count)
+                    let center = CGPoint(x: cx, y: cy)
+                    if let outPt = pt(sc.outlet) {
+                        var leader = Path()
+                        leader.move(to: center)
+                        leader.addLine(to: outPt)
+                        ctx.stroke(leader, with: .color((isSel ? Color.accentColor : Color.teal).opacity(0.60)), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+                    }
+                    if opts.showMapLabels {
+                        ctx.draw(
+                            Text(sc.id).font(.system(size: max(8, opts.fontSize - 1.5), weight: .semibold, design: .monospaced)).foregroundColor(isSel ? .accentColor : .teal),
+                            at: center
+                        )
+                    }
+                }
+            }
+
+            // 0b. Pending Subcatchment Polygon Preview
+            if !state.pendingSubcatchmentVertices.isEmpty {
+                let pendPts: [CGPoint] = state.pendingSubcatchmentVertices.compactMap { wp in
                     if let geoProjector { return geoProjector(wp) }
                     return CGPoint(x: t.ox + wp.x * t.s, y: t.oy - wp.y * t.s)
                 }
-                guard polyPts.count >= 3 else { continue }
-                var poly = Path()
-                poly.move(to: polyPts[0])
-                for p in polyPts.dropFirst() { poly.addLine(to: p) }
-                poly.closeSubpath()
-                ctx.fill(poly, with: .color(Color.cyan.opacity(dark ? 0.14 : 0.11)))
-                ctx.stroke(poly, with: .color(Color.teal.opacity(0.75)), style: StrokeStyle(lineWidth: 1.3, dash: [5, 3]))
-                let cx = polyPts.reduce(0.0) { $0 + $1.x } / CGFloat(polyPts.count)
-                let cy = polyPts.reduce(0.0) { $0 + $1.y } / CGFloat(polyPts.count)
-                let center = CGPoint(x: cx, y: cy)
-                if let outPt = pt(sc.outlet) {
-                    var leader = Path()
-                    leader.move(to: center)
-                    leader.addLine(to: outPt)
-                    ctx.stroke(leader, with: .color(Color.teal.opacity(0.55)), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
-                }
-                if opts.showMapLabels {
-                    ctx.draw(
-                        Text(sc.id).font(.system(size: max(8, opts.fontSize - 1.5), weight: .semibold, design: .monospaced)).foregroundColor(.teal),
-                        at: center
-                    )
+                if !pendPts.isEmpty {
+                    var draft = Path()
+                    draft.move(to: pendPts[0])
+                    for p in pendPts.dropFirst() { draft.addLine(to: p) }
+                    if let hp = hoverPoint { draft.addLine(to: hp) }
+                    if pendPts.count >= 3 {
+                        var fillPoly = Path()
+                        fillPoly.move(to: pendPts[0])
+                        for p in pendPts.dropFirst() { fillPoly.addLine(to: p) }
+                        if let hp = hoverPoint { fillPoly.addLine(to: hp) }
+                        fillPoly.closeSubpath()
+                        ctx.fill(fillPoly, with: .color(Color.teal.opacity(0.14)))
+                    }
+                    ctx.stroke(draft, with: .color(.teal), style: StrokeStyle(lineWidth: 1.8, dash: [6, 4]))
+                    for (idx, p) in pendPts.enumerated() {
+                        let isCloseSnap = idx == 0 && pendPts.count >= 3
+                        let r: CGFloat = isCloseSnap ? 6.0 : 4.0
+                        let c = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+                        ctx.fill(c, with: .color(isCloseSnap ? .orange : .teal))
+                        ctx.stroke(c, with: .color(.white), lineWidth: 1.3)
+                    }
                 }
             }
 
@@ -1104,27 +1358,66 @@ struct SWMMCanvasView: View {
     private func handleTap(at loc: CGPoint, size: CGSize, worldPt: Point2D, geo: GeoCoordinate?, geoProjector: ((Point2D) -> CGPoint?)?) {
         switch state.activeTool {
         case .selectObject, .selectVertex, .selectRegion, .pan:
-            if geoProjector == nil, state.activeTool == .selectVertex, let sel = state.swmmSelection, sel.kind == .conduit,
-               let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
-                // Shift+Click removes an existing conduit vertex
-                if NSEvent.modifierFlags.contains(.shift) {
-                    for (vi, vp) in state.swmmModel.conduits[idx].vertices.enumerated() {
-                        let sp = worldToScreen(vp, size: size)
-                        if hypot(sp.x - loc.x, sp.y - loc.y) < 12 {
-                            state.mutateSWMM { $0.conduits[idx].vertices.remove(at: vi) }
-                            return
+            if geoProjector == nil, state.activeTool == .selectVertex, let sel = state.swmmSelection {
+                if sel.kind == .conduit,
+                   let idx = state.swmmModel.conduits.firstIndex(where: { $0.id == sel.id }) {
+                    // Shift+Click removes an existing conduit vertex
+                    if NSEvent.modifierFlags.contains(.shift) {
+                        for (vi, vp) in state.swmmModel.conduits[idx].vertices.enumerated() {
+                            let sp = worldToScreen(vp, size: size)
+                            if hypot(sp.x - loc.x, sp.y - loc.y) < 12 {
+                                state.mutateSWMM { $0.conduits[idx].vertices.remove(at: vi) }
+                                return
+                            }
                         }
                     }
-                }
-                // Option+Click inserts a vertex on the nearest conduit segment
-                if NSEvent.modifierFlags.contains(.option) {
-                    let poly = state.swmmModel.polyline(for: sel.id).map { worldToScreen($0, size: size) }
-                    let insertIdx = nearestSWMMSegmentIndex(point: loc, polyline: poly)
-                    state.mutateSWMM { m in
-                        let clamped = max(0, min(m.conduits[idx].vertices.count, insertIdx))
-                        m.conduits[idx].vertices.insert(worldPt, at: clamped)
+                    // Option+Click inserts a vertex on the nearest conduit segment
+                    if NSEvent.modifierFlags.contains(.option) {
+                        let poly = state.swmmModel.polyline(for: sel.id).map { worldToScreen($0, size: size) }
+                        let insertIdx = nearestSWMMSegmentIndex(point: loc, polyline: poly)
+                        state.mutateSWMM { m in
+                            let clamped = max(0, min(m.conduits[idx].vertices.count, insertIdx))
+                            m.conduits[idx].vertices.insert(worldPt, at: clamped)
+                        }
+                        return
                     }
-                    return
+                } else if sel.kind == .subcatchment,
+                          let idx = state.swmmModel.subcatchments.firstIndex(where: { $0.id == sel.id }) {
+                    // Shift+Click removes a polygon vertex (keeping at least 3)
+                    if NSEvent.modifierFlags.contains(.shift), state.swmmModel.subcatchments[idx].polygon.count > 3 {
+                        for (vi, vp) in state.swmmModel.subcatchments[idx].polygon.enumerated() {
+                            let sp = worldToScreen(vp, size: size)
+                            if hypot(sp.x - loc.x, sp.y - loc.y) < 12 {
+                                state.mutateSWMM { m in
+                                    m.subcatchments[idx].polygon.remove(at: vi)
+                                    let isSI = m.options.flowUnits.isSI
+                                    let area = SWMMSubcatchment.computedArea(polygon: m.subcatchments[idx].polygon, isSI: isSI, crs: state.projectCRS)
+                                    if area > 0 {
+                                        m.subcatchments[idx].area = (area * 10_000).rounded() / 10_000.0
+                                        m.subcatchments[idx].width = SWMMSubcatchment.suggestedWidth(areaInModelUnits: area, isSI: isSI)
+                                    }
+                                }
+                                return
+                            }
+                        }
+                    }
+                    // Option+Click inserts a vertex on the nearest polygon edge
+                    if NSEvent.modifierFlags.contains(.option), state.swmmModel.subcatchments[idx].polygon.count >= 3 {
+                        let screenPts = state.swmmModel.subcatchments[idx].polygon.map { worldToScreen($0, size: size) }
+                        let closedPts = screenPts + [screenPts[0]]
+                        let insertIdx = nearestSWMMSegmentIndex(point: loc, polyline: closedPts) + 1
+                        state.mutateSWMM { m in
+                            let clamped = max(0, min(m.subcatchments[idx].polygon.count, insertIdx))
+                            m.subcatchments[idx].polygon.insert(worldPt, at: clamped)
+                            let isSI = m.options.flowUnits.isSI
+                            let area = SWMMSubcatchment.computedArea(polygon: m.subcatchments[idx].polygon, isSI: isSI, crs: state.projectCRS)
+                            if area > 0 {
+                                m.subcatchments[idx].area = (area * 10_000).rounded() / 10_000.0
+                                m.subcatchments[idx].width = SWMMSubcatchment.suggestedWidth(areaInModelUnits: area, isSI: isSI)
+                            }
+                        }
+                        return
+                    }
                 }
             }
             if let hit = hitTestNode(at: loc, size: size, geoProjector: geoProjector) {
@@ -1135,11 +1428,26 @@ struct SWMMCanvasView: View {
                 state.swmmSelection = hitL
                 state.regionSelectedNodes.removeAll()
                 state.regionSelectedLinks.removeAll()
+            } else if state.mapOptions.showSubcatchments,
+                      let hitSC = hitTestSubcatchment(at: loc, size: size, geoProjector: geoProjector) {
+                state.swmmSelection = hitSC
+                state.regionSelectedNodes.removeAll()
+                state.regionSelectedLinks.removeAll()
             } else {
                 state.swmmSelection = nil
                 state.regionSelectedNodes.removeAll()
                 state.regionSelectedLinks.removeAll()
             }
+        case .addSubcatchment:
+            if state.pendingSubcatchmentVertices.count >= 3,
+               let firstWorld = state.pendingSubcatchmentVertices.first {
+                let firstScreen: CGPoint? = geoProjector != nil ? geoProjector?(firstWorld) : worldToScreen(firstWorld, size: size)
+                if let fs = firstScreen, hypot(fs.x - loc.x, fs.y - loc.y) <= 15 {
+                    state.finishPendingSubcatchment()
+                    return
+                }
+            }
+            state.pendingSubcatchmentVertices.append(worldPt)
         case .addJunction:
             let id = state.swmmModel.nextID(for: .junction)
             state.mutateSWMM { $0.junctions.append(SWMMJunction(id: id, x: worldPt.x, y: worldPt.y)) }
@@ -1320,6 +1628,18 @@ struct SWMMCanvasView: View {
         return nil
     }
 
+    private func hitTestSubcatchment(at pt: CGPoint, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)?) -> SWMMSelection? {
+        func mapP(_ w: Point2D) -> CGPoint? { geoProjector != nil ? geoProjector?(w) : worldToScreen(w, size: size) }
+        // Check in reverse order so smaller/newer top-most polygons hit first
+        for sc in state.swmmModel.subcatchments.reversed() {
+            let poly = sc.polygon.compactMap(mapP).map { Point2D(x: Double($0.x), y: Double($0.y)) }
+            if poly.count >= 3, SWMMSubcatchment.pointInPolygon(Point2D(x: Double(pt.x), y: Double(pt.y)), polygon: poly) {
+                return SWMMSelection(kind: .subcatchment, id: sc.id)
+            }
+        }
+        return nil
+    }
+
     private func hoverText(at pt: CGPoint, size: CGSize, geoProjector: ((Point2D) -> CGPoint?)?) -> String? {
         if let n = hitTestNode(at: pt, size: size, geoProjector: geoProjector) {
             if let res = state.swmmResults, res.succeeded,
@@ -1335,13 +1655,31 @@ struct SWMMCanvasView: View {
             }
             return "\(l.kind.rawValue) \(l.id)"
         }
+        if state.mapOptions.showSubcatchments,
+           let scHit = hitTestSubcatchment(at: pt, size: size, geoProjector: geoProjector),
+           let sc = state.swmmModel.subcatchments.first(where: { $0.id == scHit.id }) {
+            let unit = state.swmmModel.options.flowUnits.isSI ? "ha" : "ac"
+            return String(format: "Subcatchment %@ • %.3f %@ • %.0f%% imp • Outlet %@", sc.id, sc.area, unit, sc.impervPct, sc.outlet.isEmpty ? "—" : sc.outlet)
+        }
         return nil
     }
 
     private func registerSnapshotCapture(size: CGSize) {
         state.captureCanvasPNG = {
+            let isOSM = state.mapUnderlayMode == .openStreetMap
             let snapView = ZStack {
-                (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white)
+                (isOSM
+                    ? Color(red: 0.95, green: 0.96, blue: 0.94)
+                    : (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white))
+                if isOSM {
+                    OSMTileBackdropView(
+                        crs: state.projectCRS,
+                        bounds: state.swmmModel.computedBounds,
+                        zoomScale: state.zoomScale,
+                        panOffset: state.panOffset,
+                        viewportSize: size
+                    )
+                }
                 swmmCanvas(size: size, geoProjector: nil, renderTick: 0)
             }
             .frame(width: max(600, size.width), height: max(400, size.height))
@@ -1490,6 +1828,7 @@ struct SWMMBrowserAndInspectorView: View {
                         Text("Pumps (\(state.swmmModel.pumps.count))").tag(SWMMElementKind.pump)
                         Text("Orifices (\(state.swmmModel.orifices.count))").tag(SWMMElementKind.orifice)
                         Text("Weirs (\(state.swmmModel.weirs.count))").tag(SWMMElementKind.weir)
+                        Text("Subcatchments (\(state.swmmModel.subcatchments.count))").tag(SWMMElementKind.subcatchment)
                     }.labelsHidden().padding(.horizontal, 8)
 
                     List {
@@ -1501,6 +1840,7 @@ struct SWMMBrowserAndInspectorView: View {
                         case .pump: ForEach(state.swmmModel.pumps) { row(id: $0.id, kind: .pump) }
                         case .orifice: ForEach(state.swmmModel.orifices) { row(id: $0.id, kind: .orifice) }
                         case .weir: ForEach(state.swmmModel.weirs) { row(id: $0.id, kind: .weir) }
+                        case .subcatchment: ForEach(state.swmmModel.subcatchments) { row(id: $0.id, kind: .subcatchment) }
                         }
                     }
                     .listStyle(.inset)
@@ -1514,6 +1854,7 @@ struct SWMMBrowserAndInspectorView: View {
                             case .conduit: state.activeTool = .addPipe
                             case .pump: state.activeTool = .addPump
                             case .orifice, .weir: state.activeTool = .addValve
+                            case .subcatchment: state.activeTool = .addSubcatchment
                             }
                         } label: { Image(systemName: "plus") }.controlSize(.small)
 
@@ -1545,6 +1886,12 @@ struct SWMMBrowserAndInspectorView: View {
                                 Text("\(res.formattedTime(at: state.currentPeriod)) hrs").font(.caption.monospaced())
                             }.controlSize(.mini)
                         }
+                        Toggle("2D Surface Mesh", isOn: $state.showSWMM2DMesh).controlSize(.small)
+                            .disabled(state.swmmModel.surfaceMesh.isEmpty)
+                        Toggle("Subcatchments", isOn: $state.mapOptions.showSubcatchments).controlSize(.small)
+                        Toggle("Hatch Subcatchments", isOn: $state.mapOptions.hatchSubcatchments).controlSize(.small)
+                            .disabled(!state.mapOptions.showSubcatchments)
+                        Toggle("Subcatchment IDs", isOn: $state.mapOptions.showMapLabels).controlSize(.small)
                         Toggle("Node IDs", isOn: $state.mapOptions.showNodeIDs).controlSize(.small)
                         Toggle("Node Values", isOn: $state.mapOptions.showNodeValues).controlSize(.small)
                         Toggle("Link IDs", isOn: $state.mapOptions.showLinkIDs).controlSize(.small)
@@ -1568,7 +1915,7 @@ struct SWMMBrowserAndInspectorView: View {
                         HStack {
                             Text("\(sel.kind.rawValue) \(sel.id)").font(.headline)
                             Spacer()
-                            if !sel.kind.isNode {
+                            if sel.kind.isLink {
                                 Button {
                                     state.reverseSelectedLink()
                                 } label: {
@@ -1657,11 +2004,80 @@ struct SWMMBrowserAndInspectorView: View {
                             swmmNum("Discharge Coeff", value: swmmWeirBinding(sel.id, \.dischargeCoeff, default: 1.84))
                             swmmNum("Opening Height", value: swmmWeirBinding(sel.id, \.geom1, default: 0.5))
                             swmmNum("Weir Length", value: swmmWeirBinding(sel.id, \.geom2, default: 1.0))
+                        } else if sel.kind == .subcatchment, let sc = state.swmmModel.subcatchments.first(where: { $0.id == sel.id }) {
+                            let areaUnit = state.swmmModel.options.flowUnits.isSI ? "ha" : "ac"
+                            let lenUnit = state.swmmModel.options.flowUnits.isSI ? "m" : "ft"
+                            HStack {
+                                Text("Outlet Node").font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
+                                Picker("", selection: swmmSubcatchmentBinding(sel.id, \.outlet, default: "")) {
+                                    Text("(None)").tag("")
+                                    ForEach(state.swmmModel.allNodeIDs, id: \.self) { nid in
+                                        Text(nid).tag(nid)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                            }
+                            HStack {
+                                Text("Rain Gage").font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
+                                Picker("", selection: swmmSubcatchmentBinding(sel.id, \.rainGage, default: "")) {
+                                    ForEach(state.swmmModel.rainGages, id: \.id) { rg in
+                                        Text(rg.id).tag(rg.id)
+                                    }
+                                    if !sc.rainGage.isEmpty && !state.swmmModel.rainGages.contains(where: { $0.id == sc.rainGage }) {
+                                        Text(sc.rainGage).tag(sc.rainGage)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                if state.swmmModel.rainGages.isEmpty {
+                                    Button("Add") {
+                                        state.mutateSWMM { m in
+                                            let rg = m.ensureDefaultRainGage()
+                                            if let idx = m.subcatchments.firstIndex(where: { $0.id == sel.id }) {
+                                                m.subcatchments[idx].rainGage = rg
+                                            }
+                                        }
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                            swmmNum("Area (\(areaUnit))", value: swmmSubcatchmentBinding(sel.id, \.area, default: 0.5))
+                            HStack {
+                                Text("Polygon").font(.caption).foregroundStyle(.secondary).frame(width: 105, alignment: .leading)
+                                Text("\(sc.polygon.count) vertices").font(.caption.monospaced())
+                                Spacer()
+                                Button("Recompute") {
+                                    state.mutateSWMM { m in
+                                        guard let idx = m.subcatchments.firstIndex(where: { $0.id == sel.id }) else { return }
+                                        let isSI = m.options.flowUnits.isSI
+                                        let a = SWMMSubcatchment.computedArea(polygon: m.subcatchments[idx].polygon, isSI: isSI, crs: state.projectCRS)
+                                        if a > 0 {
+                                            m.subcatchments[idx].area = (a * 10_000).rounded() / 10_000.0
+                                            m.subcatchments[idx].width = SWMMSubcatchment.suggestedWidth(areaInModelUnits: a, isSI: isSI)
+                                        }
+                                    }
+                                }
+                                .controlSize(.mini)
+                            }
+                            swmmNum("% Impervious", value: swmmSubcatchmentBinding(sel.id, \.impervPct, default: 45))
+                            swmmNum("Width (\(lenUnit))", value: swmmSubcatchmentBinding(sel.id, \.width, default: 100))
+                            swmmNum("Slope (%)", value: swmmSubcatchmentBinding(sel.id, \.slopePct, default: 1.0))
+                            Divider()
+                            swmmNum("N-Imperv", value: swmmSubcatchmentBinding(sel.id, \.nImperv, default: 0.012))
+                            swmmNum("N-Perv", value: swmmSubcatchmentBinding(sel.id, \.nPerv, default: 0.1))
+                            swmmNum("Dstore-Imp", value: swmmSubcatchmentBinding(sel.id, \.sImperv, default: 1.5))
+                            swmmNum("Dstore-Perv", value: swmmSubcatchmentBinding(sel.id, \.sPerv, default: 4.5))
+                            swmmNum("% Zero-Imp", value: swmmSubcatchmentBinding(sel.id, \.pctZero, default: 25))
+                            Divider()
+                            swmmNum("Max Infil Rate", value: swmmSubcatchmentBinding(sel.id, \.maxRate, default: 75))
+                            swmmNum("Min Infil Rate", value: swmmSubcatchmentBinding(sel.id, \.minRate, default: 10))
+                            swmmNum("Decay Rate", value: swmmSubcatchmentBinding(sel.id, \.decay, default: 4.0))
                         }
 
                         if let res = state.swmmResults, res.succeeded {
-                            Divider()
                             if sel.kind.isNode {
+                                Divider()
                                 ForEach(SWMMNodeParameter.allCases) { p in
                                     let v = res.nodeValue(id: sel.id, parameter: p, period: state.currentPeriod) ?? 0
                                     HStack {
@@ -1671,7 +2087,8 @@ struct SWMMBrowserAndInspectorView: View {
                                     }
                                     .padding(4).background(Color.yellow.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
                                 }
-                            } else {
+                            } else if sel.kind.isLink {
+                                Divider()
                                 ForEach(SWMMLinkParameter.allCases) { p in
                                     let v = res.linkValue(id: sel.id, parameter: p, period: state.currentPeriod) ?? 0
                                     HStack {
@@ -1687,7 +2104,7 @@ struct SWMMBrowserAndInspectorView: View {
                     .padding(10)
                     .id(sel)
                 } else {
-                    Text("Select a Manhole, Outfall, Storage Unit, or Conduit to edit properties.")
+                    Text("Select a Manhole, Outfall, Storage Unit, Conduit, or Subcatchment to edit properties.")
                         .font(.caption).foregroundStyle(.secondary).padding(24)
                 }
             }
@@ -1813,6 +2230,17 @@ struct SWMMBrowserAndInspectorView: View {
             }
         )
     }
+
+    private func swmmSubcatchmentBinding<T>(_ id: String, _ kp: WritableKeyPath<SWMMSubcatchment, T>, default fallback: T) -> Binding<T> {
+        Binding(
+            get: { state.swmmModel.subcatchments.first(where: { $0.id == id })?[keyPath: kp] ?? fallback },
+            set: { val in
+                guard let idx = state.swmmModel.subcatchments.firstIndex(where: { $0.id == id }) else { return }
+                state.swmmModel.subcatchments[idx][keyPath: kp] = val
+                state.isDirty = true
+            }
+        )
+    }
 }
 
 // MARK: - SWMM Analysis Options Sheet
@@ -1860,6 +2288,36 @@ struct SWMMAnalysisOptionsSheet: View {
                 }
                 .formStyle(.grouped)
                 .tabItem { Text("Dates & Steps") }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Configured Rain Gages (\(state.swmmModel.rainGages.count))").font(.subheadline).bold()
+                        Spacer()
+                        Button("Add Default Storm Gage") {
+                            state.mutateSWMM { _ = $0.ensureDefaultRainGage() }
+                        }
+                        .controlSize(.small)
+                    }
+                    if state.swmmModel.rainGages.isEmpty {
+                        Text("No rain gages defined yet. Add a default 10-year storm gage or draw a subcatchment to create one automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 8)
+                        Spacer()
+                    } else {
+                        List(state.swmmModel.rainGages) { rg in
+                            HStack {
+                                Text(rg.id).font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                Text(rg.format).font(.caption).foregroundStyle(.secondary)
+                                Text(rg.interval).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Spacer()
+                                Text("Series: \(rg.seriesName)").font(.caption.monospaced()).foregroundStyle(.teal)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .tabItem { Text("Rain Gages") }
             }
             .padding()
         }

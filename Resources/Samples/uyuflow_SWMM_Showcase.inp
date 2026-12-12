@@ -1,0 +1,254 @@
+[TITLE]
+uyuflow SWMM 5.2 Full-Feature Showcase (Ankara UTM 36N)
+Demonstrates: Dynamic Wave Routing (LPS), Rain Gage + 10-Yr Storm,
+5 Subcatchment Polygons (Horton Infiltration), Manholes + Dry-Weather & Pollutant Inflows (TSS/BOD),
+Detention Storage + Side Orifice + Emergency Weir, Lift Station Pump + Curve,
+Circular / Box Culvert / Trapezoidal X-Sections, Curved Conduits, Drop Offsets,
+and OpenSWMM-Compatible 2D Flood Surface Mesh (coupled to manholes).
+
+[OPTIONS]
+FLOW_UNITS           LPS
+INFILTRATION         HORTON
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+MIN_SLOPE            0
+ALLOW_PONDING        YES
+START_DATE           05/15/2026
+START_TIME           00:00:00
+REPORT_START_DATE    05/15/2026
+REPORT_START_TIME    00:00:00
+END_DATE             05/15/2026
+END_TIME             06:00:00
+WET_STEP             00:05:00
+DRY_STEP             00:15:00
+ROUTING_STEP         00:00:10
+VARIABLE_STEP        0.75
+INERTIAL_DAMPING     PARTIAL
+NORMAL_FLOW_LIMITED  BOTH
+REPORT_STEP          00:15:00
+HEAD_TOLERANCE       0.0015
+
+[RAINGAGES]
+;;Name           Format    Interval SCF      Source
+RG_ANKARA        INTENSITY 0:15     1.0      TIMESERIES TS_STORM_10YR
+
+[SUBCATCHMENTS]
+;;Name           RainGage         Outlet           Area     %Imperv  Width    %Slope   CurbLen
+SC1              RG_ANKARA        MH1              1.45     68       130      2.2      0
+SC2              RG_ANKARA        MH2              1.20     72       115      1.8      0
+SC3              RG_ANKARA        MH3              1.65     78       140      1.5      0
+SC4              RG_ANKARA        MH4              1.85     82       155      1.2      0
+SC5              RG_ANKARA        MH5              1.35     74       125      1.4      0
+
+[SUBAREAS]
+;;Subcatchment   N-Imperv   N-Perv     S-Imperv   S-Perv     PctZero    RouteTo
+SC1              0.012      0.10       1.5        4.5        25         OUTLET
+SC2              0.012      0.10       1.5        4.5        25         OUTLET
+SC3              0.012      0.10       1.5        4.5        25         OUTLET
+SC4              0.012      0.10       1.5        4.5        25         OUTLET
+SC5              0.012      0.10       1.5        4.5        25         OUTLET
+
+[INFILTRATION]
+;;Subcatchment   MaxRate    MinRate    Decay      DryTime    MaxInfil
+SC1              75         10         4          7          0
+SC2              75         10         4          7          0
+SC3              75         10         4          7          0
+SC4              75         10         4          7          0
+SC5              75         10         4          7          0
+
+[JUNCTIONS]
+;;Name           Elevation  MaxDepth   InitDepth  SurDepth   Aponded
+MH1              912.0      3.0        0.0        0.0        50
+MH2              908.5      3.0        0.0        0.0        50
+MH3              905.2      2.6        0.0        0.0        120
+MH4              902.5      2.2        0.0        0.0        180
+MH5              899.8      2.2        0.0        0.0        180
+MH6              896.8      2.8        0.0        0.0        100
+MH7              894.5      3.2        0.2        0.0        60
+MH8              894.4      3.0        0.0        0.0        50
+
+[OUTFALLS]
+;;Name           Elevation  Type       StageData  Gated
+OUT1             892.5      FREE                  NO
+OUT_OVF          898.5      FIXED      898.8      YES
+
+[STORAGE]
+;;Name           Elev       MaxDepth   InitDepth  Shape      CurveName/Params
+ST_BASIN         899.2      3.8        0.1        FUNCTIONAL 220        0          180
+
+[CONDUITS]
+;;Name           FromNode         ToNode           Length     Roughness  InOffset   OutOffset  InitFlow   MaxFlow
+C1               MH1              MH2              145        0.013      0.0        0.0        0          0
+C2               MH2              MH3              150        0.013      0.0        0.0        0          0
+C3               MH3              MH4              140        0.013      0.35       0.0        0          0
+C4               MH4              ST_BASIN         125        0.013      0.0        0.2        0          0
+C5               MH4              MH5              155        0.013      0.0        0.0        0          0
+C6               MH5              MH6              160        0.013      0.0        0.0        0          0
+C7               MH6              MH8              140        0.014      0.0        0.0        0          0
+C8               MH8              OUT1             130        0.022      0.0        0.0        0          0
+
+[PUMPS]
+;;Name           FromNode         ToNode           PumpCurve        Status     Startup    Shutoff
+PMP_LIFT         MH7              MH6              C_LIFT1          ON         0.7        0.2
+
+[ORIFICES]
+;;Name           FromNode         ToNode           Type       Offset     Qcoeff     Gated      CloseTime
+OR_BASIN         ST_BASIN         MH5              SIDE       0.1        0.65       NO         0
+
+[WEIRS]
+;;Name           FromNode         ToNode           Type       CrestHt    Qcoeff     Gated      EndCon     EndCoeff
+WR_OVF           ST_BASIN         OUT_OVF          TRANSVERSE 2.2        1.84       NO         0          1.72
+
+[XSECTIONS]
+;;Link           Shape        Geom1      Geom2      Geom3      Geom4      Barrels
+C1               CIRCULAR     0.40       0          0          0          1
+C2               CIRCULAR     0.45       0          0          0          1
+C3               CIRCULAR     0.45       0          0          0          1
+C4               CIRCULAR     0.50       0          0          0          1
+C5               CIRCULAR     0.45       0          0          0          1
+C6               RECT_CLOSED  0.75       1.00       0          0          1
+C7               RECT_CLOSED  0.85       1.10       0          0          1
+C8               TRAPEZOIDAL  1.10       1.20       1.5        1.5        1
+OR_BASIN         CIRCULAR     0.35       0          0          0
+WR_OVF           RECT_OPEN    0.80       2.50       0          0
+
+[POLLUTANTS]
+;;Name           Units  Crain      Cgw        Crdii      Kdecay     SnowOnly   Co-Pollutant  Co-Frac    Cdwf       Cinit
+TSS              MG/L   18.0       0.0        0.0        0.05       NO         *             0.0        0.0        12.0
+BOD              MG/L   5.0        0.0        0.0        0.15       NO         *             0.0        0.0        8.0
+
+[INFLOWS]
+;;Node           Constituent      TimeSeries       Type     Mfactor  Sfactor  Baseline
+MH1              FLOW             TS_DWF_INFLOW    FLOW     1.0      1.0      12.0
+MH7              FLOW             ""               FLOW     1.0      1.0      18.0
+MH1              TSS              ""               CONCEN   1.0      1.0      180.0
+MH1              BOD              ""               CONCEN   1.0      1.0      210.0
+MH7              TSS              ""               CONCEN   1.0      1.0      140.0
+MH7              BOD              ""               CONCEN   1.0      1.0      165.0
+
+[CURVES]
+;;Name           Type       X-Value    Y-Value
+C_LIFT1          PUMP2      0.0        0.0
+C_LIFT1                     0.5        22.0
+C_LIFT1                     1.2        40.0
+C_LIFT1                     2.2        55.0
+
+[TIMESERIES]
+;;Name           Time       Value
+; 10-year design storm intensity (mm/hr)
+TS_STORM_10YR    0:00       4.0
+TS_STORM_10YR    0:15       8.0
+TS_STORM_10YR    0:30       14.0
+TS_STORM_10YR    0:45       24.0
+TS_STORM_10YR    1:00       42.0
+TS_STORM_10YR    1:15       72.0
+TS_STORM_10YR    1:30       115.0
+TS_STORM_10YR    1:45       95.0
+TS_STORM_10YR    2:00       58.0
+TS_STORM_10YR    2:15       34.0
+TS_STORM_10YR    2:30       20.0
+TS_STORM_10YR    2:45       12.0
+TS_STORM_10YR    3:00       6.0
+TS_STORM_10YR    3:30       0.0
+; Dry-weather sanitary inflow hydrograph (LPS)
+TS_DWF_INFLOW    0:00       6.0
+TS_DWF_INFLOW    1:00       9.5
+TS_DWF_INFLOW    2:00       14.0
+TS_DWF_INFLOW    3:00       11.0
+TS_DWF_INFLOW    4:00       8.5
+TS_DWF_INFLOW    6:00       6.5
+
+[REPORT]
+INPUT      NO
+CONTROLS   NO
+SUBCATCHMENTS ALL
+NODES      ALL
+LINKS      ALL
+
+[COORDINATES]
+;;Node           X-Coord            Y-Coord
+MH1              487320.0           4419080.0
+MH2              487450.0           4419010.0
+MH3              487580.0           4418940.0
+MH4              487700.0           4418860.0
+ST_BASIN         487660.0           4418740.0
+MH5              487820.0           4418780.0
+MH6              487940.0           4418690.0
+MH7              487860.0           4418560.0
+MH8              488040.0           4418600.0
+OUT1             488140.0           4418520.0
+OUT_OVF          487560.0           4418660.0
+
+[VERTICES]
+;;Link           X-Coord            Y-Coord
+C2               487520.0           4418990.0
+C5               487765.0           4418835.0
+C7               488000.0           4418660.0
+
+[Polygons]
+;;Subcatchment   X-Coord            Y-Coord
+SC1              487230.0           4419150.0
+SC1              487390.0           4419170.0
+SC1              487410.0           4419040.0
+SC1              487250.0           4419020.0
+SC2              487395.0           4419140.0
+SC2              487545.0           4419110.0
+SC2              487520.0           4418980.0
+SC2              487400.0           4419000.0
+SC3              487530.0           4419070.0
+SC3              487690.0           4419040.0
+SC3              487670.0           4418900.0
+SC3              487520.0           4418930.0
+SC4              487650.0           4418960.0
+SC4              487820.0           4418940.0
+SC4              487810.0           4418810.0
+SC4              487645.0           4418830.0
+SC5              487790.0           4418880.0
+SC5              487940.0           4418850.0
+SC5              487925.0           4418720.0
+SC5              487780.0           4418750.0
+
+[2D_VERTICES]
+;;X                 Y                   Z       TAG
+487520.0            4418980.0           908.2   V0
+487620.0            4418960.0           907.8   V1
+487720.0            4418920.0           905.6   V2
+487840.0            4418860.0           903.4   V3
+487960.0            4418790.0           901.0   V4
+487520.0            4418880.0           907.6   V5
+487620.0            4418860.0           906.0   V6
+487700.0            4418860.0           904.7   MH4_RIM
+487820.0            4418780.0           902.0   MH5_RIM
+487940.0            4418690.0           899.6   MH6_RIM
+487520.0            4418760.0           905.5   V10
+487660.0            4418740.0           903.0   BASIN_RIM
+487760.0            4418700.0           901.6   V12
+487860.0            4418640.0           899.5   V13
+487980.0            4418590.0           898.0   V14
+
+[2D_TRIANGLES]
+;;V1    V2    V3    MANNINGS_N  TAG
+0       1     5     0.025       T0
+1       6     5     0.025       T1
+1       2     6     0.025       T2
+2       7     6     0.022       T3
+2       3     7     0.022       T4
+3       8     7     0.022       T5
+3       4     8     0.022       T6
+4       9     8     0.022       T7
+5       6     10    0.030       T8
+6       11    10    0.030       T9
+6       7     11    0.025       T10
+7       12    11    0.025       T11
+7       8     12    0.022       T12
+8       13    12    0.022       T13
+8       9     13    0.022       T14
+9       14    13    0.025       T15
+
+[2D_VERTEX_NODE_MAP]
+;;VERTEX    SWMM_NODE   CD      AREA
+1           MH3         0.65    2.0
+7           MH4         0.65    2.5
+8           MH5         0.65    2.5
+9           MH6         0.65    2.0
+11          ST_BASIN    0.65    4.0

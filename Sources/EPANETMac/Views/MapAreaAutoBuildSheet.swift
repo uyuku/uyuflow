@@ -37,6 +37,7 @@ private final class DraftVertexCircleOverlay: MKCircle {}
 private struct InteractiveAreaMapView: NSViewRepresentable {
     @Binding var drawTool: AreaDrawTool
     @Binding var mapType: MKMapType
+    var useOpenStreetMap: Bool
     @Binding var selectionArea: MapSelectionArea?
     @Binding var draftPolygonPoints: [GeoCoordinate]
     @Binding var searchTargetRegion: MKCoordinateRegion?
@@ -87,7 +88,7 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
         container.onRedo = { context.coordinator.parent.onRedo() }
         container.onBackspace = { context.coordinator.parent.onBackspace() }
 
-        if container.mapView.mapType != mapType {
+        if !useOpenStreetMap && container.mapView.mapType != mapType {
             container.mapView.mapType = mapType
         }
 
@@ -98,15 +99,30 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
             }
         }
 
+        context.coordinator.syncBasemap(on: container.mapView, useOSM: useOpenStreetMap)
         context.coordinator.syncOverlays(on: container.mapView)
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: InteractiveAreaMapView
+        private var osmOverlay: OSMTileOverlay?
         private var selectionOverlays: [MKOverlay] = []
         private var previewOverlays: [MKOverlay] = []
         private var lastSelectionSig: String = ""
         private var lastPreviewSig: String = ""
+
+        func syncBasemap(on mapView: MKMapView, useOSM: Bool) {
+            if useOSM {
+                if osmOverlay == nil {
+                    let overlay = OSMTileOverlay()
+                    osmOverlay = overlay
+                    mapView.addOverlay(overlay, level: .aboveLabels)
+                }
+            } else if let existing = osmOverlay {
+                mapView.removeOverlay(existing)
+                osmOverlay = nil
+            }
+        }
 
         init(_ parent: InteractiveAreaMapView) {
             self.parent = parent
@@ -228,6 +244,9 @@ private struct InteractiveAreaMapView: NSViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let tile = overlay as? MKTileOverlay {
+                return MKTileOverlayRenderer(tileOverlay: tile)
+            }
             if let poly = overlay as? SelectionAreaPolygonOverlay {
                 let r = MKPolygonRenderer(polygon: poly)
                 r.fillColor = NSColor.systemBlue.withAlphaComponent(0.16)
@@ -477,7 +496,7 @@ struct MapAreaAutoBuildSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var drawTool: AreaDrawTool = .rectangle
-    @State private var mapStyleIndex: Int = 1 // 0=Standard, 1=Hybrid, 2=Satellite
+    @State private var mapStyleIndex: Int = 1 // 0=Standard, 1=Hybrid, 2=Satellite, 3=OSM
     @State private var searchQuery: String = ""
     @State private var searchTargetRegion: MKCoordinateRegion? = nil
     @State private var isSearchingPlace: Bool = false
@@ -536,7 +555,7 @@ struct MapAreaAutoBuildSheet: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Auto-Build Network from Map Area")
                         .font(.headline)
-                    Text("Select an area on Apple Maps to extract OpenStreetMap roads, buildings & terrain elevations")
+                    Text("Select an area on Apple Maps or OpenStreetMap to extract roads, buildings & terrain elevations")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -568,6 +587,7 @@ struct MapAreaAutoBuildSheet: View {
                         InteractiveAreaMapView(
                             drawTool: $drawTool,
                             mapType: currentMKMapType,
+                            useOpenStreetMap: mapStyleIndex == 3,
                             selectionArea: $selectionArea,
                             draftPolygonPoints: $draftPolygonPoints,
                             searchTargetRegion: $searchTargetRegion,
@@ -586,10 +606,11 @@ struct MapAreaAutoBuildSheet: View {
                                     Text("Standard").tag(0)
                                     Text("Hybrid").tag(1)
                                     Text("Satellite").tag(2)
+                                    Text("OSM").tag(3)
                                 }
                                 .pickerStyle(.segmented)
                                 .labelsHidden()
-                                .frame(width: 185)
+                                .frame(width: 235)
                                 .controlSize(.small)
                                 .padding(5)
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
@@ -618,6 +639,14 @@ struct MapAreaAutoBuildSheet: View {
                                 .padding(.vertical, 6)
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
                                 Spacer()
+                                if mapStyleIndex == 3 {
+                                    Text("© OpenStreetMap contributors")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                                }
                             }
                         }
                         .padding(10)
@@ -1044,7 +1073,7 @@ struct MapAreaAutoBuildSheet: View {
                         self.state.regionSelectedLinks.removeAll()
                         self.state.currentFileURL = nil
                         self.state.isDirty = true
-                        self.state.mapUnderlayMode = .hybrid
+                        self.state.mapUnderlayMode = self.mapStyleIndex == 3 ? .openStreetMap : .hybrid
                         self.state.requestFullExtent()
                         self.state.lastRunMessage = summaryMsg
                         self.isBuilding = false
@@ -1075,7 +1104,7 @@ struct MapAreaAutoBuildSheet: View {
                         self.state.regionSelectedLinks.removeAll()
                         self.state.currentFileURL = nil
                         self.state.isDirty = true
-                        self.state.mapUnderlayMode = .hybrid
+                        self.state.mapUnderlayMode = self.mapStyleIndex == 3 ? .openStreetMap : .hybrid
                         self.state.requestFullExtent()
                         self.state.lastRunMessage = summaryMsg
                         self.isBuilding = false

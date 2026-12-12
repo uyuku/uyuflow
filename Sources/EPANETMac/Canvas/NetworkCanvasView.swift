@@ -27,7 +27,7 @@ struct NetworkCanvasView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                if state.mapUnderlayMode != .none {
+                if state.mapUnderlayMode.usesAppleMapKit {
                     geoMapModeView(size: geo.size)
                 } else {
                     schematicModeView(size: geo.size)
@@ -57,7 +57,7 @@ struct NetworkCanvasView: View {
                 fitGeoMapToNetwork()
             }
             .onChange(of: state.mapZoomRequest.token) { _, _ in
-                guard state.mapUnderlayMode != .none, let reg = latestMapRegion else { return }
+                guard state.mapUnderlayMode.usesAppleMapKit, let reg = latestMapRegion else { return }
                 let f = state.mapZoomRequest.factor
                 mapPosition = .region(MKCoordinateRegion(
                     center: reg.center,
@@ -68,13 +68,13 @@ struct NetworkCanvasView: View {
                 ))
             }
             .onChange(of: state.mapUnderlayMode) { _, mode in
-                if mode != .none { fitGeoMapToNetwork() }
+                if mode.usesAppleMapKit { fitGeoMapToNetwork() }
             }
             .onChange(of: state.projectCRS) { _, _ in
-                if state.mapUnderlayMode != .none { fitGeoMapToNetwork() }
+                if state.mapUnderlayMode.usesAppleMapKit { fitGeoMapToNetwork() }
             }
             .onChange(of: state.model) { _, _ in
-                if state.mapUnderlayMode != .none {
+                if state.mapUnderlayMode.usesAppleMapKit {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                         mapCameraTick &+= 1
                     }
@@ -82,7 +82,7 @@ struct NetworkCanvasView: View {
             }
             .onChange(of: state.centerOnWorldPoint) { _, pt in
                 guard let pt else { return }
-                if state.mapUnderlayMode != .none {
+                if state.mapUnderlayMode.usesAppleMapKit {
                     let geoPt = CoordinateTransform(crs: state.projectCRS).toWGS84(pt)
                     mapPosition = .region(MKCoordinateRegion(
                         center: CLLocationCoordinate2D(latitude: geoPt.latitude, longitude: geoPt.longitude),
@@ -101,10 +101,21 @@ struct NetworkCanvasView: View {
     // MARK: - Mode 1: Schematic CAD Mode (60 FPS CoreGraphics + Scroll Zoom + Full Editing)
 
     private func schematicModeView(size: CGSize) -> some View {
-        ZStack {
-            (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white)
+        let isOSM = state.mapUnderlayMode == .openStreetMap
+        return ZStack {
+            (isOSM
+                ? Color(red: 0.95, green: 0.96, blue: 0.94)
+                : (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white))
 
-            if state.showBackdropImage, let img = state.backdropImage {
+            if isOSM {
+                OSMTileBackdropView(
+                    crs: state.projectCRS,
+                    bounds: state.model.computedBounds,
+                    zoomScale: state.zoomScale,
+                    panOffset: state.panOffset,
+                    viewportSize: size
+                )
+            } else if state.showBackdropImage, let img = state.backdropImage {
                 backdropImageLayer(img: img, size: size)
             }
 
@@ -144,6 +155,51 @@ struct NetworkCanvasView: View {
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX, y: rect.midY)
                     .allowsHitTesting(false)
+            }
+
+            if isOSM {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.caption)
+                            TextField("Jump to city or address...", text: $mapSearchQuery)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11))
+                                .frame(width: 155)
+                                .onSubmit { searchMapLocation() }
+                            if isSearchingLocation {
+                                ProgressView().controlSize(.mini)
+                            }
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+
+                        Divider().frame(height: 14)
+
+                        Image(systemName: "map.fill").foregroundStyle(.green)
+                        Text(state.projectCRS.displayName)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                        Button("CRS...") { showCRSPopover.toggle() }
+                            .controlSize(.mini)
+                            .popover(isPresented: $showCRSPopover) {
+                                QuickCRSPopover(state: state)
+                            }
+                        Button("Fit") { state.requestFullExtent() }
+                            .controlSize(.mini)
+                        Divider().frame(height: 14)
+                        Text("© OpenStreetMap")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.18)))
+                    .padding(.bottom, 12)
+                }
             }
         }
     }
@@ -458,7 +514,7 @@ struct NetworkCanvasView: View {
             case .standard: return .standard
             case .hybrid: return .hybrid
             case .satellite: return .imagery
-            case .none: return .standard
+            case .none, .openStreetMap: return .standard
             }
         }()
         let transform = CoordinateTransform(crs: state.projectCRS)
@@ -730,13 +786,19 @@ struct NetworkCanvasView: View {
                 self.isSearchingLocation = false
                 if let item = response?.mapItems.first {
                     let c = item.placemark.coordinate
-                    self.mapPosition = .region(MKCoordinateRegion(
-                        center: c,
-                        span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
-                    ))
+                    let geo = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
                     // If network is empty and CRS was generic WGS84/local, auto-set matching UTM zone for true-meter CAD
                     if self.state.model.allNodeIDs.isEmpty {
-                        self.state.projectCRS = KMLImporter.suggestedUTM(for: GeoCoordinate(latitude: c.latitude, longitude: c.longitude))
+                        self.state.projectCRS = KMLImporter.suggestedUTM(for: geo)
+                    }
+                    if self.state.mapUnderlayMode == .openStreetMap {
+                        let world = CoordinateTransform(crs: self.state.projectCRS).fromWGS84(geo)
+                        self.state.centerOnWorldPoint = world
+                    } else {
+                        self.mapPosition = .region(MKCoordinateRegion(
+                            center: c,
+                            span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
+                        ))
                     }
                 }
             }
@@ -917,7 +979,7 @@ struct NetworkCanvasView: View {
         let linkRange = state.currentLinkRange()
         let queryMatch = state.queryMatchingIDs()
         let coords = model.nodeCoordinatesMap()
-        let dark = opts.darkCanvasBackground || state.mapUnderlayMode == .satellite || state.mapUnderlayMode == .hybrid
+        let dark = state.mapUnderlayMode == .openStreetMap ? false : (opts.darkCanvasBackground || state.mapUnderlayMode == .satellite || state.mapUnderlayMode == .hybrid)
         let nodeParam = state.nodeMapParameter
         let linkParam = state.linkMapParameter
         let selectedElement = state.selectedElement
@@ -1528,12 +1590,18 @@ struct NetworkCanvasView: View {
             let j = Junction(id: id, x: worldPt.x, y: worldPt.y, elevation: d.nodeElevation, baseDemand: 0)
             state.mutateModel { $0.junctions.append(j) }
             state.selectedElement = ElementSelection(kind: .junction, id: id)
+            if state.mapUnderlayMode == .openStreetMap {
+                state.fetchElevationForNode(kind: .junction, id: id, geo: CoordinateTransform(crs: state.projectCRS).toWGS84(worldPt))
+            }
 
         case .addReservoir:
             let id = state.model.nextID(for: .reservoir)
             let r = Reservoir(id: id, x: worldPt.x, y: worldPt.y, totalHead: state.model.defaults.nodeElevation + 50)
             state.mutateModel { $0.reservoirs.append(r) }
             state.selectedElement = ElementSelection(kind: .reservoir, id: id)
+            if state.mapUnderlayMode == .openStreetMap {
+                state.fetchElevationForNode(kind: .reservoir, id: id, geo: CoordinateTransform(crs: state.projectCRS).toWGS84(worldPt))
+            }
 
         case .addTank:
             let id = state.model.nextID(for: .tank)
@@ -1541,12 +1609,15 @@ struct NetworkCanvasView: View {
             let t = Tank(id: id, x: worldPt.x, y: worldPt.y, elevation: d.nodeElevation, initLevel: d.tankHeight * 0.5, minLevel: 0, maxLevel: d.tankHeight, diameter: d.tankDiameter)
             state.mutateModel { $0.tanks.append(t) }
             state.selectedElement = ElementSelection(kind: .tank, id: id)
+            if state.mapUnderlayMode == .openStreetMap {
+                state.fetchElevationForNode(kind: .tank, id: id, geo: CoordinateTransform(crs: state.projectCRS).toWGS84(worldPt))
+            }
 
         case .addPipe, .addPump, .addValve:
             if let hitNode = hitTestNode(at: location, size: size, geoProjector: nil) {
                 if let startID = state.pendingLinkStartNode {
                     guard startID != hitNode.id else { return }
-                    createLink(from: startID, to: hitNode.id, vertices: state.pendingLinkVertices)
+                    createLink(from: startID, to: hitNode.id, vertices: state.pendingLinkVertices, forceGeodesicLength: state.mapUnderlayMode == .openStreetMap)
                     state.pendingLinkStartNode = nil
                     state.pendingLinkVertices.removeAll()
                 } else {
@@ -1741,8 +1812,20 @@ struct NetworkCanvasView: View {
 
     private func registerSnapshotCapture(size: CGSize) {
         state.captureCanvasPNG = {
+            let isOSM = state.mapUnderlayMode == .openStreetMap
             let snapView = ZStack {
-                (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white)
+                (isOSM
+                    ? Color(red: 0.95, green: 0.96, blue: 0.94)
+                    : (state.mapOptions.darkCanvasBackground ? Color(red: 0.09, green: 0.11, blue: 0.14) : Color.white))
+                if isOSM {
+                    OSMTileBackdropView(
+                        crs: state.projectCRS,
+                        bounds: state.model.computedBounds,
+                        zoomScale: state.zoomScale,
+                        panOffset: state.panOffset,
+                        viewportSize: size
+                    )
+                }
                 networkCanvas(size: size, geoProjector: nil, renderTick: 0)
                 overlaysLayer(size: size)
             }

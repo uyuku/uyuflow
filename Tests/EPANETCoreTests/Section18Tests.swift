@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import EPANETCore
 
 enum Section18Tests {
@@ -553,6 +554,647 @@ enum Section18Tests {
             check(threwE5, "E5: EPANET AIExportPackager throws designLogConsistencyMismatch when logged pipe diameter != final model")
         }
 
-        print("   -> Idempotency, Healing, Part D (1–9), Round-2 (T1–T7), EPANET (E1–E5), AI Export .zip & Map API Settings OK")
+        // 18j. SWMM Subcatchment Geometry, Simulation, DXF Export (UYU_SUBCATCHMENTS) & DXF Import Round-Trip (S1–S6)
+        print("18j. Running SWMM Subcatchment & DXF Round-Trip Self-Tests (S1–S6)...")
+
+        // S1: Subcatchment polygon geometry (Shoelace area, centroid, point-in-polygon, SI/US/WGS84, suggestedWidth)
+        let sq100: [Point2D] = [
+            Point2D(x: 0, y: 0), Point2D(x: 100, y: 0),
+            Point2D(x: 100, y: 100), Point2D(x: 0, y: 100)
+        ]
+        check(abs(SWMMSubcatchment.polygonAreaSquareUnits(sq100) - 10_000.0) < 1e-6, "S1: Shoelace area of 100x100 square is 10,000 m²")
+        check(abs(SWMMSubcatchment.computedArea(polygon: sq100, isSI: true, crs: .utm(zone: 36, northern: true)) - 1.0) < 1e-4, "S1: SI computedArea of 100x100 m is 1.0 ha")
+        let sqAcre: [Point2D] = [
+            Point2D(x: 0, y: 0), Point2D(x: 208.71032557, y: 0),
+            Point2D(x: 208.71032557, y: 208.71032557), Point2D(x: 0, y: 208.71032557)
+        ]
+        check(abs(SWMMSubcatchment.computedArea(polygon: sqAcre, isSI: false, crs: nil) - 1.0) < 1e-3, "S1: US Customary computedArea of 43,560 ft² is 1.0 ac")
+        let wgsSq: [Point2D] = [
+            Point2D(x: 32.850, y: 39.920), Point2D(x: 32.851, y: 39.920),
+            Point2D(x: 32.851, y: 39.921), Point2D(x: 32.850, y: 39.921)
+        ]
+        let wgsHa = SWMMSubcatchment.computedArea(polygon: wgsSq, isSI: true, crs: .wgs84)
+        check(wgsHa > 0.7 && wgsHa < 1.3, "S1: WGS84 ~0.001°x0.001° polygon computes realistic ~0.95 ha (got \(String(format: "%.3f", wgsHa)) ha)")
+        if let c = SWMMSubcatchment.polygonCentroid(sq100) {
+            check(abs(c.x - 50.0) < 1e-6 && abs(c.y - 50.0) < 1e-6, "S1: Centroid of 100x100 square is (50, 50)")
+        } else {
+            check(false, "S1: polygonCentroid returned nil")
+        }
+        check(SWMMSubcatchment.pointInPolygon(Point2D(x: 50, y: 50), polygon: sq100), "S1: Point (50,50) is inside square")
+        check(!SWMMSubcatchment.pointInPolygon(Point2D(x: 150, y: 50), polygon: sq100), "S1: Point (150,50) is outside square")
+        check(abs(SWMMSubcatchment.suggestedWidth(areaInModelUnits: 1.0, isSI: true) - 100.0) < 0.1, "S1: Suggested width for 1.0 ha is 100.0 m")
+
+        // S2: SWMMModel subcatchment CRUD, ensureDefaultRainGage, bounds, orphan outlet reassignment & NetworkReviewer check
+        var scModel = SWMMModel()
+        scModel.options.flowUnits = .lps
+        scModel.options.routingModel = .dynwave
+        scModel.junctions = [
+            SWMMJunction(id: "MH-1", x: 50, y: 50, invertElev: 102.0, maxDepth: 3.0, baseInflow: 0.0),
+            SWMMJunction(id: "MH-2", x: 150, y: 50, invertElev: 100.5, maxDepth: 3.0, baseInflow: 0.0)
+        ]
+        scModel.outfalls = [SWMMOutfall(id: "OF-1", x: 250, y: 50, invertElev: 99.0, outfallType: .free)]
+        scModel.conduits = [
+            SWMMConduit(id: "C-1", fromNode: "MH-1", toNode: "MH-2", length: 100, roughness: 0.013, geom1: 0.4),
+            SWMMConduit(id: "C-2", fromNode: "MH-2", toNode: "OF-1", length: 100, roughness: 0.013, geom1: 0.4)
+        ]
+        let rgID = scModel.ensureDefaultRainGage()
+        check(rgID == "RG-1" && scModel.rainGages.count == 1 && !scModel.timeSeries.isEmpty, "S2: ensureDefaultRainGage creates RG-1 and storm TimeSeries")
+        let scID1 = scModel.nextID(for: .subcatchment)
+        check(scID1 == "SC-1", "S2: nextID(.subcatchment) returns SC-1")
+        scModel.subcatchments.append(SWMMSubcatchment(
+            id: scID1, rainGage: rgID, outlet: "MH-1", area: 1.0, impervPct: 75.0, width: 100.0, slopePct: 2.0, polygon: sq100
+        ))
+        check(scModel.computedBounds.minX <= 0 && scModel.computedBounds.maxY >= 100, "S2: computedBounds expands to include subcatchment polygon")
+
+        var orphanTest = scModel
+        orphanTest.deleteElement(SWMMSelection(kind: .junction, id: "MH-1"))
+        check(orphanTest.subcatchments.first?.outlet == "MH-2", "S2: Deleting outlet manhole MH-1 reassigns subcatchment to nearest node MH-2")
+
+        var brokenSC = scModel
+        brokenSC.subcatchments[0].outlet = "MISSING-NODE"
+        let brokenRev = NetworkReviewer().review(swmmModel: brokenSC)
+        check(brokenRev.issues.contains { $0.title.contains("Subcatchment SC-1 missing valid outlet") && $0.severity == .error },
+              "S2: NetworkReviewer flags subcatchment with missing/invalid outlet")
+
+        // S3: SWMMINPCodec round-trip + real SWMM 5.2.4 stormwater runoff simulation
+        let scINP = codec.serialize(scModel)
+        check(SWMMINPCodec.isSWMMINP(text: scINP) && scINP.contains("[SUBCATCHMENTS]") && scINP.contains("[Polygons]"),
+              "S3: SWMMINPCodec serializes [SUBCATCHMENTS] and [Polygons]")
+        let scReparsed = codec.parse(text: scINP)
+        check(scReparsed.subcatchments.count == 1 && scReparsed.subcatchments[0].polygon.count == 4,
+              "S3: SWMMINPCodec round-trips subcatchment and all 4 polygon vertices")
+        let scSim = SWMMEngine().run(model: scReparsed)
+        check(scSim.succeeded, "S3: SWMM 5.2.4 simulation with subcatchment & rain gage succeeded: \(scSim.errorMessage ?? "")")
+        let peakStormFlow = (0..<max(1, scSim.periodCount)).compactMap { scSim.linkValue(id: "C-2", parameter: .flow, period: $0) }.max() ?? 0
+        check(peakStormFlow > 1.0, "S3: Stormwater runoff from SC-1 produced non-zero conduit flow (peak C-2 flow = \(String(format: "%.2f", peakStormFlow)) L/s)")
+
+        // S4: DXFExporter emits UYU_SUBCATCHMENTS, UYU_SUBCATCHMENT_OUTLETS, UYU_SUBCATCHMENT_LABELS & BOQ
+        let dxfExp = DXFExporter()
+        var dxfOpts = DXFExportOptions()
+        dxfOpts.includeSubcatchments = true
+        let dxfOut = dxfExp.exportSWMM(model: scModel, results: scSim, crs: .utm(zone: 36, northern: true), osmData: nil, options: dxfOpts)
+        check(dxfOut.dxf.contains("UYU_SUBCATCHMENTS"), "S4: SWMM DXF export emits UYU_SUBCATCHMENTS layer")
+        check(dxfOut.dxf.contains("UYU_SUBCATCHMENT_OUTLETS"), "S4: SWMM DXF export emits UYU_SUBCATCHMENT_OUTLETS layer")
+        check(dxfOut.dxf.contains("UYU_SUBCATCHMENT_LABELS"), "S4: SWMM DXF export emits UYU_SUBCATCHMENT_LABELS layer")
+        check(dxfOut.boq.subcatchmentCount == 1 && abs(dxfOut.boq.totalSubcatchmentAreaHa - 1.0) < 1e-3,
+              "S4: DXF BOQ reports 1 subcatchment (1.00 ha)")
+        check(dxfOut.boq.toCSV().contains("UYU_SUBCATCHMENTS"), "S4: DXF BOQ CSV includes UYU_SUBCATCHMENTS row")
+
+        // S5: DXFImporter round-trip (subcatchments + conduits + EPANET pipes)
+        let dxfImp = DXFImporter()
+        do {
+            let preview = try dxfImp.inspect(content: dxfOut.dxf, fileName: "RoundTrip.dxf")
+            check(preview.defaultSubcatchmentLayers.contains("UYU_SUBCATCHMENTS"),
+                  "S5: DXFImporter auto-selects UYU_SUBCATCHMENTS layer")
+            check(preview.layers.first(where: { $0.name == "UYU_SUBCATCHMENTS" })?.closedPolygonCount == 1,
+                  "S5: DXFImporter counts 1 closed polygon on UYU_SUBCATCHMENTS")
+
+            var freshSWMM = SWMMModel()
+            freshSWMM.options.flowUnits = .lps
+            freshSWMM.junctions = scModel.junctions
+            freshSWMM.outfalls = scModel.outfalls
+            let impSCRes = dxfImp.importSubcatchments(
+                from: preview.document,
+                into: &freshSWMM,
+                options: DXFSubcatchmentImportOptions(selectedLayers: preview.defaultSubcatchmentLayers),
+                crs: .utm(zone: 36, northern: true)
+            )
+            check(impSCRes.subcatchmentsAdded == 1 && impSCRes.rainGageCreated,
+                  "S5: DXFImporter imported 1 subcatchment and auto-created default rain gage")
+            check(freshSWMM.subcatchments.first?.id == "SC-1",
+                  "S5: DXFImporter matched subcatchment ID 'SC-1' from UYU_SUBCATCHMENT_LABELS")
+            check(freshSWMM.subcatchments.first?.outlet == "MH-1",
+                  "S5: DXFImporter auto-assigned nearest outlet node MH-1")
+            check(abs((freshSWMM.subcatchments.first?.area ?? 0) - 1.0) < 0.01,
+                  "S5: DXFImporter recomputed 1.0 ha area from polygon")
+
+            var pipeSWMM = SWMMModel()
+            let impCondRes = dxfImp.importSWMMConduits(
+                from: preview.document,
+                into: &pipeSWMM,
+                options: DXFPipeImportOptions(selectedLayers: preview.defaultPipeLayers, snapTolerance: 1.0)
+            )
+            check(impCondRes.linksAdded == 2 && impCondRes.nodesAdded == 3,
+                  "S5: DXFImporter imported 2 conduits and snapped shared endpoints to 3 manholes (got \(impCondRes.linksAdded) conduits, \(impCondRes.nodesAdded) nodes)")
+
+            var epDXFModel = NetworkModel()
+            let impEPRes = dxfImp.importEPANETPipes(
+                from: preview.document,
+                into: &epDXFModel,
+                options: DXFPipeImportOptions(selectedLayers: preview.defaultPipeLayers, snapTolerance: 1.0, defaultDiameterMM: 150, defaultRoughness: 130)
+            )
+            check(impEPRes.linksAdded == 2 && impEPRes.nodesAdded == 3,
+                  "S5: DXFImporter imported 2 EPANET pipes & 3 junctions with endpoint snapping")
+        } catch {
+            check(false, "S5: DXFImporter round-trip threw error: \(error)")
+        }
+
+        // S6: DXFImporter edge cases (binary DXF rejection, classic POLYLINE/VERTEX/SEQEND, self-closing LWPOLYLINE)
+        var binaryRejected = false
+        do {
+            _ = try dxfImp.inspect(content: "AutoCAD Binary DXF\r\n\u{1A}\0", fileName: "bin.dxf")
+        } catch DXFImportError.binaryDXFNotSupported {
+            binaryRejected = true
+        } catch {}
+        check(binaryRejected, "S6: DXFImporter rejects binary DXF with binaryDXFNotSupported")
+
+        let classicDXF = """
+        0
+        SECTION
+        2
+        ENTITIES
+        0
+        POLYLINE
+        8
+        ZONES
+        70
+        1
+        0
+        VERTEX
+        10
+        0.0
+        20
+        0.0
+        0
+        VERTEX
+        10
+        50.0
+        20
+        0.0
+        0
+        VERTEX
+        10
+        50.0
+        20
+        50.0
+        0
+        VERTEX
+        10
+        0.0
+        20
+        50.0
+        0
+        SEQEND
+        0
+        LWPOLYLINE
+        8
+        ZONES
+        70
+        0
+        10
+        100.0
+        20
+        0.0
+        10
+        150.0
+        20
+        0.0
+        10
+        150.0
+        20
+        50.0
+        10
+        100.0
+        20
+        0.0
+        0
+        ENDSEC
+        0
+        EOF
+        """
+        do {
+            let classicPrev = try dxfImp.inspect(content: classicDXF, fileName: "classic.dxf")
+            check(classicPrev.layers.first(where: { $0.name == "ZONES" })?.closedPolygonCount == 2,
+                  "S6: DXFImporter parses both classic POLYLINE/VERTEX/SEQEND and self-closing LWPOLYLINE as closed polygons")
+            check(classicPrev.document.polylines.allSatisfy { $0.isClosed && $0.points.count >= 3 && $0.points.first != $0.points.last },
+                  "S6: DXFImporter strips duplicate closing vertex on self-closing polygons")
+        } catch {
+            check(false, "S6: Classic DXF parse threw error: \(error)")
+        }
+
+        // 18k. SWMM Multi-Track Profile (EGL, Lateral Inflow, Binary Pollutants) & EPANET Isolated-Sector Classifier (P1–P4)
+        print("18k. Running SWMM Multi-Track Profile & EPANET Isolated-Sector Classifier Self-Tests (P1–P4)...")
+
+        // P1–P3: SWMM 5.2.4 simulation with [POLLUTANTS] (TSS) + [INFLOWS] -> lateral inflow, binary .out pollutants, EGL & segments
+        let pollINP = """
+        [TITLE]
+        SWMM Multi-Track Profile & Pollutant Test
+
+        [OPTIONS]
+        FLOW_UNITS           LPS
+        INFILTRATION         HORTON
+        FLOW_ROUTING         DYNWAVE
+        START_DATE           01/01/2026
+        START_TIME           00:00:00
+        REPORT_START_DATE    01/01/2026
+        REPORT_START_TIME    00:00:00
+        END_DATE             01/01/2026
+        END_TIME             02:00:00
+        REPORT_STEP          00:15:00
+        ROUTING_STEP         0:00:10
+
+        [JUNCTIONS]
+        ;;Name           Elevation  MaxDepth   InitDepth  SurDepth   Aponded
+        J1               102.0      3.0        0          0          0
+        J2               101.0      3.0        0          0          0
+
+        [OUTFALLS]
+        ;;Name           Elevation  Type       Stage Data       Gated
+        OF1              100.0      FREE
+
+        [CONDUITS]
+        ;;Name           From Node        To Node          Length     Roughness  InOffset   OutOffset
+        C1               J1               J2               100        0.013      0          0
+        C2               J2               OF1              100        0.013      0          0
+
+        [XSECTIONS]
+        ;;Link           Shape        Geom1            Geom2      Geom3      Geom4      Barrels
+        C1               CIRCULAR     0.40             0          0          0          1
+        C2               CIRCULAR     0.40             0          0          0          1
+
+        [POLLUTANTS]
+        ;;Name           Units  Crain      Cgw        Crdii      Kdecay     SnowOnly   Co-Pollutant
+        TSS              MG/L   0          0          0          0          NO         *
+
+        [INFLOWS]
+        ;;Node           Constituent      Time Series      Type     Mfactor  Sfactor  Baseline
+        J1               FLOW             ""               FLOW     1.0      1.0      25.0
+        J1               TSS              ""               CONCEN   1.0      1.0      120.0
+        J2               FLOW             ""               FLOW     1.0      1.0      15.0
+        J2               TSS              ""               CONCEN   1.0      1.0      80.0
+
+        [REPORT]
+        NODES ALL
+        LINKS ALL
+        """
+        let pollModel = SWMMINPCodec().parse(text: pollINP)
+        let pollSim = SWMMEngine().run(model: pollModel)
+        check(pollSim.succeeded, "P1: SWMM 5.2.4 water-quality simulation with [POLLUTANTS] succeeded: \(pollSim.errorMessage ?? "")")
+        let lastPer = max(0, pollSim.periodCount - 1)
+        let latJ1 = pollSim.nodeValue(id: "J1", parameter: .lateralInflow, period: lastPer) ?? 0
+        check(latJ1 > 20.0, "P1: swmm_NODE_LATFLOW captures lateral inflow at J1 (got \(String(format: "%.2f", latJ1)) L/s)")
+        check(pollSim.pollutantNames == ["TSS"] && pollSim.pollutantUnits == ["mg/L"],
+              "P2: Binary .out reader extracted pollutant TSS (mg/L) (got \(pollSim.pollutantNames) / \(pollSim.pollutantUnits))")
+        let tssJ1 = pollSim.nodePollutantValue(id: "J1", pollutantIndex: 0, period: lastPer) ?? 0
+        let tssC1 = pollSim.linkPollutantValue(id: "C1", pollutantIndex: 0, period: lastPer) ?? 0
+        check(tssJ1 > 50.0 && tssC1 > 50.0,
+              "P2: Binary .out reader extracted non-zero TSS at J1 (\(String(format: "%.1f", tssJ1)) mg/L) and C1 (\(String(format: "%.1f", tssC1)) mg/L)")
+
+        if let prof = NetworkTracer().shortestPathProfile(swmmModel: pollModel, results: pollSim, period: lastPer, from: "J1", to: "OF1") {
+            check(prof.points.count == 3 && prof.segments.count == 2, "P3: HGLProfilePath returned 3 nodes and 2 conduit segments")
+            let ptJ1 = prof.points[0]
+            check(ptJ1.hgl != nil && ptJ1.egl != nil && (ptJ1.egl! >= ptJ1.hgl!),
+                  "P3: HGLProfilePoint computes EGL >= HGL (HGL=\(String(format: "%.3f", ptJ1.hgl ?? 0)), EGL=\(String(format: "%.3f", ptJ1.egl ?? 0)))")
+            check((ptJ1.lateralInflow ?? 0) > 20.0 && (ptJ1.pollutantValues["TSS"] ?? 0) > 50.0,
+                  "P3: HGLProfilePoint carries synchronized lateralInflow and pollutantValues[TSS]")
+            check((prof.segments[0].flow ?? 0) > 20.0 && (prof.segments[0].velocity ?? 0) > 0.1,
+                  "P3: HGLProfileLinkSegment carries conduit flow, velocity, and crown/invert geometry")
+        } else {
+            check(false, "P3: shortestPathProfile returned nil for J1 -> OF1")
+        }
+
+        // P4: EPANET sectorized irrigation closed-PRV numerical-zero classification vs genuine negative pressure
+        var irrModel = NetworkModel()
+        irrModel.hydraulics.flowUnits = .cmh
+        irrModel.hydraulics.headlossFormula = .dw
+        irrModel.reservoirs = [Reservoir(id: "R1", x: 0, y: 0, totalHead: 100.0)]
+        irrModel.junctions = [
+            Junction(id: "HDR", x: 50, y: 0, elevation: 40.0, baseDemand: 0.0),
+            Junction(id: "S1_IN", x: 100, y: 20, elevation: 40.0, baseDemand: 0.0),
+            Junction(id: "S1_SP", x: 150, y: 20, elevation: 40.0, baseDemand: 0.0, emitterCoeff: 0.5),
+            Junction(id: "S2_IN", x: 100, y: -20, elevation: 40.0, baseDemand: 0.0),
+            Junction(id: "S2_SP", x: 150, y: -20, elevation: 40.02, baseDemand: 0.0, emitterCoeff: 0.5)
+        ]
+        irrModel.pipes = [
+            Pipe(id: "P_MAIN", startNode: "R1", endNode: "HDR", length: 50, diameter: 100, roughness: 0.01),
+            Pipe(id: "P_S1", startNode: "S1_IN", endNode: "S1_SP", length: 50, diameter: 63, roughness: 0.01),
+            Pipe(id: "P_S2", startNode: "S2_IN", endNode: "S2_SP", length: 50, diameter: 63, roughness: 0.01)
+        ]
+        irrModel.valves = [
+            Valve(id: "V_SEC1", startNode: "HDR", endNode: "S1_IN", diameter: 63, valveType: .prv, setting: "45", fixedStatus: .none),
+            Valve(id: "V_SEC2", startNode: "HDR", endNode: "S2_IN", diameter: 63, valveType: .prv, setting: "45", fixedStatus: .closed)
+        ]
+        let irrSim = EpanetEngine().run(model: irrModel)
+        check(irrSim.succeeded, "P4: Sectorized closed-PRV irrigation model simulated cleanly")
+        let s2P = irrSim.nodeValue(id: "S2_SP", parameter: .pressure, period: 0, model: irrModel) ?? 0
+        let irrComp = NetworkReviewer().reviewEPANETCompliance(model: irrModel, results: irrSim, standard: .ilbank)
+        let irrRev = NetworkReviewer().review(model: irrModel, results: irrSim, standard: .ilbank)
+        check(!irrComp.negativePressureNodeIDs.contains("S2_SP"),
+              "P4: Idle closed-PRV node S2_SP (P=\(String(format: "%.5f", s2P)) m) is NOT falsely flagged in negativePressureNodeIDs")
+        check(!irrComp.lowPressureNodeIDs.contains("S2_SP"),
+              "P4: Idle closed-PRV node S2_SP is NOT falsely flagged as low operating pressure while disconnected")
+        if s2P < -1e-4 {
+            check(irrComp.isolatedNumericalZeroNodeIDs.contains("S2_SP"),
+                  "P4: Tiny negative pressure behind CLOSED PRV (\(String(format: "%.5f", s2P)) m) classified into isolatedNumericalZeroNodeIDs")
+            check(irrRev.issues.contains { $0.title.contains("Isolated-sector numerical-zero") && $0.severity == .info },
+                  "P4: NetworkReviewer emits .info guidance for isolated closed-PRV numerical-zero sector")
+        }
+
+        // 18l. Closed-Valve Irrigation Sector Quick-Fix & OGC GeoPackage (.gpkg) Export (G1–G3)
+        print("18l. Running Closed-Valve Sector Quick-Fix & GeoPackage Export Self-Tests (G1–G3)...")
+
+        // G1: One-click Fix Closed-Valve Isolated Sectors (micro-bleed bypass + idempotency)
+        let origS1P = irrSim.nodeValue(id: "S1_SP", parameter: .pressure, period: 0, model: irrModel) ?? 0
+        let bleedFix1 = NetworkReviewer.fixClosedValveIsolatedSectors(model: irrModel, results: irrSim)
+        let irrFixed = bleedFix1.model
+        check(bleedFix1.addedBypassPipeIDs.contains("BLEED-V_SEC2"),
+              "G1: fixClosedValveIsolatedSectors inserted BLEED-V_SEC2 micro-bleed bypass (added: \(bleedFix1.addedBypassPipeIDs))")
+        let irrFixedSim = EpanetEngine().run(model: irrFixed)
+        check(irrFixedSim.succeeded, "G1: Repaired closed-PRV irrigation model simulated cleanly")
+        let fixedStatusLower = irrFixedSim.statusReport.lowercased()
+        check(!fixedStatusLower.contains("disconnected") && !fixedStatusLower.contains("negative pressures"),
+              "G1: Repaired irrigation model eliminated disconnected and negative-pressure warnings")
+        let fixedS1P = irrFixedSim.nodeValue(id: "S1_SP", parameter: .pressure, period: 0, model: irrFixed) ?? 0
+        check(abs(fixedS1P - origS1P) < 0.05,
+              "G1: Active irrigation sector S1_SP pressure unchanged within 0.05 m (orig=\(String(format: "%.3f", origS1P)), fixed=\(String(format: "%.3f", fixedS1P)))")
+        let bleedFix2 = NetworkReviewer.fixClosedValveIsolatedSectors(model: irrFixed, results: irrFixedSim)
+        check(bleedFix2.addedBypassPipeIDs.isEmpty,
+              "G1: Second call to fixClosedValveIsolatedSectors is idempotent (0 new bleed pipes)")
+
+        // Helper to inspect SQLite GeoPackage tables & GPKG WKB headers
+        func queryInt(_ db: OpaquePointer, _ sql: String) -> Int {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW else { return -1 }
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        func firstGeomHasGPHeader(_ db: OpaquePointer, table: String) -> Bool {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "SELECT geom FROM \(table) LIMIT 1;", -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW,
+                  let raw = sqlite3_column_blob(stmt, 0) else { return false }
+            let count = Int(sqlite3_column_bytes(stmt, 0))
+            guard count >= 8 else { return false }
+            let bytes = raw.assumingMemoryBound(to: UInt8.self)
+            return bytes[0] == 0x47 && bytes[1] == 0x50
+        }
+
+        let gpkgExporter = GeoPackageExporter()
+        let tmpDir = FileManager.default.temporaryDirectory
+
+        // G2: EPANET OGC GeoPackage (.gpkg) export verification
+        let epGPKG = tmpDir.appendingPathComponent("uyuflow_test_epanet_\(UUID().uuidString).gpkg")
+        defer { try? FileManager.default.removeItem(at: epGPKG) }
+        do {
+            try gpkgExporter.exportEPANET(model: irrFixed, results: irrFixedSim, crs: .utm(zone: 36, northern: true), period: 0, to: epGPKG)
+            var db: OpaquePointer?
+            check(sqlite3_open_v2(epGPKG.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK && db != nil,
+                  "G2: Exported EPANET .gpkg opened as valid SQLite3 database")
+            if let db {
+                defer { sqlite3_close(db) }
+                check(queryInt(db, "PRAGMA application_id;") == 1196444487,
+                      "G2: EPANET .gpkg has OGC GeoPackage application_id 1196444487 (GPKG)")
+                check(queryInt(db, "SELECT COUNT(*) FROM gpkg_contents WHERE table_name IN ('nodes', 'links');") == 2,
+                      "G2: EPANET .gpkg registers nodes & links layers in gpkg_contents")
+                let expectedEPNodes = irrFixed.junctions.count + irrFixed.reservoirs.count + irrFixed.tanks.count
+                let expectedEPLinks = irrFixed.pipes.count + irrFixed.pumps.count + irrFixed.valves.count
+                check(queryInt(db, "SELECT COUNT(*) FROM nodes;") == expectedEPNodes,
+                      "G2: EPANET .gpkg nodes row count matches model (\(expectedEPNodes))")
+                check(queryInt(db, "SELECT COUNT(*) FROM links;") == expectedEPLinks,
+                      "G2: EPANET .gpkg links row count matches model (\(expectedEPLinks))")
+                check(firstGeomHasGPHeader(db, table: "nodes") && firstGeomHasGPHeader(db, table: "links"),
+                      "G2: EPANET .gpkg geometry blobs carry valid GPKG 'GP' binary headers")
+            }
+        } catch {
+            check(false, "G2: EPANET GeoPackage export threw error: \(error)")
+        }
+
+        // G3: SWMM OGC GeoPackage (.gpkg) export verification (nodes, links, subcatchments)
+        let swGPKG = tmpDir.appendingPathComponent("uyuflow_test_swmm_\(UUID().uuidString).gpkg")
+        defer { try? FileManager.default.removeItem(at: swGPKG) }
+        do {
+            try gpkgExporter.exportSWMM(model: scModel, results: scSim, crs: .utm(zone: 36, northern: true), period: 0, to: swGPKG)
+            var db: OpaquePointer?
+            check(sqlite3_open_v2(swGPKG.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK && db != nil,
+                  "G3: Exported SWMM .gpkg opened as valid SQLite3 database")
+            if let db {
+                defer { sqlite3_close(db) }
+                check(queryInt(db, "PRAGMA application_id;") == 1196444487,
+                      "G3: SWMM .gpkg has OGC GeoPackage application_id 1196444487 (GPKG)")
+                check(queryInt(db, "SELECT COUNT(*) FROM gpkg_contents WHERE table_name IN ('nodes', 'links', 'subcatchments');") == 3,
+                      "G3: SWMM .gpkg registers nodes, links & subcatchments layers in gpkg_contents")
+                check(queryInt(db, "SELECT COUNT(*) FROM nodes;") == 3 && queryInt(db, "SELECT COUNT(*) FROM links;") == 2 && queryInt(db, "SELECT COUNT(*) FROM subcatchments;") == 1,
+                      "G3: SWMM .gpkg row counts match model (3 nodes, 2 links, 1 subcatchment)")
+                check(firstGeomHasGPHeader(db, table: "nodes") && firstGeomHasGPHeader(db, table: "links") && firstGeomHasGPHeader(db, table: "subcatchments"),
+                      "G3: SWMM .gpkg Point, LineString & Polygon geometry blobs carry valid GPKG 'GP' headers")
+            }
+        } catch {
+            check(false, "G3: SWMM GeoPackage export threw error: \(error)")
+        }
+
+        // 18m. OpenSWMM 2D Surface Mesh & OGC GeoPackage (.gpkg) Import Round-Trip (M1–M4)
+        print("18m. Running OpenSWMM 2D Surface Mesh & GeoPackage Import Self-Tests (M1–M4)...")
+
+        // M1: Parse OpenSWMM 2D .inp ([2D_VERTICES], [2D_TRIANGLES], [2D_VERTEX_NODE_MAP], [2D_TRIANGLE_NODE_MAP], [2D_OPTIONS]), round-trip & simulate cleanly
+        let openSWMM2DINP = """
+        [TITLE]
+        OpenSWMM 2D Surface Mesh Round-Trip Test
+
+        [OPTIONS]
+        FLOW_UNITS           LPS
+        INFILTRATION         HORTON
+        FLOW_ROUTING         DYNWAVE
+        START_DATE           01/01/2026
+        START_TIME           00:00:00
+        REPORT_START_DATE    01/01/2026
+        REPORT_START_TIME    00:00:00
+        END_DATE             01/01/2026
+        END_TIME             01:00:00
+        REPORT_STEP          00:15:00
+        ROUTING_STEP         0:00:10
+
+        [JUNCTIONS]
+        J1               100.0      2.0        0          0          50
+        J2               99.0       2.0        0          0          50
+
+        [OUTFALLS]
+        OF1              98.0       FREE
+
+        [CONDUITS]
+        C1               J1               J2               50         0.013      0          0
+        C2               J2               OF1              50         0.013      0          0
+
+        [XSECTIONS]
+        C1               CIRCULAR     0.20             0          0          0          1
+        C2               CIRCULAR     0.20             0          0          0          1
+
+        [INFLOWS]
+        J1               FLOW             ""               FLOW     1.0      1.0      80.0
+
+        [COORDINATES]
+        J1               10         10
+        J2               60         10
+        OF1              110        10
+
+        [2D_OPTIONS]
+        TIME_STEP            1.0
+        MIN_DEPTH            0.001
+
+        [2D_VERTICES]
+        0   0   102.5
+        60  0   101.5
+        120 0   100.5
+        0   30  102.5
+        60  30  101.5
+        120 30  100.5
+
+        [2D_TRIANGLES]
+        0 1 4 0.025 street
+        0 4 3 0.025 street
+        1 2 5 0.025 outlet
+        1 5 4 0.025 outlet
+
+        [2D_VERTEX_NODE_MAP]
+        0 J1 0.65 2.0
+        1 J2 0.65 2.0
+
+        [2D_TRIANGLE_NODE_MAP]
+        street J1 0.60 1.5
+        """
+        let mesh2DModel = codec.parse(text: openSWMM2DINP)
+        check(mesh2DModel.surfaceMesh.vertices.count == 6, "M1: Parsed 6 [2D_VERTICES] from OpenSWMM 2D .inp")
+        check(mesh2DModel.surfaceMesh.triangles.count == 4, "M1: Parsed 4 [2D_TRIANGLES] from OpenSWMM 2D .inp")
+        check(mesh2DModel.surfaceMesh.couplings.count == 3, "M1: Parsed 3 1D-2D couplings ([2D_VERTEX_NODE_MAP] + [2D_TRIANGLE_NODE_MAP])")
+        let serWith2D = codec.serialize(mesh2DModel, include2DSections: true)
+        check(serWith2D.contains("[2D_VERTICES]") && serWith2D.contains("[2D_TRIANGLES]") && serWith2D.contains("[2D_VERTEX_NODE_MAP]"),
+              "M1: SWMMINPCodec serializes [2D_*] sections when include2DSections=true")
+        let serWithout2D = codec.serialize(mesh2DModel, include2DSections: false)
+        check(!serWithout2D.contains("[2D_VERTICES]") && !serWithout2D.contains("[2D_TRIANGLES]") && !serWithout2D.contains("[2D_OPTIONS]"),
+              "M1: SWMMINPCodec strips all [2D_*] sections when include2DSections=false")
+        let reparsed2D = codec.parse(text: serWith2D)
+        check(reparsed2D.surfaceMesh.vertices.count == 6 && reparsed2D.surfaceMesh.triangles.count == 4 && reparsed2D.surfaceMesh.couplings.count == 3,
+              "M1: OpenSWMM 2D mesh survives full serialize -> parse round-trip")
+        let sim2D = SWMMEngine().run(model: mesh2DModel)
+        check(sim2D.succeeded, "M1: Bundled SWMM 5.2.4 simulates OpenSWMM 2D .inp cleanly without unknown-section errors: \(sim2D.errorMessage ?? "")")
+
+        // M2: Auto-generate overland mesh + evaluatePreview on flooding SWMM model
+        let autoMesh = SWMMSurfaceMesh.generateOverlandMesh(for: mesh2DModel, cols: 8, rows: 4)
+        check(autoMesh.vertices.count == 45 && autoMesh.triangles.count == 64 && autoMesh.couplings.count == 3,
+              "M2: generateOverlandMesh created 45 vertices, 64 triangles, and 3 1D node couplings")
+        let peakPeriod2D = max(0, sim2D.periodCount - 1)
+        let preview2D = autoMesh.evaluatePreview(model: mesh2DModel, results: sim2D, period: peakPeriod2D)
+        check(preview2D.wetCount > 0 && preview2D.maxDepth > 0 && preview2D.maxSpeed > 0,
+              "M2: evaluatePreview computed overland flood plume (wet=\(preview2D.wetCount), maxDepth=\(String(format: "%.3f", preview2D.maxDepth))m, maxSpeed=\(String(format: "%.3f", preview2D.maxSpeed))m/s)")
+        let sampledWSE = preview2D.sampleWaterSurface(at: Point2D(x: 10, y: 10))
+        check(sampledWSE != nil && sampledWSE!.wse.isFinite && sampledWSE!.depth > 0,
+              "M2: sampleWaterSurface(at:) returns finite 2D WSE at flooded manhole J1")
+
+        // M3: EPANET GeoPackage (.gpkg) export -> GeoPackageImporter round-trip
+        let gpkgImporter = GeoPackageImporter()
+        do {
+            let epImported = try gpkgImporter.importGeoPackage(from: epGPKG, targetCRS: .utm(zone: 36, northern: true))
+            if case .epanet(let m) = epImported.network {
+                let expectedN = irrFixed.junctions.count + irrFixed.reservoirs.count + irrFixed.tanks.count
+                let expectedL = irrFixed.pipes.count + irrFixed.pumps.count + irrFixed.valves.count
+                check(epImported.nodeCount == expectedN && epImported.linkCount == expectedL,
+                      "M3: EPANET .gpkg round-trip restored \(epImported.nodeCount)/\(expectedN) nodes and \(epImported.linkCount)/\(expectedL) links")
+                check(m.reservoirs.count == irrFixed.reservoirs.count && m.valves.count == irrFixed.valves.count,
+                      "M3: EPANET .gpkg round-trip preserved reservoirs and valves")
+            } else {
+                check(false, "M3: EPANET .gpkg was misclassified as SWMM")
+            }
+        } catch {
+            check(false, "M3: EPANET GeoPackage import threw error: \(error)")
+        }
+
+        // M4: SWMM GeoPackage (.gpkg) export (with subcatchment polygon) -> GeoPackageImporter round-trip
+        do {
+            let swImported = try gpkgImporter.importGeoPackage(from: swGPKG, targetCRS: .utm(zone: 36, northern: true))
+            if case .swmm(let m) = swImported.network {
+                check(swImported.nodeCount == 3 && swImported.linkCount == 2 && swImported.subcatchmentCount == 1,
+                      "M4: SWMM .gpkg round-trip restored 3 nodes, 2 links, and 1 subcatchment")
+                check((m.subcatchments.first?.polygon.count ?? 0) >= 4 && m.outfalls.count == 1,
+                      "M4: SWMM .gpkg round-trip preserved subcatchment polygon vertices and outfall")
+            } else {
+                check(false, "M4: SWMM .gpkg was misclassified as EPANET")
+            }
+        } catch {
+            check(false, "M4: SWMM GeoPackage import threw error: \(error)")
+        }
+
+        // 18n. Full-Feature Showcase Sample INP Verification (EPANET + SWMM)
+        print("18n. Verifying Full-Feature EPANET & SWMM Showcase Samples...")
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let samplesDir = repoRoot.appendingPathComponent("Resources/Samples")
+
+        // N1: EPANET Full-Feature Showcase (.inp)
+        let epShowcaseURL = samplesDir.appendingPathComponent("uyuflow_EPANET_Showcase.inp")
+        check(FileManager.default.fileExists(atPath: epShowcaseURL.path), "N1: uyuflow_EPANET_Showcase.inp exists in Resources/Samples")
+        check(!SWMMINPCodec.isSWMMINP(url: epShowcaseURL), "N1: uyuflow_EPANET_Showcase.inp is classified as EPANET (not SWMM)")
+        do {
+            let epShow = try INPParser().parse(url: epShowcaseURL)
+            check(CoordinateTransform.guessCRS(for: epShow) == .utm(zone: 36, northern: true),
+                  "N1: EPANET showcase auto-resolves to UTM Zone 36N (Ankara)")
+            check(epShow.junctions.count == 12 && epShow.reservoirs.count == 1 && epShow.tanks.count == 1,
+                  "N1: EPANET showcase has 12 junctions, 1 reservoir, 1 tank")
+            check(epShow.pipes.count == 13 && epShow.pumps.count == 1 && epShow.valves.count == 3,
+                  "N1: EPANET showcase has 13 pipes, 1 booster pump, and 3 valves (PRV/FCV/TCV)")
+            check(epShow.patterns.count == 3 && epShow.curves.count == 3 && !epShow.simpleControls.isEmpty && !epShow.rules.isEmpty,
+                  "N1: EPANET showcase includes 3 patterns, 3 curves, simple controls & rule-based controls")
+            check(epShow.junctions.contains { ($0.emitterCoeff ?? 0) > 0 } && epShow.pipes.contains { !$0.vertices.isEmpty } && !epShow.labels.isEmpty,
+                  "N1: EPANET showcase includes emitter, curved pipe vertices, and map labels")
+            let epShowSim = EpanetEngine().run(model: epShow)
+            check(epShowSim.succeeded, "N1: EPANET showcase 24-hr EPS + PDA + Chlorine simulation succeeded: \(epShowSim.errorMessage ?? "")")
+            check(epShowSim.warnings.isEmpty, "N1: EPANET showcase converged with 0 warnings (got \(epShowSim.warnings.count): \(epShowSim.warnings.prefix(2).joined(separator: "; ")))")
+            check(epShowSim.periodCount >= 24, "N1: EPANET showcase produced >= 24 EPS periods (got \(epShowSim.periodCount))")
+            let j9Qual = epShowSim.nodeValue(id: "J9", parameter: .quality, period: max(0, epShowSim.periodCount - 1), model: epShow) ?? 0
+            check(j9Qual > 0.05 && j9Qual < 1.25, "N1: EPANET showcase tracks chlorine residual at J9 (\(String(format: "%.3f", j9Qual)) mg/L)")
+            check(!epShowSim.energySummaries.isEmpty, "N1: EPANET showcase computes pump energy report (\(epShowSim.energySummaries.count) pump(s))")
+        } catch {
+            check(false, "N1: EPANET showcase parse failed: \(error)")
+        }
+
+        // N2: SWMM Full-Feature Showcase (.inp)
+        let swShowcaseURL = samplesDir.appendingPathComponent("uyuflow_SWMM_Showcase.inp")
+        check(FileManager.default.fileExists(atPath: swShowcaseURL.path), "N2: uyuflow_SWMM_Showcase.inp exists in Resources/Samples")
+        check(SWMMINPCodec.isSWMMINP(url: swShowcaseURL), "N2: uyuflow_SWMM_Showcase.inp is classified as SWMM")
+        do {
+            let swShow = try SWMMINPCodec().parse(url: swShowcaseURL)
+            check(CoordinateTransform.guessCRS(for: swShow) == .utm(zone: 36, northern: true),
+                  "N2: SWMM showcase auto-resolves to UTM Zone 36N (Ankara)")
+            check(swShow.junctions.count == 8 && swShow.outfalls.count == 2 && swShow.storages.count == 1,
+                  "N2: SWMM showcase has 8 manholes, 2 outfalls, and 1 detention storage unit")
+            check(swShow.conduits.count == 8 && swShow.pumps.count == 1 && swShow.orifices.count == 1 && swShow.weirs.count == 1,
+                  "N2: SWMM showcase has 8 conduits, 1 lift pump, 1 side orifice, and 1 overflow weir")
+            let xShapes = Set(swShow.conduits.map(\.shape))
+            check(xShapes.contains(.circular) && xShapes.contains(.rectClosed) && xShapes.contains(.trapezoidal),
+                  "N2: SWMM showcase exercises Circular, Rect-Closed, and Trapezoidal cross-sections")
+            check(swShow.subcatchments.count == 5 && swShow.rainGages.count == 1 && swShow.subcatchments.allSatisfy { $0.polygon.count >= 4 },
+                  "N2: SWMM showcase has 5 closed subcatchment polygons + 1 rain gage")
+            check(swShow.surfaceMesh.vertices.count == 15 && swShow.surfaceMesh.triangles.count == 16 && swShow.surfaceMesh.couplings.count == 5,
+                  "N2: SWMM showcase includes OpenSWMM 2D surface mesh (15 vertices, 16 triangles, 5 1D-2D couplings)")
+            let swShowSim = SWMMEngine().run(model: swShow)
+            check(swShowSim.succeeded, "N2: SWMM showcase DYNWAVE storm + quality simulation succeeded: \(swShowSim.errorMessage ?? "")\n\(swShowSim.statusReport)")
+            check(swShowSim.periodCount >= 20, "N2: SWMM showcase produced >= 20 reporting periods (got \(swShowSim.periodCount))")
+            check(swShowSim.pollutantNames.contains("TSS") && swShowSim.pollutantNames.contains("BOD"),
+                  "N2: SWMM showcase binary .out extracted TSS & BOD pollutants (got \(swShowSim.pollutantNames))")
+            var bestPeriod = 0
+            var bestDepth = 0.0
+            for p in 0..<swShowSim.periodCount {
+                let d = swShowSim.nodeValue(id: "MH4", parameter: .depth, period: p) ?? 0
+                if d > bestDepth { bestDepth = d; bestPeriod = p }
+            }
+            check(bestDepth > 1.5, "N2: SWMM showcase MH4 experiences significant storm surcharge/flooding (peak depth = \(String(format: "%.2f", bestDepth)) m)")
+            let show2DPreview = swShow.surfaceMesh.evaluatePreview(model: swShow, results: swShowSim, period: bestPeriod)
+            check(show2DPreview.wetCount > 0 && show2DPreview.maxDepth > 0,
+                  "N2: SWMM showcase 2D surface mesh evaluates overland flood plume at peak storm (wet=\(show2DPreview.wetCount), maxD=\(String(format: "%.3f", show2DPreview.maxDepth)) m)")
+            if let prof = NetworkTracer().shortestPathProfile(swmmModel: swShow, results: swShowSim, period: bestPeriod, from: "MH1", to: "OUT1") {
+                check(prof.points.count >= 6 && prof.segments.count >= 5,
+                      "N2: SWMM showcase multi-track profile traces MH1 -> OUT1 (\(prof.points.count) nodes, \(prof.segments.count) links)")
+                let hasPoll = prof.points.contains { ($0.pollutantValues["TSS"] ?? 0) > 1.0 && ($0.pollutantValues["BOD"] ?? 0) > 1.0 }
+                check(hasPoll, "N2: SWMM showcase profile carries live TSS & BOD pollutant concentrations")
+            } else {
+                check(false, "N2: SWMM showcase shortestPathProfile MH1 -> OUT1 returned nil")
+            }
+        } catch {
+            check(false, "N2: SWMM showcase parse failed: \(error)")
+        }
+
+        print("   -> Idempotency, Healing, Part D (1–9), Round-2 (T1–T7), EPANET (E1–E5), Subcatchments & DXF (S1–S6), Multi-Track Profile & Sectorized EPANET (P1–P4), Bleed Fix & GeoPackage (G1–G3), 2D Surface Mesh & GPKG Import (M1–M4), Full-Feature Showcases (N1–N2) OK")
     }
 }

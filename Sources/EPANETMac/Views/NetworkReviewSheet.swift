@@ -164,6 +164,20 @@ struct NetworkReviewSheet: View {
 
                             Spacer()
 
+                            if state.engineMode == .epanet,
+                               issue.title.hasPrefix("Isolated-sector numerical-zero pressure")
+                               || issue.detail.contains("System disconnected") {
+                                Button("Fix Isolated Sectors") {
+                                    state.fixClosedValveIsolatedSectors {
+                                        refreshReport()
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.teal)
+                                .controlSize(.small)
+                                .help("Add high-resistance micro-bleed bypass pipes across closed isolating valves to eliminate EPANET disconnected/negative-pressure warnings")
+                            }
+
                             if issue.primaryNodeID != nil || issue.primaryLinkID != nil {
                                 Button("Locate") {
                                     locate(issue)

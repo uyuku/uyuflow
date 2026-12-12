@@ -21,19 +21,27 @@ public struct MapAPIConfiguration: Codable, Equatable, Sendable {
     public var customOverpassAPIKey: String = ""
     public var googleMapsAPIKey: String = ""
     public var elevationMode: ElevationProviderMode = .auto
+    public var osmTileURLTemplate: String = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 
     public init(
         overpassMode: MapDataProviderMode = .freeOSM,
         customOverpassURL: String = "",
         customOverpassAPIKey: String = "",
         googleMapsAPIKey: String = "",
-        elevationMode: ElevationProviderMode = .auto
+        elevationMode: ElevationProviderMode = .auto,
+        osmTileURLTemplate: String = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
     ) {
         self.overpassMode = overpassMode
         self.customOverpassURL = customOverpassURL
         self.customOverpassAPIKey = customOverpassAPIKey
         self.googleMapsAPIKey = googleMapsAPIKey
         self.elevationMode = elevationMode
+        self.osmTileURLTemplate = osmTileURLTemplate
+    }
+
+    public var effectiveOSMTileTemplate: String {
+        let trimmed = osmTileURLTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "https://tile.openstreetmap.org/{z}/{x}/{y}.png" : trimmed
     }
 
     public var hasGoogleKey: Bool {

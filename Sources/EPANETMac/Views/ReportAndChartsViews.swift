@@ -641,7 +641,7 @@ struct GraphDialogSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 960, height: 600)
+        .frame(width: 1040, height: 680)
         .onAppear {
             selectedPeriod = state.currentPeriod
             swmmNodeParam = state.swmmNodeParam
@@ -752,61 +752,84 @@ struct GraphDialogSheet: View {
             )
 
         if let path, !path.points.isEmpty {
-            let lenUnit = state.engineMode == .swmm
-                ? state.swmmModel.options.flowUnits.lengthLabel
-                : state.model.hydraulics.flowUnits.lengthLabel
-            let elevUnit = state.engineMode == .swmm
-                ? state.swmmModel.options.flowUnits.lengthLabel
-                : state.model.hydraulics.flowUnits.headLabel
-
-            let seriesPts: [ChartPoint] = {
-                var arr: [ChartPoint] = []
-                let elevName = state.engineMode == .swmm ? "Invert Elevation" : "Ground Elevation"
-                for pt in path.points {
-                    arr.append(ChartPoint(series: elevName, x: pt.distance, xLabel: pt.nodeID, y: pt.elevation))
-                    if let rim = pt.crownElevation {
-                        arr.append(ChartPoint(series: "Ground / Rim", x: pt.distance, xLabel: pt.nodeID, y: rim))
+            if state.engineMode == .swmm {
+                let pCount = state.swmmResults?.succeeded == true ? (state.swmmResults?.periodCount ?? 0) : 0
+                let timeLabel = (state.swmmResults?.succeeded == true && pCount > 0)
+                    ? (state.swmmResults?.formattedTime(at: min(selectedPeriod, pCount - 1)) ?? "0:00")
+                    : "Unsimulated"
+                let surface2DWSE: [Double?] = {
+                    guard !state.swmmModel.surfaceMesh.isEmpty else { return [] }
+                    let preview = state.swmmModel.surfaceMesh.evaluatePreview(
+                        model: state.swmmModel,
+                        results: state.swmmResults,
+                        period: selectedPeriod
+                    )
+                    return path.points.map { pt in
+                        guard let coord = state.swmmModel.nodeCoordinate(pt.nodeID),
+                              let sample = preview.sampleWaterSurface(at: coord) else { return nil }
+                        return sample.wse
                     }
-                    if let hgl = pt.hgl {
-                        arr.append(ChartPoint(series: "Hydraulic Grade Line (HGL)", x: pt.distance, xLabel: pt.nodeID, y: hgl))
-                    }
-                }
-                return arr
-            }()
+                }()
+                SWMMMultiTrackProfileView(
+                    path: path,
+                    flowUnits: state.swmmModel.options.flowUnits,
+                    periodCount: pCount,
+                    formattedTime: timeLabel,
+                    selectedPeriod: $selectedPeriod,
+                    surface2DWSE: surface2DWSE
+                )
+            } else {
+                let lenUnit = state.model.hydraulics.flowUnits.lengthLabel
+                let elevUnit = state.model.hydraulics.flowUnits.headLabel
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("HGL & Elevation Profile: \(hglStartNode) → \(hglEndNode)")
-                        .font(.headline)
-                    Spacer()
-                    Text(String(format: "%d nodes • %.1f %@", path.nodeIDs.count, path.totalLength, lenUnit))
-                        .font(.system(size: 11.5, design: .monospaced))
+                let seriesPts: [ChartPoint] = {
+                    var arr: [ChartPoint] = []
+                    for pt in path.points {
+                        arr.append(ChartPoint(series: "Ground Elevation", x: pt.distance, xLabel: pt.nodeID, y: pt.elevation))
+                        if let rim = pt.crownElevation {
+                            arr.append(ChartPoint(series: "Ground / Rim", x: pt.distance, xLabel: pt.nodeID, y: rim))
+                        }
+                        if let hgl = pt.hgl {
+                            arr.append(ChartPoint(series: "Hydraulic Grade Line (HGL)", x: pt.distance, xLabel: pt.nodeID, y: hgl))
+                        }
+                    }
+                    return arr
+                }()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("HGL & Elevation Profile: \(hglStartNode) → \(hglEndNode)")
+                            .font(.headline)
+                        Spacer()
+                        Text(String(format: "%d nodes • %.1f %@", path.nodeIDs.count, path.totalLength, lenUnit))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text("Path: \(path.nodeIDs.joined(separator: " → "))")
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
+
+                    Chart(seriesPts) { pt in
+                        LineMark(
+                            x: .value("Distance (\(lenUnit))", pt.x),
+                            y: .value("Elevation / Head (\(elevUnit))", pt.y)
+                        )
+                        .foregroundStyle(by: .value("Series", pt.series))
+                        .lineStyle(StrokeStyle(lineWidth: pt.series.contains("HGL") ? 2.6 : 1.8))
+
+                        PointMark(
+                            x: .value("Distance (\(lenUnit))", pt.x),
+                            y: .value("Elevation / Head (\(elevUnit))", pt.y)
+                        )
+                        .foregroundStyle(by: .value("Series", pt.series))
+                        .symbolSize(24)
+                    }
+                    .chartXAxisLabel("Cumulative Distance (\(lenUnit))")
+                    .chartYAxisLabel("Elevation / Head (\(elevUnit))")
+                    .chartLegend(position: .bottom)
                 }
-
-                Text("Path: \(path.nodeIDs.joined(separator: " → "))")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-
-                Chart(seriesPts) { pt in
-                    LineMark(
-                        x: .value("Distance (\(lenUnit))", pt.x),
-                        y: .value("Elevation / Head (\(elevUnit))", pt.y)
-                    )
-                    .foregroundStyle(by: .value("Series", pt.series))
-                    .lineStyle(StrokeStyle(lineWidth: pt.series.contains("HGL") ? 2.6 : 1.8))
-
-                    PointMark(
-                        x: .value("Distance (\(lenUnit))", pt.x),
-                        y: .value("Elevation / Head (\(elevUnit))", pt.y)
-                    )
-                    .foregroundStyle(by: .value("Series", pt.series))
-                    .symbolSize(24)
-                }
-                .chartXAxisLabel("Cumulative Distance (\(lenUnit))")
-                .chartYAxisLabel("Elevation / Head (\(elevUnit))")
-                .chartLegend(position: .bottom)
             }
         } else {
             ContentUnavailableView(
@@ -1136,11 +1159,20 @@ struct GraphDialogSheet: View {
             let path: HGLProfilePath? = (state.engineMode == .swmm)
                 ? tracer.shortestPathProfile(swmmModel: state.swmmModel, results: state.swmmResults, period: selectedPeriod, from: hglStartNode, to: hglEndNode)
                 : tracer.shortestPathProfile(model: state.model, results: state.results, period: selectedPeriod, from: hglStartNode, to: hglEndNode)
-            lines.append("NodeID,Distance,Elevation,GroundRim,HGL")
+            let pollCols = path?.pollutantNames ?? []
+            let pollHeader = pollCols.isEmpty ? "" : "," + pollCols.joined(separator: ",")
+            lines.append("NodeID,Distance,Elevation,PipeCrown,GroundRim,HGL,EGL,LateralInflow,TotalInflow,Flooding\(pollHeader)")
             for pt in path?.points ?? [] {
+                let pc = pt.pipeCrownElevation.map { String(format: "%.4f", $0) } ?? ""
                 let rim = pt.crownElevation.map { String(format: "%.4f", $0) } ?? ""
                 let hgl = pt.hgl.map { String(format: "%.4f", $0) } ?? ""
-                lines.append(String(format: "\"%@\",%.4f,%.4f,%@,%@", pt.nodeID, pt.distance, pt.elevation, rim, hgl))
+                let egl = pt.egl.map { String(format: "%.4f", $0) } ?? ""
+                let lat = pt.lateralInflow.map { String(format: "%.4f", $0) } ?? ""
+                let tot = pt.totalInflow.map { String(format: "%.4f", $0) } ?? ""
+                let fld = pt.flooding.map { String(format: "%.4f", $0) } ?? ""
+                let pVals = pollCols.map { name in String(format: "%.4f", pt.pollutantValues[name] ?? 0.0) }
+                let pSuffix = pVals.isEmpty ? "" : "," + pVals.joined(separator: ",")
+                lines.append(String(format: "\"%@\",%.4f,%.4f,%@,%@,%@,%@,%@,%@,%@%@", pt.nodeID, pt.distance, pt.elevation, pc, rim, hgl, egl, lat, tot, fld, pSuffix))
             }
         } else if state.engineMode == .swmm, let sres = state.swmmResults, sres.succeeded {
             let p = min(selectedPeriod, max(0, sres.periodCount - 1))

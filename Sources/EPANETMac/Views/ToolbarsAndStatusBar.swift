@@ -114,11 +114,14 @@ struct EPANETToolbarsView: View {
                 Divider().frame(height: 18).padding(.horizontal, 4)
 
                 Menu {
+                    Button("Import AutoCAD DXF (.dxf)...") { state.activeSheet = .dxfImport }
                     Button("Export AutoCAD DXF (.dxf)...") { state.activeSheet = .dxfExport }
                     Divider()
                     Button("Import KML / KMZ (Google Earth)...") { state.activeSheet = .kmlImport }
                     Button("Export KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
                     Divider()
+                    Button("Import GeoPackage (.gpkg)...") { state.importGeoPackagePanel() }
+                    Button("Export GeoPackage (.gpkg)...") { state.exportGeoPackagePanel() }
                     Button("Export GeoJSON...") { state.exportGeoJSONPanel() }
                     Button("Export for AI / LLM (.zip)...") { state.activeSheet = .aiExport }
                     Divider()
@@ -192,6 +195,19 @@ struct EPANETToolbarsView: View {
                         if !state.swmmModel.subcatchments.isEmpty {
                             Button("Clear Subcatchments (\(state.swmmModel.subcatchments.count))") {
                                 state.clearStormwaterSubcatchments()
+                            }
+                        }
+
+                        Divider()
+
+                        Button("Generate 2D Flood Surface Mesh") {
+                            state.generateSWMM2DFloodMesh()
+                        }
+                        .disabled(state.swmmModel.allNodeIDs.isEmpty)
+
+                        if !state.swmmModel.surfaceMesh.isEmpty {
+                            Button("Clear 2D Surface Mesh (\(state.swmmModel.surfaceMesh.triangles.count) tris)") {
+                                state.clearSWMM2DMesh()
                             }
                         }
                     } else {
@@ -299,6 +315,9 @@ struct EPANETToolbarsView: View {
                 toolToggle(.addPipe, tint: .primary)
                 toolToggle(.addPump, tint: .orange)
                 toolToggle(.addValve, tint: .purple)
+                if state.engineMode == .swmm {
+                    toolToggle(.addSubcatchment, tint: .teal)
+                }
                 if state.engineMode == .epanet {
                     toolToggle(.addLabel, tint: .secondary)
                 }
@@ -314,7 +333,7 @@ struct EPANETToolbarsView: View {
                 .pickerStyle(.menu)
                 .frame(width: 160)
                 .controlSize(.small)
-                .help("Toggle Apple MapKit Satellite/Street Underlay")
+                .help("Toggle Apple Maps or OpenStreetMap Underlay")
 
                 if state.mapUnderlayMode != .none {
                     Toggle("Auto-Alt", isOn: $state.autoFetchElevationOnMap)
@@ -339,7 +358,24 @@ struct EPANETToolbarsView: View {
                     .help("Fetch terrain elevations for all nodes using the configured elevation provider (works in Schematic Only mode when georeferenced)")
                 }
 
-                if let startNode = state.pendingLinkStartNode {
+                if !state.pendingSubcatchmentVertices.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("Drawing Subcatchment (\(state.pendingSubcatchmentVertices.count) pts) — Click first point or press Enter to close")
+                            .font(.caption)
+                            .foregroundStyle(.teal)
+                        Button("Finish") {
+                            state.finishPendingSubcatchment()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(state.pendingSubcatchmentVertices.count < 3)
+                        Button("Cancel") {
+                            state.cancelPendingSubcatchment()
+                        }
+                        .controlSize(.mini)
+                    }
+                    .padding(.leading, 8)
+                } else if let startNode = state.pendingLinkStartNode {
                     HStack(spacing: 4) {
                         Text("Drawing \(toolDisplayName(state.activeTool).replacingOccurrences(of: "Add ", with: "")) from \(startNode) — Click end node (Esc to cancel)")
                             .font(.caption)
@@ -380,6 +416,8 @@ struct EPANETToolbarsView: View {
     private var activeToolInstruction: String? {
         let name = toolDisplayName(state.activeTool)
         switch state.activeTool {
+        case .addSubcatchment:
+            return "Add Subcatchment: Click vertices to draw catchment area, click start point or press Enter to close"
         case .addPipe, .addPump, .addValve:
             return "\(name): Click a start node, then an end node (Esc to cancel)"
         case .addJunction, .addReservoir, .addTank, .addLabel:
@@ -398,6 +436,7 @@ struct EPANETToolbarsView: View {
             case .addPipe: return "Add Conduit"
             case .addPump: return "Add Pump"
             case .addValve: return "Add Orifice"
+            case .addSubcatchment: return "Add Subcatchment Area"
             default: return tool.rawValue
             }
         }
@@ -420,6 +459,7 @@ struct EPANETToolbarsView: View {
             state.activeTool = tool
             state.pendingLinkStartNode = nil
             state.pendingLinkVertices.removeAll()
+            state.pendingSubcatchmentVertices.removeAll()
         } label: {
             Image(systemName: tool.systemImage)
                 .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))

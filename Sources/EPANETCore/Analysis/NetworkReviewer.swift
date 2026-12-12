@@ -338,6 +338,15 @@ public struct NetworkReviewer: Sendable {
                 nodeIDs: compliance.negativePressureNodeIDs
             ))
         }
+        if !compliance.isolatedNumericalZeroNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .info,
+                category: .unsuppliedSubnetwork,
+                title: "Isolated-sector numerical-zero pressure (\(compliance.isolatedNumericalZeroNodeIDs.count))",
+                detail: "Nodes isolated behind CLOSED valves/links reported tiny numerical-zero pressure (> -0.05 m / -0.1 psi) while disconnected from supply (not physical cavitation): \(compliance.isolatedNumericalZeroNodeIDs.prefix(10).joined(separator: ", ")). In sequential irrigation or zone-switching models, switch to PDA with a 0/1 schedule pattern or add a high-resistance bleed/vent link to eliminate EPANET disconnected/negative-pressure warnings.",
+                nodeIDs: compliance.isolatedNumericalZeroNodeIDs
+            ))
+        }
         if !compliance.lowPressureNodeIDs.isEmpty {
             issues.append(NetworkReviewIssue(
                 severity: .warning,
@@ -428,6 +437,7 @@ public struct NetworkReviewer: Sendable {
         var lowVelocityIDs: [String] = []
         var highHeadlossIDs: [String] = []
         var negativePressureIDs: [String] = []
+        var isolatedNumericalZeroIDs: [String] = []
         var lowPressureIDs: [String] = []
         var highPressureIDs: [String] = []
         var error220ValveIDs: [String] = []
@@ -473,20 +483,71 @@ public struct NetworkReviewer: Sendable {
         }
 
         if let sim = results, sim.succeeded {
+            let numericalZeroTol = isSI ? 0.05 : 0.10 // 0.05 m H2O or 0.10 psi
+            var reachableCache: [Int: Set<String>] = [:]
+            func reachableFromSources(at per: Int) -> Set<String> {
+                if let cached = reachableCache[per] { return cached }
+                var openAdj: [String: [String]] = [:]
+                func addIfOpen(id: String, u: String, v: String) {
+                    let isClosed: Bool
+                    if per < sim.linkStatus.count, let idx = sim.linkIndex[id], idx < sim.linkStatus[per].count {
+                        isClosed = (sim.linkStatus[per][idx] == 0)
+                    } else {
+                        isClosed = false
+                    }
+                    if !isClosed {
+                        openAdj[u, default: []].append(v)
+                        openAdj[v, default: []].append(u)
+                    }
+                }
+                for p in model.pipes { addIfOpen(id: p.id, u: p.startNode, v: p.endNode) }
+                for p in model.pumps { addIfOpen(id: p.id, u: p.startNode, v: p.endNode) }
+                for v in model.valves { addIfOpen(id: v.id, u: v.startNode, v: v.endNode) }
+                var vis = sourceNodes
+                var q = Array(sourceNodes)
+                while !q.isEmpty {
+                    let cur = q.removeFirst()
+                    for nb in openAdj[cur] ?? [] where vis.insert(nb).inserted {
+                        q.append(nb)
+                    }
+                }
+                reachableCache[per] = vis
+                return vis
+            }
+
             for j in model.junctions {
                 var lo = Double.infinity, hi = -Double.infinity
+                var hasPhysicalNegative = false
+                var hasIsolatedNumericalZero = false
+                var loConnected = Double.infinity
                 for per in 0..<max(1, sim.periodCount) {
                     if let pVal = sim.nodeValue(id: j.id, parameter: .pressure, period: per, model: model), pVal.isFinite {
                         lo = min(lo, pVal)
                         hi = max(hi, pVal)
+                        if pVal < -1e-4 {
+                            if pVal > -numericalZeroTol && !reachableFromSources(at: per).contains(j.id) {
+                                hasIsolatedNumericalZero = true
+                            } else {
+                                hasPhysicalNegative = true
+                            }
+                        } else if pVal < 1e-4 && !reachableFromSources(at: per).contains(j.id) {
+                            // Idle disconnected sector sitting at 0 pressure; do not penalize as low operating pressure
+                        } else {
+                            loConnected = min(loConnected, pVal)
+                        }
                     }
                 }
                 if lo.isFinite {
                     minObsP = min(minObsP, lo)
                     maxObsP = max(maxObsP, hi)
-                    if lo < -1e-4 {
+                    if hasPhysicalNegative {
                         negativePressureIDs.append(j.id)
-                    } else if lo < minPLimit - 0.1 * pressureScale {
+                    } else if hasIsolatedNumericalZero {
+                        isolatedNumericalZeroIDs.append(j.id)
+                        if loConnected.isFinite && loConnected < minPLimit - 0.1 * pressureScale {
+                            lowPressureIDs.append(j.id)
+                        }
+                    } else if loConnected.isFinite && loConnected < minPLimit - 0.1 * pressureScale {
                         lowPressureIDs.append(j.id)
                     }
                     if hi > maxPLimit + 0.1 * pressureScale {
@@ -532,6 +593,7 @@ public struct NetworkReviewer: Sendable {
             maxObservedVelocity: (maxObsV * 1000.0).rounded() / 1000.0,
             maxObservedUnitHeadloss: (maxObsHL * 100.0).rounded() / 100.0,
             negativePressureNodeIDs: negativePressureIDs,
+            isolatedNumericalZeroNodeIDs: isolatedNumericalZeroIDs,
             lowPressureNodeIDs: lowPressureIDs,
             highPressureNodeIDs: highPressureIDs,
             highVelocityPipeIDs: highVelocityIDs,
@@ -545,6 +607,150 @@ public struct NetworkReviewer: Sendable {
             downsizeLog: designResult?.downsizeLog ?? [],
             appurtenancesAdded: designResult?.appurtenancesAdded ?? [],
             residualViolations: designResult?.residualViolations ?? []
+        )
+    }
+
+    // MARK: - One-Click Quick-Fix for Closed-Valve Isolated Sectors (Sequential Irrigation / Zone Switching)
+
+    public struct ClosedValveSectorFixResult: Sendable {
+        public let model: NetworkModel
+        public let addedBypassPipeIDs: [String]
+        public let repairedLinkIDs: [String]
+        public let summary: String
+    }
+
+    /// Eliminates EPANET "System disconnected" and numerical-zero "Negative pressures" warnings on
+    /// closed-valve isolated sectors (e.g., sequential irrigation stages behind CLOSED PRVs) by adding
+    /// a high-resistance micro-bleed hydraulic reference bypass pipe across each isolating closed valve.
+    /// Idempotent: running again does not duplicate existing bypasses.
+    public static func fixClosedValveIsolatedSectors(
+        model: NetworkModel,
+        results: SimulationResults? = nil
+    ) -> ClosedValveSectorFixResult {
+        var out = model
+        let isSI = model.hydraulics.flowUnits.isSI
+        let sourceNodes = Set(model.reservoirs.map(\.id) + model.tanks.map(\.id))
+
+        func pairKey(_ u: String, _ v: String) -> String {
+            u < v ? "\(u)|\(v)" : "\(v)|\(u)"
+        }
+
+        var existingOpenPipePairs = Set<String>()
+        for p in model.pipes where p.initialStatus != .closed {
+            existingOpenPipePairs.insert(pairKey(p.startNode, p.endNode))
+        }
+        var existingIDs = Set(model.allLinkIDs)
+
+        let controlsUpper = (model.simpleControls + model.rules.flatMap(\.lines)).joined(separator: "\n").uppercased()
+
+        var candidateLinks: [(id: String, start: String, end: String)] = []
+        var seenCandidateIDs = Set<String>()
+
+        // 1. Valves that start CLOSED or are switched CLOSED in [CONTROLS]/[RULES]
+        for v in model.valves {
+            let closedByRule = controlsUpper.contains(v.id.uppercased()) && controlsUpper.contains("CLOSED")
+            if v.fixedStatus == .closed || closedByRule {
+                if seenCandidateIDs.insert(v.id).inserted {
+                    candidateLinks.append((v.id, v.startNode, v.endNode))
+                }
+            }
+        }
+
+        // 2. Any valve or pipe that was closed in a simulated period and separated a reachable node from an unreachable node
+        if let sim = results, sim.succeeded {
+            for per in 0..<max(1, sim.periodCount) {
+                var openAdj: [String: [String]] = [:]
+                var closedLinks: [(id: String, u: String, v: String)] = []
+                func inspect(id: String, u: String, v: String) {
+                    let isClosed: Bool
+                    if per < sim.linkStatus.count, let idx = sim.linkIndex[id], idx < sim.linkStatus[per].count {
+                        isClosed = (sim.linkStatus[per][idx] == 0)
+                    } else {
+                        isClosed = false
+                    }
+                    if isClosed {
+                        closedLinks.append((id, u, v))
+                    } else {
+                        openAdj[u, default: []].append(v)
+                        openAdj[v, default: []].append(u)
+                    }
+                }
+                for p in model.pipes { inspect(id: p.id, u: p.startNode, v: p.endNode) }
+                for p in model.pumps { inspect(id: p.id, u: p.startNode, v: p.endNode) }
+                for v in model.valves { inspect(id: v.id, u: v.startNode, v: v.endNode) }
+
+                var vis = sourceNodes
+                var q = Array(sourceNodes)
+                while !q.isEmpty {
+                    let cur = q.removeFirst()
+                    for nb in openAdj[cur] ?? [] where vis.insert(nb).inserted {
+                        q.append(nb)
+                    }
+                }
+                for cl in closedLinks {
+                    let uReach = vis.contains(cl.u)
+                    let vReach = vis.contains(cl.v)
+                    if uReach != vReach, seenCandidateIDs.insert(cl.id).inserted {
+                        candidateLinks.append((cl.id, cl.u, cl.v))
+                    }
+                }
+            }
+        }
+
+        let bleedLength = isSI ? 10_000.0 : 32_808.0
+        let bleedDiameter = isSI ? 1.0 : 0.04
+        let bleedRoughness: Double = {
+            switch model.hydraulics.headlossFormula {
+            case .dw: return isSI ? 10.0 : 0.03
+            case .cm: return 0.05
+            case .hw: return 50.0
+            }
+        }()
+
+        var addedPipes: [String] = []
+        var repairedLinks: [String] = []
+
+        for cand in candidateLinks {
+            let pk = pairKey(cand.start, cand.end)
+            if existingOpenPipePairs.contains(pk) { continue }
+            var newID = "BLEED-\(cand.id)"
+            var suffix = 2
+            while existingIDs.contains(newID) {
+                newID = "BLEED-\(cand.id)-\(suffix)"
+                suffix += 1
+            }
+            existingIDs.insert(newID)
+            existingOpenPipePairs.insert(pk)
+
+            let pipe = Pipe(
+                id: newID,
+                startNode: cand.start,
+                endNode: cand.end,
+                vertices: [],
+                description: "Auto-bleed hydraulic reference bypass for closed-valve sector (\(cand.id))",
+                length: bleedLength,
+                diameter: bleedDiameter,
+                roughness: bleedRoughness,
+                minorLoss: 0,
+                initialStatus: .open
+            )
+            out.pipes.append(pipe)
+            addedPipes.append(newID)
+            repairedLinks.append(cand.id)
+        }
+
+        let summary: String
+        if addedPipes.isEmpty {
+            summary = "No unbridged closed-valve isolated sectors found."
+        } else {
+            summary = "Added \(addedPipes.count) micro-bleed hydraulic reference bypass(es) across \(repairedLinks.joined(separator: ", "))."
+        }
+
+        return ClosedValveSectorFixResult(
+            model: out,
+            addedBypassPipeIDs: addedPipes,
+            repairedLinkIDs: repairedLinks,
+            summary: summary
         )
     }
 
@@ -792,6 +998,40 @@ public struct NetworkReviewer: Sendable {
                     title: String(format: "Shallow cover depth on manhole %@ (%.2f %@)", j.id, j.maxDepth, depthUnit),
                     detail: String(format: "Rim-to-invert depth (%.2f %@) is below the %.1f %@ municipal frost/traffic cover minimum.", j.maxDepth, depthUnit, minCoverDepth, depthUnit),
                     nodeIDs: [j.id]
+                ))
+            }
+        }
+
+        // 3b. Subcatchment hydrology & outlet validation
+        let rainGageIDs = Set(model.rainGages.map(\.id))
+        let subcatchmentIDs = Set(model.subcatchments.map(\.id))
+        for sc in model.subcatchments {
+            if sc.outlet.isEmpty || (!allNodes.contains(sc.outlet) && !subcatchmentIDs.contains(sc.outlet)) {
+                issues.append(NetworkReviewIssue(
+                    severity: .error,
+                    category: .topology,
+                    title: "Subcatchment \(sc.id) missing valid outlet",
+                    detail: sc.outlet.isEmpty
+                        ? "Assign an outlet manhole, outfall, or storage node to subcatchment \(sc.id)."
+                        : "Outlet '\(sc.outlet)' on subcatchment \(sc.id) does not exist in the network."
+                ))
+            }
+            if sc.rainGage.isEmpty || !rainGageIDs.contains(sc.rainGage) {
+                issues.append(NetworkReviewIssue(
+                    severity: .error,
+                    category: .attribute,
+                    title: "Subcatchment \(sc.id) missing valid rain gage",
+                    detail: sc.rainGage.isEmpty
+                        ? "Assign a Rain Gage to subcatchment \(sc.id) in the Inspector or SWMM Options → Rain Gages."
+                        : "Rain Gage '\(sc.rainGage)' referenced by subcatchment \(sc.id) does not exist."
+                ))
+            }
+            if sc.area <= 0 || sc.width <= 0 {
+                issues.append(NetworkReviewIssue(
+                    severity: .error,
+                    category: .attribute,
+                    title: "Invalid area or width on subcatchment \(sc.id)",
+                    detail: "Subcatchment \(sc.id) must have positive area (\(sc.area)) and overland flow width (\(sc.width))."
                 ))
             }
         }
@@ -1561,6 +1801,7 @@ public struct EPANETComplianceReport: Codable, Sendable {
     public let maxObservedVelocity: Double
     public let maxObservedUnitHeadloss: Double
     public let negativePressureNodeIDs: [String]
+    public let isolatedNumericalZeroNodeIDs: [String]
     public let lowPressureNodeIDs: [String]
     public let highPressureNodeIDs: [String]
     public let highVelocityPipeIDs: [String]

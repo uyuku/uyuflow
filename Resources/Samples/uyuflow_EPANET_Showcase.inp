@@ -1,0 +1,215 @@
+[TITLE]
+uyuflow EPANET 2.3 Full-Feature Showcase (Ankara UTM 36N)
+Demonstrates: EPS (24h), PDA, Booster Pump + Efficiency Curve + Energy Pricing,
+Elevated Tank + Volume Curve, PRV/FCV/TCV Valves, Emitters, Chlorine Water Quality,
+Simple Controls & Rule-Based Controls, Curved Pipes, Map Labels & Georeferencing.
+
+[JUNCTIONS]
+;;ID              Elev        Demand      Pattern
+J1                908.0       0           ; Pump discharge header
+J2                914.0       4.5         P_RES
+J3                920.0       6.0         P_RES
+J4                918.0       5.5         P_COM
+J5                912.0       4.0         P_RES
+J6                892.0       0           ; PRV downstream inlet
+J7                886.0       5.0         P_RES
+J8                882.0       6.5         P_COM
+J9                880.0       3.5         P_RES ; Fire hydrant / emitter node
+J10               900.0       0           ; FCV downstream inlet
+J11               897.0       7.5         P_COM ; Industrial zone
+J12               895.0       4.5         P_COM
+
+[RESERVOIRS]
+;;ID              Head        Pattern
+R_WTP             905.0       ; Water Treatment Plant Clearwell
+
+[TANKS]
+;;ID              Elevation   InitLevel   MinLevel    MaxLevel    Diameter    MinVol      VolCurve
+T_HIGH            950.0       4.0         1.0         7.0         18.0        0           C_TANK
+
+[PIPES]
+;;ID              Node1           Node2           Length      Diameter    Roughness   MinorLoss   Status
+P1                J1              J2              260         300         135         0.5         CV
+P2                J2              J3              240         250         135         0           Open
+P3                J3              T_HIGH          220         300         140         0.5         Open
+P4                J3              J4              250         200         130         0           Open
+P5                J4              J5              230         200         130         0           Open
+P6                J5              J2              280         200         130         0           Open
+P7                J6              J7              210         200         130         0           Open
+P8                J7              J8              220         150         125         0           Open
+P9                J8              J9              190         150         125         0           Open
+P10               J9              J6              310         150         125         0           Open
+P11               J10             J11             200         150         130         0           Open
+P12               J11             J12             180         150         130         0           Open
+P13               J5              J12             260         125         130         0           Open
+
+[PUMPS]
+;;ID              Node1           Node2           Parameters
+PMP1              R_WTP           J1              HEAD C_PUMP1
+
+[VALVES]
+;;ID              Node1           Node2           Diameter    Type    Setting     MinorLoss
+V_PRV1            J5              J6              200         PRV     35.0        0.5
+V_FCV1            J4              J10             150         FCV     0.8         0.5
+V_TCV1            J7              J9              150         TCV     2.0         0.0
+
+[EMITTERS]
+;;Junction        Coefficient
+J9                0.35
+
+[QUALITY]
+;;Node            InitQual
+R_WTP             1.2
+T_HIGH            0.75
+J1                0.90
+J2                0.80
+J3                0.78
+J4                0.75
+J5                0.72
+J6                0.70
+J7                0.68
+J8                0.65
+J9                0.62
+J10               0.70
+J11               0.66
+J12               0.64
+
+[SOURCES]
+;;Node            Type        Quality     Pattern
+R_WTP             CONCEN      1.2
+
+[REACTIONS]
+Order Bulk        1
+Order Tank        1
+Order Wall        1
+Global Bulk       -0.35
+Global Wall       -0.15
+Limiting Potential 0
+Roughness Correlation 0
+
+[PATTERNS]
+;;ID              Multipliers
+; Residential diurnal demand pattern
+P_RES             0.55  0.48  0.45  0.45  0.52  0.72
+P_RES             1.05  1.32  1.38  1.22  1.08  1.02
+P_RES             1.05  1.00  0.96  0.98  1.08  1.28
+P_RES             1.42  1.35  1.18  0.95  0.78  0.65
+; Commercial / industrial daytime demand pattern
+P_COM             0.35  0.30  0.30  0.30  0.35  0.50
+P_COM             0.80  1.15  1.40  1.50  1.52  1.48
+P_COM             1.42  1.45  1.48  1.40  1.25  1.00
+P_COM             0.75  0.60  0.50  0.45  0.40  0.38
+; Time-of-use electricity tariff multiplier
+P_ELEC            0.70  0.70  0.70  0.70  0.70  0.70
+P_ELEC            1.00  1.00  1.00  1.00  1.00  1.00
+P_ELEC            1.00  1.00  1.00  1.00  1.00  1.45
+P_ELEC            1.45  1.45  1.45  1.45  1.00  0.70
+
+[CURVES]
+;;ID              X-Value     Y-Value
+; Booster pump 3-point H-Q curve (LPS vs m)
+C_PUMP1           0           68.0
+C_PUMP1           45          56.0
+C_PUMP1           85          34.0
+; Booster pump wire-to-water efficiency curve (LPS vs %)
+C_EFF1            10          52.0
+C_EFF1            35          76.0
+C_EFF1            50          81.0
+C_EFF1            75          70.0
+; Tank volume curve (m depth vs m3 volume)
+C_TANK            0           0
+C_TANK            2           510
+C_TANK            4           1020
+C_TANK            6           1530
+C_TANK            7           1785
+
+[CONTROLS]
+LINK PMP1 CLOSED IF NODE T_HIGH ABOVE 6.4
+LINK PMP1 OPEN IF NODE T_HIGH BELOW 2.2
+
+[RULES]
+RULE PRV_NIGHT_SETBACK
+IF SYSTEM CLOCKTIME >= 00:00 AM
+AND SYSTEM CLOCKTIME < 05:00 AM
+THEN VALVE V_PRV1 SETTING IS 28.0
+ELSE VALVE V_PRV1 SETTING IS 35.0
+
+[ENERGY]
+Global Efficiency 75
+Global Price      0.14
+Global Pattern    P_ELEC
+Demand Charge     12.0
+Pump PMP1         EFFIC       C_EFF1
+
+[TIMES]
+Duration          24:00
+Hydraulic Timestep 1:00
+Quality Timestep  0:05
+Pattern Timestep  1:00
+Pattern Start     0:00
+Report Timestep   1:00
+Report Start      0:00
+Start ClockTime   12:00 AM
+Statistic         None
+
+[REPORT]
+Status            Full
+Summary           Yes
+Page              0
+
+[OPTIONS]
+Units             LPS
+Headloss          H-W
+Specific Gravity  1.0
+Viscosity         1.0
+Trials            40
+Accuracy          0.001
+Unbalanced        Continue 10
+Pattern           P_RES
+Demand Multiplier 1.0
+Emitter Exponent  0.5
+Demand Model      PDA
+Minimum Pressure  0.0
+Required Pressure 20.0
+Pressure Exponent 0.5
+Quality           Chlorine mg/L
+Diffusivity       1.0
+Tolerance         0.01
+
+[COORDINATES]
+;;Node            X-Coord         Y-Coord
+R_WTP             487220.0        4418780.0
+J1                487310.0        4418780.0
+J2                487520.0        4418820.0
+J3                487660.0        4418980.0
+T_HIGH            487660.0        4419180.0
+J4                487880.0        4418960.0
+J5                487740.0        4418760.0
+J6                487740.0        4418620.0
+J7                487880.0        4418560.0
+J8                487740.0        4418440.0
+J9                487560.0        4418520.0
+J10               488020.0        4418880.0
+J11               488140.0        4418740.0
+J12               488000.0        4418620.0
+
+[VERTICES]
+;;Link            X-Coord         Y-Coord
+P1                487410.0        4418835.0
+P6                487615.0        4418745.0
+P10               487620.0        4418610.0
+
+[LABELS]
+;;X-Coord         Y-Coord         Label & Anchor Node
+487210.0          4418850.0       "WTP & Booster Station"
+487690.0          4419205.0       "Elevated Tank (T_HIGH)"
+487540.0          4418405.0       "PRV Low Zone + Fire Hydrant (J9)"
+488055.0          4418920.0       "Industrial FCV Branch"
+
+[BACKDROP]
+DIMENSIONS        487150.0        4418360.0       488220.0        4419250.0
+UNITS             Meters
+FILE
+OFFSET            0.00            0.00
+
+[END]

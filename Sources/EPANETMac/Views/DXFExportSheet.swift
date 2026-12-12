@@ -74,6 +74,9 @@ struct DXFExportSheet: View {
                         GroupBox("Hydraulic & Municipal Appurtenances") {
                             VStack(alignment: .leading, spacing: 6) {
                                 Toggle(isSWMM ? "Gravity Conduits & Manholes (UYU_PIPES_MAINS)" : "Pressurized Mains & Nodes (UYU_PIPES_MAINS)", isOn: $options.includeMains)
+                                if isSWMM {
+                                    Toggle("Stormwater Subcatchment Polygons (UYU_SUBCATCHMENTS)", isOn: $options.includeSubcatchments)
+                                }
                                 Toggle("Perpendicular Pipe-to-Building Laterals & Meter Boxes", isOn: $options.includeServiceLaterals)
                                     .disabled(osmData == nil || (osmData?.buildings.isEmpty ?? true))
                                 if options.includeServiceLaterals && !(osmData?.buildings.isEmpty ?? true) {
@@ -218,6 +221,9 @@ struct DXFExportSheet: View {
                                     if boq.valveOrControlCount > 0 {
                                         boqRow(isSWMM ? "Orifices & Weirs" : "Control Valves", "\(boq.valveOrControlCount) ea")
                                     }
+                                    if isSWMM && boq.subcatchmentCount > 0 {
+                                        boqRow("Subcatchments (UYU_SUBCATCHMENTS)", String(format: "%d ea • %.2f ha", boq.subcatchmentCount, boq.totalSubcatchmentAreaHa), tint: .teal)
+                                    }
                                     if !isSWMM && options.includeIsolationValves {
                                         boqRow("Isolation Gate Valves (N-1)", "\(boq.isolationValveCount) ea", tint: .purple)
                                     }
@@ -293,7 +299,7 @@ struct DXFExportSheet: View {
                             Label("Export AutoCAD .dxf...", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!state.hasAnyNodes)
+                        .disabled(!state.hasAnyNodes && !(isSWMM && !state.swmmModel.subcatchments.isEmpty))
                     }
                     .padding(14)
                 }
@@ -375,7 +381,11 @@ struct DXFExportSheet: View {
             }
             do {
                 try output.dxf.write(to: url, atomically: true, encoding: .utf8)
-                statusMessage = "Exported \(url.lastPathComponent) (\(output.boq.lateralCount) laterals, \(output.boq.hydrantCount) hydrants)"
+                if isSWMM {
+                    statusMessage = "Exported \(url.lastPathComponent) (\(output.boq.subcatchmentCount) subcatchments, \(output.boq.lateralCount) laterals)"
+                } else {
+                    statusMessage = "Exported \(url.lastPathComponent) (\(output.boq.lateralCount) laterals, \(output.boq.hydrantCount) hydrants)"
+                }
                 state.lastRunMessage = "Exported AutoCAD DXF: \(url.lastPathComponent)"
             } catch {
                 state.presentAlert(title: "DXF Export Failed", message: error.localizedDescription)

@@ -84,6 +84,7 @@ public enum SWMMElementKind: String, CaseIterable, Hashable, Codable, Sendable {
     case pump = "Pump"
     case orifice = "Orifice"
     case weir = "Weir"
+    case subcatchment = "Subcatchment"
 
     public var isNode: Bool {
         switch self {
@@ -91,7 +92,12 @@ public enum SWMMElementKind: String, CaseIterable, Hashable, Codable, Sendable {
         default: return false
         }
     }
-    public var isLink: Bool { !isNode }
+    public var isLink: Bool {
+        switch self {
+        case .conduit, .pump, .orifice, .weir: return true
+        default: return false
+        }
+    }
 }
 
 public struct SWMMSelection: Hashable, Sendable {
@@ -490,6 +496,100 @@ public struct SWMMSubcatchment: Identifiable, Hashable, Codable, Sendable {
         self.maxInfil = maxInfil
         self.polygon = polygon
     }
+
+    /// Unsigned polygon area in raw coordinate square units via the Shoelace formula.
+    public static func polygonAreaSquareUnits(_ polygon: [Point2D]) -> Double {
+        guard polygon.count >= 3 else { return 0 }
+        var sum = 0.0
+        for i in 0..<polygon.count {
+            let a = polygon[i]
+            let b = polygon[(i + 1) % polygon.count]
+            sum += (a.x * b.y) - (b.x * a.y)
+        }
+        return abs(sum) * 0.5
+    }
+
+    /// Area-weighted centroid of a polygon (falls back to vertex average if degenerate).
+    public static func polygonCentroid(_ polygon: [Point2D]) -> Point2D? {
+        guard !polygon.isEmpty else { return nil }
+        guard polygon.count >= 3 else {
+            let cx = polygon.reduce(0.0) { $0 + $1.x } / Double(polygon.count)
+            let cy = polygon.reduce(0.0) { $0 + $1.y } / Double(polygon.count)
+            return Point2D(x: cx, y: cy)
+        }
+        var signedArea2 = 0.0
+        var cx = 0.0
+        var cy = 0.0
+        for i in 0..<polygon.count {
+            let a = polygon[i]
+            let b = polygon[(i + 1) % polygon.count]
+            let cross = a.x * b.y - b.x * a.y
+            signedArea2 += cross
+            cx += (a.x + b.x) * cross
+            cy += (a.y + b.y) * cross
+        }
+        if abs(signedArea2) > 1e-9 {
+            return Point2D(x: cx / (3.0 * signedArea2), y: cy / (3.0 * signedArea2))
+        }
+        let avgX = polygon.reduce(0.0) { $0 + $1.x } / Double(polygon.count)
+        let avgY = polygon.reduce(0.0) { $0 + $1.y } / Double(polygon.count)
+        return Point2D(x: avgX, y: avgY)
+    }
+
+    /// Standard ray-casting point-in-polygon test.
+    public static func pointInPolygon(_ point: Point2D, polygon: [Point2D]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let pi = polygon[i]
+            let pj = polygon[j]
+            if ((pi.y > point.y) != (pj.y > point.y)) {
+                let xIntersect = (pj.x - pi.x) * (point.y - pi.y) / ((pj.y - pi.y) + 1e-18) + pi.x
+                if point.x < xIntersect {
+                    inside.toggle()
+                }
+            }
+            j = i
+        }
+        return inside
+    }
+
+    /// Computes subcatchment area in SWMM model units (hectares for SI, acres for US Customary).
+    /// When CRS is WGS84 degrees, converts polygon vertices to local tangent-plane meters first.
+    public static func computedArea(polygon: [Point2D], isSI: Bool, crs: CRSDefinition? = nil) -> Double {
+        guard polygon.count >= 3 else { return 0 }
+        var metricOrModelPts = polygon
+        var areaInSqMeters = false
+        if case .wgs84 = crs {
+            let meanLat = polygon.reduce(0.0) { $0 + $1.y } / Double(polygon.count)
+            let meanLon = polygon.reduce(0.0) { $0 + $1.x } / Double(polygon.count)
+            let mPerDegLat = 111_132.92 - 559.82 * cos(2 * meanLat * .pi / 180.0)
+            let mPerDegLon = 111_412.84 * cos(meanLat * .pi / 180.0)
+            metricOrModelPts = polygon.map { p in
+                Point2D(x: (p.x - meanLon) * mPerDegLon, y: (p.y - meanLat) * mPerDegLat)
+            }
+            areaInSqMeters = true
+        }
+        let rawArea = polygonAreaSquareUnits(metricOrModelPts)
+        let areaVal: Double
+        if isSI {
+            areaVal = rawArea / 10_000.0 // m² -> ha
+        } else if areaInSqMeters {
+            areaVal = rawArea / 4_046.8564224 // m² -> acres
+        } else {
+            areaVal = rawArea / 43_560.0 // ft² -> acres
+        }
+        return max(0.001, (areaVal * 10_000.0).rounded() / 10_000.0)
+    }
+
+    /// Characteristic overland flow width estimate (~sqrt(area)) in meters (SI) or feet (US).
+    public static func suggestedWidth(areaInModelUnits: Double, isSI: Bool) -> Double {
+        let sq = isSI ? areaInModelUnits * 10_000.0 : areaInModelUnits * 43_560.0
+        let w = sqrt(max(1.0, sq))
+        let minW = isSI ? 5.0 : 15.0
+        return max(minW, (w * 10.0).rounded() / 10.0)
+    }
 }
 
 public struct SWMMModel: Hashable, Codable, Sendable {
@@ -505,6 +605,7 @@ public struct SWMMModel: Hashable, Codable, Sendable {
     public var orifices: [SWMMOrifice] = []
     public var weirs: [SWMMWeir] = []
     public var timeSeries: [SWMMTimeSeries] = []
+    public var surfaceMesh: SWMMSurfaceMesh = SWMMSurfaceMesh()
     public var extraSections: [String: [String]] = [:]
 
     // Elevation provenance (Part A9)
@@ -577,6 +678,8 @@ public struct SWMMModel: Hashable, Codable, Sendable {
         for o in outfalls { pts.append(Point2D(x: o.x, y: o.y)) }
         for s in storages { pts.append(Point2D(x: s.x, y: s.y)) }
         for c in conduits { pts.append(contentsOf: c.vertices) }
+        for sc in subcatchments { pts.append(contentsOf: sc.polygon) }
+        for v in surfaceMesh.vertices { pts.append(Point2D(x: v.x, y: v.y)) }
         if pts.isEmpty { return BoundingBox(minX: 0, minY: 0, maxX: 1000, maxY: 1000) }
         var minX = Double.infinity, minY = Double.infinity, maxX = -Double.infinity, maxY = -Double.infinity
         for p in pts {
@@ -586,6 +689,54 @@ public struct SWMMModel: Hashable, Codable, Sendable {
         if minX == maxX { minX -= 50; maxX += 50 }
         if minY == maxY { minY -= 50; maxY += 50 }
         return BoundingBox(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+    }
+
+    public func nearestNodeID(to point: Point2D) -> String? {
+        var bestID: String? = nil
+        var bestDist = Double.infinity
+        for j in junctions {
+            let d = hypot(j.x - point.x, j.y - point.y)
+            if d < bestDist { bestDist = d; bestID = j.id }
+        }
+        for s in storages {
+            let d = hypot(s.x - point.x, s.y - point.y)
+            if d < bestDist { bestDist = d; bestID = s.id }
+        }
+        for o in outfalls {
+            let d = hypot(o.x - point.x, o.y - point.y)
+            if d < bestDist { bestDist = d; bestID = o.id }
+        }
+        return bestID
+    }
+
+    /// Ensures at least one valid RainGage and associated TimeSeries exist for stormwater simulation.
+    @discardableResult
+    public mutating func ensureDefaultRainGage() -> String {
+        if let existing = rainGages.first {
+            if !timeSeries.contains(where: { $0.id == existing.seriesName }) {
+                let isSI = options.flowUnits.isSI
+                let factor = isSI ? 1.0 : (1.0 / 25.4)
+                timeSeries.append(SWMMTimeSeries(id: existing.seriesName, entries: [
+                    ("0:00", 5.0 * factor), ("0:15", 18.0 * factor), ("0:30", 42.0 * factor),
+                    ("0:45", 65.0 * factor), ("1:00", 35.0 * factor), ("1:15", 15.0 * factor),
+                    ("1:30", 6.0 * factor), ("2:00", 0.0)
+                ]))
+            }
+            return existing.id
+        }
+        let tsID = "STORM-10YR"
+        let isSI = options.flowUnits.isSI
+        let factor = isSI ? 1.0 : (1.0 / 25.4)
+        if !timeSeries.contains(where: { $0.id == tsID }) {
+            timeSeries.append(SWMMTimeSeries(id: tsID, entries: [
+                ("0:00", 5.0 * factor), ("0:15", 18.0 * factor), ("0:30", 42.0 * factor),
+                ("0:45", 65.0 * factor), ("1:00", 35.0 * factor), ("1:15", 15.0 * factor),
+                ("1:30", 6.0 * factor), ("2:00", 0.0)
+            ]))
+        }
+        let rg = SWMMRainGage(id: "RG-1", format: "INTENSITY", interval: "0:15", scf: 1.0, seriesName: tsID)
+        rainGages.append(rg)
+        return rg.id
     }
 
     public func nextID(for kind: SWMMElementKind) -> String {
@@ -599,6 +750,7 @@ public struct SWMMModel: Hashable, Codable, Sendable {
         case .pump: prefix = "PMP-"; used = Set(allLinkIDs)
         case .orifice: prefix = "OR-"; used = Set(allLinkIDs)
         case .weir: prefix = "W-"; used = Set(allLinkIDs)
+        case .subcatchment: prefix = "SC-"; used = Set(subcatchments.map(\.id))
         }
         var n = 1
         while used.contains("\(prefix)\(n)") { n += 1 }
@@ -616,12 +768,15 @@ public struct SWMMModel: Hashable, Codable, Sendable {
         case .junction:
             junctions.removeAll { $0.id == sel.id }
             removeConnectedLinks(nodeID: sel.id)
+            reassignOrphanedSubcatchments(deletedNodeID: sel.id)
         case .outfall:
             outfalls.removeAll { $0.id == sel.id }
             removeConnectedLinks(nodeID: sel.id)
+            reassignOrphanedSubcatchments(deletedNodeID: sel.id)
         case .storage:
             storages.removeAll { $0.id == sel.id }
             removeConnectedLinks(nodeID: sel.id)
+            reassignOrphanedSubcatchments(deletedNodeID: sel.id)
         case .conduit:
             conduits.removeAll { $0.id == sel.id }
         case .pump:
@@ -630,6 +785,19 @@ public struct SWMMModel: Hashable, Codable, Sendable {
             orifices.removeAll { $0.id == sel.id }
         case .weir:
             weirs.removeAll { $0.id == sel.id }
+        case .subcatchment:
+            subcatchments.removeAll { $0.id == sel.id }
+        }
+    }
+
+    private mutating func reassignOrphanedSubcatchments(deletedNodeID: String) {
+        for i in subcatchments.indices where subcatchments[i].outlet == deletedNodeID {
+            if let center = SWMMSubcatchment.polygonCentroid(subcatchments[i].polygon),
+               let nearest = nearestNodeID(to: center) {
+                subcatchments[i].outlet = nearest
+            } else {
+                subcatchments[i].outlet = allNodeIDs.first ?? ""
+            }
         }
     }
 

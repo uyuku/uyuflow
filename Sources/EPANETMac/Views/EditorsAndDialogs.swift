@@ -241,6 +241,7 @@ struct ProjectSummarySheet: View {
                     GridRow { Text("Manholes:"); Text("\(state.swmmModel.junctions.count)").monospacedDigit().bold(); Text("Conduits:"); Text("\(state.swmmModel.conduits.count)").monospacedDigit().bold() }
                     GridRow { Text("Outfalls:"); Text("\(state.swmmModel.outfalls.count)").monospacedDigit().bold(); Text("Pumps:"); Text("\(state.swmmModel.pumps.count)").monospacedDigit().bold() }
                     GridRow { Text("Storage Units:"); Text("\(state.swmmModel.storages.count)").monospacedDigit().bold(); Text("Orifices / Weirs:"); Text("\(state.swmmModel.orifices.count + state.swmmModel.weirs.count)").monospacedDigit().bold() }
+                    GridRow { Text("Subcatchments:"); Text("\(state.swmmModel.subcatchments.count)").monospacedDigit().bold(); Text("Rain Gages:"); Text("\(state.swmmModel.rainGages.count)").monospacedDigit().bold() }
                     GridRow { Text("Flow Units:"); Text(state.swmmModel.options.flowUnits.rawValue).bold(); Text("Routing Model:"); Text(state.swmmModel.options.routingModel.rawValue).bold() }
                 }
                 .font(.system(size: 12))
@@ -359,6 +360,11 @@ struct MapDisplayOptionsSheet: View {
                     Toggle("Display Pump Symbols", isOn: $state.mapOptions.showPumpSymbols)
                     Toggle("Display Valve Symbols", isOn: $state.mapOptions.showValveSymbols)
                     Toggle("Dark Map Background", isOn: $state.mapOptions.darkCanvasBackground)
+                }
+                Section("SWMM Subcatchments / Zones") {
+                    Toggle("Display Subcatchment Polygons", isOn: $state.mapOptions.showSubcatchments)
+                    Toggle("Hatch Subcatchment Areas", isOn: $state.mapOptions.hatchSubcatchments)
+                        .disabled(!state.mapOptions.showSubcatchments)
                 }
             }
             .formStyle(.grouped)
@@ -521,7 +527,7 @@ struct FindDialogSheet: View {
         .onAppear {
             // Pre-fill ID if an element is currently selected on the map
             if state.engineMode == .swmm, let sel = state.swmmSelection {
-                mode = sel.kind.isNode ? .node : .link
+                mode = sel.kind.isLink ? .link : .node
                 queryID = sel.id
                 performFind()
             } else if state.engineMode == .epanet, let sel = state.selectedElement, sel.kind != .label {
@@ -546,6 +552,13 @@ struct FindDialogSheet: View {
         }
 
         if state.engineMode == .swmm {
+            if let sc = state.swmmModel.subcatchments.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                state.focusOnSWMMElement(kind: .subcatchment, id: sc.id)
+                relatedItems = sc.outlet.isEmpty ? [] : [FoundRelatedItem(id: sc.outlet, subtitle: "Outlet Node", isNode: true)]
+                statusMessage = "Found Subcatchment '\(sc.id)' (Area: \(String(format: "%.2f", sc.area)))."
+                isError = false
+                return
+            }
             if mode == .node {
                 guard let kind = state.swmmModel.nodeKind(trimmed) else {
                     relatedItems = []

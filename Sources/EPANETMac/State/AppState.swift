@@ -16,6 +16,7 @@ public enum MapTool: String, CaseIterable, Identifiable {
     case addPipe = "Add Pipe"
     case addPump = "Add Pump"
     case addValve = "Add Valve"
+    case addSubcatchment = "Add Subcatchment"
     case addLabel = "Add Label"
 
     public var id: String { rawValue }
@@ -34,6 +35,7 @@ public enum MapTool: String, CaseIterable, Identifiable {
         case .addPipe: return "line.diagonal"
         case .addPump: return "fan.fill"
         case .addValve: return "arrowtriangle.left.and.line.vertical.and.arrowtriangle.right"
+        case .addSubcatchment: return "pentagon"
         case .addLabel: return "textformat"
         }
     }
@@ -67,8 +69,16 @@ public enum MapUnderlayMode: String, CaseIterable, Identifiable {
     case standard = "Apple Maps (Standard)"
     case hybrid = "Apple Maps (Hybrid)"
     case satellite = "Apple Maps (Satellite)"
+    case openStreetMap = "OpenStreetMap"
 
     public var id: String { rawValue }
+
+    public var usesAppleMapKit: Bool {
+        switch self {
+        case .standard, .hybrid, .satellite: return true
+        case .none, .openStreetMap: return false
+        }
+    }
 }
 
 public enum ArrowStyle: String, CaseIterable, Identifiable {
@@ -91,6 +101,8 @@ public struct MapDisplayOptions: Equatable {
     public var showLinkIDs: Bool = false
     public var showLinkValues: Bool = false
     public var showMapLabels: Bool = true
+    public var showSubcatchments: Bool = true
+    public var hatchSubcatchments: Bool = true
     public var flowArrowStyle: ArrowStyle = .filled
     public var flowArrowSize: Double = 7.5
     public var showTankSymbols: Bool = true
@@ -136,6 +148,7 @@ public enum ActiveSheet: Identifiable {
     case tableDialog
     case kmlImport
     case kmlExport
+    case dxfImport
     case dxfExport
     case mapAreaAutoBuild
     case resilienceAnalyzer
@@ -166,6 +179,7 @@ public enum ActiveSheet: Identifiable {
         case .tableDialog: return "table"
         case .kmlImport: return "kml-import"
         case .kmlExport: return "kml"
+        case .dxfImport: return "dxf-import"
         case .dxfExport: return "dxf"
         case .mapAreaAutoBuild: return "map-area-auto-build"
         case .resilienceAnalyzer: return "resilience"
@@ -197,6 +211,7 @@ public final class AppState: ObservableObject {
     @Published public var swmmLinkParam: SWMMLinkParameter = .capacity
     @Published public var swmmUndoStack: [SWMMModel] = []
     @Published public var swmmRedoStack: [SWMMModel] = []
+    @Published public var showSWMM2DMesh: Bool = true
     @Published public var lastSWMMAutoDesignResult: SWMMAutoDesignResult? = nil
     @Published public var lastEPANETAutoDesignResult: EPANETAutoDesignResult? = nil
 
@@ -243,6 +258,7 @@ public final class AppState: ObservableObject {
     @Published public var regionSelectedLinks: Set<String> = []
     @Published public var pendingLinkStartNode: String? = nil
     @Published public var pendingLinkVertices: [Point2D] = []
+    @Published public var pendingSubcatchmentVertices: [Point2D] = []
     @Published public var activeTrace: NetworkTraceResult? = nil
     @Published public var lastReviewReport: NetworkReviewReport? = nil
 
@@ -359,6 +375,14 @@ public final class AppState: ObservableObject {
         return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    public func epanetSampleURLs() -> [URL] {
+        sampleURLs().filter { !SWMMINPCodec.isSWMMINP(url: $0) }
+    }
+
+    public func swmmSampleURLs() -> [URL] {
+        sampleURLs().filter { SWMMINPCodec.isSWMMINP(url: $0) }
+    }
+
     private func loadInitialSampleIfAvailable() {
         if let net1 = sampleURLs().first(where: { $0.lastPathComponent == "Net1.inp" }) {
             openFile(url: net1, autoRun: true)
@@ -433,6 +457,7 @@ public final class AppState: ObservableObject {
         regionSelectedLinks.removeAll()
         pendingLinkStartNode = nil
         pendingLinkVertices.removeAll()
+        pendingSubcatchmentVertices.removeAll()
         activeTrace = nil
         lastReviewReport = nil
         lastExtractedOSMData = nil
@@ -509,6 +534,7 @@ public final class AppState: ObservableObject {
                 lastExtractedOSMData = nil
                 pendingLinkStartNode = nil
                 pendingLinkVertices.removeAll()
+                pendingSubcatchmentVertices.removeAll()
                 currentPeriod = 0
                 isDirty = false
                 lastRunMessage = "Loaded SWMM \(url.lastPathComponent) — Ready to Run"
@@ -535,6 +561,7 @@ public final class AppState: ObservableObject {
             lastExtractedOSMData = nil
             pendingLinkStartNode = nil
             pendingLinkVertices.removeAll()
+            pendingSubcatchmentVertices.removeAll()
             currentPeriod = 0
             isDirty = false
             lastRunMessage = isBinaryNET
@@ -685,6 +712,80 @@ public final class AppState: ObservableObject {
             } catch {
                 presentAlert(title: "GeoJSON Export Failed", message: error.localizedDescription)
             }
+        }
+    }
+
+    public func exportGeoPackagePanel() {
+        let panel = NSSavePanel()
+        panel.title = "Export OGC GeoPackage (.gpkg)"
+        let defaultName = engineMode == .swmm ? "SWMM_Network" : "Network"
+        panel.nameFieldStringValue = (currentFileURL?.deletingPathExtension().lastPathComponent ?? defaultName) + ".gpkg"
+        panel.allowedContentTypes = [UTType(filenameExtension: "gpkg") ?? .data]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let exporter = GeoPackageExporter()
+                if engineMode == .swmm {
+                    try exporter.exportSWMM(
+                        model: swmmModel,
+                        results: swmmResults,
+                        crs: projectCRS,
+                        period: currentPeriod,
+                        to: url
+                    )
+                } else {
+                    try exporter.exportEPANET(
+                        model: model,
+                        results: results,
+                        crs: projectCRS,
+                        period: currentPeriod,
+                        to: url
+                    )
+                }
+                lastRunMessage = "Exported GeoPackage \(url.lastPathComponent)"
+            } catch {
+                presentAlert(title: "GeoPackage Export Failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    public func importGeoPackagePanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import OGC GeoPackage (.gpkg)"
+        panel.allowedContentTypes = [UTType(filenameExtension: "gpkg") ?? .data]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let imported = try GeoPackageImporter().importGeoPackage(from: url, targetCRS: projectCRS)
+            stopPlayback()
+            switch imported.network {
+            case .swmm(let m):
+                engineMode = .swmm
+                swmmUndoStack.removeAll()
+                swmmRedoStack.removeAll()
+                swmmModel = m
+                swmmResults = nil
+                lastSWMMAutoDesignResult = nil
+                swmmSelection = nil
+                projectCRS = CoordinateTransform.guessCRS(for: m)
+            case .epanet(let m):
+                engineMode = .epanet
+                undoStack.removeAll()
+                redoStack.removeAll()
+                model = m
+                results = nil
+                lastEPANETAutoDesignResult = nil
+                selectedElement = nil
+                projectCRS = CoordinateTransform.guessCRS(for: m)
+            }
+            currentFileURL = nil
+            activeTrace = nil
+            lastReviewReport = nil
+            currentPeriod = 0
+            isDirty = true
+            lastRunMessage = imported.summary
+            requestFullExtent()
+        } catch {
+            presentAlert(title: "GeoPackage Import Failed", message: error.localizedDescription)
         }
     }
 
@@ -877,7 +978,10 @@ public final class AppState: ObservableObject {
                     self.regionSelectedNodes.removeAll()
                     self.regionSelectedLinks.removeAll()
                     if let sel = self.swmmSelection {
-                        let exists = sel.kind.isNode ? res.model.allNodeIDs.contains(sel.id) : res.model.allLinkIDs.contains(sel.id)
+                        let exists: Bool
+                        if sel.kind.isNode { exists = res.model.allNodeIDs.contains(sel.id) }
+                        else if sel.kind.isLink { exists = res.model.allLinkIDs.contains(sel.id) }
+                        else { exists = res.model.subcatchments.contains(where: { $0.id == sel.id }) }
                         if !exists { self.swmmSelection = nil }
                     }
                     self.isDirty = true
@@ -949,6 +1053,32 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func fixClosedValveIsolatedSectors(onComplete: (() -> Void)? = nil) {
+        guard engineMode == .epanet else { return }
+        let fixRes = NetworkReviewer.fixClosedValveIsolatedSectors(model: model, results: results)
+        if fixRes.addedBypassPipeIDs.isEmpty {
+            lastRunMessage = fixRes.summary
+            onComplete?()
+            return
+        }
+        mutateModel { m in
+            m = fixRes.model
+        }
+        lastRunMessage = fixRes.summary
+        let snapshot = model
+        isRunningSimulation = true
+        Task.detached(priority: .userInitiated) {
+            let simResults = EpanetEngine().run(model: snapshot)
+            await MainActor.run {
+                self.isRunningSimulation = false
+                self.results = simResults
+                self.currentPeriod = 0
+                self.lastRunMessage = "\(fixRes.summary) — re-simulated (\(simResults.warnings.count) warning(s))"
+                onComplete?()
+            }
+        }
+    }
+
     public func generateStormwaterSubcatchments(returnPeriodYears: Int = 10) {
         guard engineMode == .swmm else { return }
         guard !swmmModel.junctions.isEmpty else {
@@ -978,6 +1108,24 @@ public final class AppState: ObservableObject {
             m.timeSeries.removeAll { $0.id.hasPrefix("IDF-") }
         }
         lastRunMessage = "Cleared stormwater subcatchments"
+    }
+
+    public func generateSWMM2DFloodMesh(cols: Int = 14, rows: Int = 10) {
+        guard engineMode == .swmm, !swmmModel.allNodeIDs.isEmpty else { return }
+        let mesh = SWMMSurfaceMesh.generateOverlandMesh(for: swmmModel, cols: cols, rows: rows)
+        mutateSWMM { m in
+            m.surfaceMesh = mesh
+        }
+        showSWMM2DMesh = true
+        lastRunMessage = "Generated 2D surface mesh (\(mesh.vertices.count) vertices, \(mesh.triangles.count) triangles, \(mesh.couplings.count) 1D couplings)"
+    }
+
+    public func clearSWMM2DMesh() {
+        guard engineMode == .swmm, !swmmModel.surfaceMesh.isEmpty else { return }
+        mutateSWMM { m in
+            m.surfaceMesh = SWMMSurfaceMesh()
+        }
+        lastRunMessage = "Cleared 2D surface mesh"
     }
 
     // MARK: - Playback Controls (Browser -> Map -> Time)
@@ -1027,7 +1175,7 @@ public final class AppState: ObservableObject {
     }
 
     public func zoomBy(_ factor: Double) {
-        if mapUnderlayMode != .none {
+        if mapUnderlayMode.usesAppleMapKit {
             mapZoomRequest = (mapZoomRequest.token + 1, factor)
         } else {
             zoomScale = max(0.15, min(40.0, zoomScale * factor))
@@ -1115,7 +1263,47 @@ public final class AppState: ObservableObject {
                 )
                 centerOnWorldPoint = mid
             }
+        } else if kind == .subcatchment,
+                  let sc = swmmModel.subcatchments.first(where: { $0.id == id }),
+                  let center = SWMMSubcatchment.polygonCentroid(sc.polygon) {
+            centerOnWorldPoint = center
         }
+    }
+
+    public func finishPendingSubcatchment() {
+        guard engineMode == .swmm, pendingSubcatchmentVertices.count >= 3 else { return }
+        let poly = pendingSubcatchmentVertices
+        pendingSubcatchmentVertices.removeAll()
+        let isSI = swmmModel.options.flowUnits.isSI
+        let area = SWMMSubcatchment.computedArea(polygon: poly, isSI: isSI, crs: projectCRS)
+        let width = SWMMSubcatchment.suggestedWidth(areaInModelUnits: area, isSI: isSI)
+        let centroid = SWMMSubcatchment.polygonCentroid(poly) ?? poly[0]
+        let outletID = swmmModel.nearestNodeID(to: centroid) ?? swmmModel.allNodeIDs.first ?? ""
+        var newID = ""
+        mutateSWMM { m in
+            let rgID = m.ensureDefaultRainGage()
+            newID = m.nextID(for: .subcatchment)
+            let sc = SWMMSubcatchment(
+                id: newID,
+                rainGage: rgID,
+                outlet: outletID,
+                area: area,
+                impervPct: 60.0,
+                width: width,
+                slopePct: 2.0,
+                polygon: poly
+            )
+            m.subcatchments.append(sc)
+        }
+        swmmSelection = SWMMSelection(kind: .subcatchment, id: newID)
+        mapOptions.showSubcatchments = true
+        let unit = isSI ? "ha" : "ac"
+        lastRunMessage = String(format: "Added subcatchment %@ (%.3f %@, outlet %@)", newID, area, unit, outletID.isEmpty ? "none" : outletID)
+    }
+
+    public func cancelPendingSubcatchment() {
+        pendingSubcatchmentVertices.removeAll()
+        lastRunMessage = "Cancelled subcatchment drawing"
     }
 
     // MARK: - Network Review, Flow Trace & Reverse Link
@@ -1297,6 +1485,10 @@ public final class AppState: ObservableObject {
     public func handleEscapeKey() {
         if activeSheet != nil {
             activeSheet = nil
+            return
+        }
+        if !pendingSubcatchmentVertices.isEmpty {
+            cancelPendingSubcatchment()
             return
         }
         if pendingLinkStartNode != nil {

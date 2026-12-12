@@ -17,6 +17,7 @@ public struct DXFExportOptions: Sendable {
     public var includeBuildingLabels: Bool = true
     public var includeRoads: Bool = true
     public var includeRoadNames: Bool = true
+    public var includeSubcatchments: Bool = true
     public var includePipeLabels: Bool = true
     public var includeNodeLabels: Bool = true
     public var includeHydraulicResults: Bool = true
@@ -43,6 +44,8 @@ public struct DXFBillOfQuantities: Sendable {
     public var valveOrControlCount: Int
     public var isolationValveCount: Int = 0
     public var hydrantCount: Int
+    public var subcatchmentCount: Int = 0
+    public var totalSubcatchmentAreaHa: Double = 0
     public var buildingCountsByCategory: [OSMBuildingCategory: Int]
 
     public var totalBuildings: Int {
@@ -92,6 +95,10 @@ public struct DXFBillOfQuantities: Sendable {
         }
         if valveOrControlCount > 0 {
             lines.append(String(format: "Appurtenances,%@,-,%d,ea", locale: posix, isSWMM ? "Orifices & Weirs" : "Control Valves", valveOrControlCount))
+        }
+        if isSWMM && subcatchmentCount > 0 {
+            lines.append(String(format: "Hydrology,Stormwater Subcatchments,UYU_SUBCATCHMENTS,%d,ea", locale: posix, subcatchmentCount))
+            lines.append(String(format: "Hydrology,Total Subcatchment Area,Catchment Polygons,%.2f,ha", locale: posix, totalSubcatchmentAreaHa))
         }
         for cat in OSMBuildingCategory.allCases {
             let cnt = buildingCountsByCategory[cat] ?? 0
@@ -243,6 +250,10 @@ public struct DXFExporter: Sendable {
         var bldgCounts: [OSMBuildingCategory: Int] = [:]
         for b in projectedBuildings { bldgCounts[b.category, default: 0] += 1 }
 
+        let areaToHa = isSI ? 1.0 : 0.40468564224
+        let scCount = options.includeSubcatchments ? swmmModel.subcatchments.count : 0
+        let scAreaHa = options.includeSubcatchments ? swmmModel.subcatchments.reduce(0.0) { $0 + $1.area * areaToHa } : 0.0
+
         return DXFBillOfQuantities(
             isSWMM: true,
             mainLengthsByDiameterMM: byDN,
@@ -256,6 +267,8 @@ public struct DXFExporter: Sendable {
             pumpCount: swmmModel.pumps.count,
             valveOrControlCount: swmmModel.orifices.count + swmmModel.weirs.count,
             hydrantCount: 0,
+            subcatchmentCount: scCount,
+            totalSubcatchmentAreaHa: scAreaHa,
             buildingCountsByCategory: bldgCounts
         )
     }
@@ -497,6 +510,10 @@ public struct DXFExporter: Sendable {
         var bldgCounts: [OSMBuildingCategory: Int] = [:]
         for b in projectedBuildings { bldgCounts[b.category, default: 0] += 1 }
 
+        let areaToHa = isSI ? 1.0 : 0.40468564224
+        let scCount = options.includeSubcatchments ? model.subcatchments.count : 0
+        let scAreaHa = options.includeSubcatchments ? model.subcatchments.reduce(0.0) { $0 + $1.area * areaToHa } : 0.0
+
         let boq = DXFBillOfQuantities(
             isSWMM: true,
             mainLengthsByDiameterMM: byDN,
@@ -510,10 +527,13 @@ public struct DXFExporter: Sendable {
             pumpCount: model.pumps.count,
             valveOrControlCount: model.orifices.count + model.weirs.count,
             hydrantCount: 0,
+            subcatchmentCount: scCount,
+            totalSubcatchmentAreaHa: scAreaHa,
             buildingCountsByCategory: bldgCounts
         )
 
-        let bounds = computeWorldBounds(nodeCoords: Array(coords.values), buildings: projectedBuildings, roads: osmData?.roads ?? [], crs: crs)
+        let scPoints = options.includeSubcatchments ? model.subcatchments.flatMap(\.polygon) : []
+        let bounds = computeWorldBounds(nodeCoords: Array(coords.values), buildings: projectedBuildings, roads: osmData?.roads ?? [], crs: crs, extraPoints: scPoints)
         let baseScale = max(0.85, min(1.8, max(bounds.width, bounds.height) / 750.0))
         let textH = 1.45 * baseScale
         let pipeTextH = 1.25 * baseScale
@@ -528,6 +548,19 @@ public struct DXFExporter: Sendable {
         }
         if options.includeBuildings && !projectedBuildings.isEmpty {
             drawBuildings(writer: &w, buildings: projectedBuildings, includeLabels: options.includeBuildingLabels, textHeight: 1.4 * baseScale)
+        }
+        if options.includeSubcatchments && !model.subcatchments.isEmpty {
+            let areaUnit = isSI ? "ha" : "ac"
+            for sc in model.subcatchments where sc.polygon.count >= 3 {
+                w.addPolyline(sc.polygon, layer: "UYU_SUBCATCHMENTS", closed: true)
+                if let centroid = SWMMSubcatchment.polygonCentroid(sc.polygon) {
+                    if let outletPt = coords[sc.outlet] {
+                        w.addLine(from: centroid, to: outletPt, layer: "UYU_SUBCATCHMENT_OUTLETS")
+                    }
+                    let lbl = String(format: "%@ %.2f%@ %.0f%%", locale: Self.posix, sc.id, sc.area, areaUnit, sc.impervPct)
+                    w.addText(lbl, at: centroid, height: textH * 0.95, rotationDeg: 0, layer: "UYU_SUBCATCHMENT_LABELS")
+                }
+            }
         }
         if options.includeServiceLaterals && !laterals.isEmpty {
             drawServiceLaterals(writer: &w, laterals: laterals, isSWMM: true, symbolScale: nodeR * 0.55)
@@ -764,10 +797,14 @@ public struct DXFExporter: Sendable {
         return deg
     }
 
-    private func computeWorldBounds(nodeCoords: [Point2D], buildings: [ProjectedBuilding], roads: [OSMRoadWay], crs: CRSDefinition) -> BoundingBox {
+    private func computeWorldBounds(nodeCoords: [Point2D], buildings: [ProjectedBuilding], roads: [OSMRoadWay], crs: CRSDefinition, extraPoints: [Point2D] = []) -> BoundingBox {
         var minX = Double.infinity, minY = Double.infinity
         var maxX = -Double.infinity, maxY = -Double.infinity
         for p in nodeCoords {
+            minX = min(minX, p.x); minY = min(minY, p.y)
+            maxX = max(maxX, p.x); maxY = max(maxY, p.y)
+        }
+        for p in extraPoints {
             minX = min(minX, p.x); minY = min(minY, p.y)
             maxX = max(maxX, p.x); maxY = max(maxY, p.y)
         }
@@ -939,6 +976,9 @@ public struct DXFExporter: Sendable {
             boqRows.append("Isolation Gate Valves (N-1): \(boq.isolationValveCount) ea")
         }
         boqRows.append("\(boq.isSWMM ? "Manholes" : "Junctions"): \(boq.junctionCount) ea  |  \(boq.isSWMM ? "Outfalls" : "Reservoirs"): \(boq.reservoirOrOutfallCount) ea")
+        if boq.isSWMM && boq.subcatchmentCount > 0 {
+            boqRows.append(String(format: "Subcatchments: %d ea (%.2f ha)", locale: Self.posix, boq.subcatchmentCount, boq.totalSubcatchmentAreaHa))
+        }
         if boq.totalBuildings > 0 {
             let hosp = boq.buildingCountsByCategory[.hospital] ?? 0
             let sch = boq.buildingCountsByCategory[.school] ?? 0
@@ -1078,29 +1118,32 @@ private struct DXFWriter {
         addLType(name: "CENTER", desc: "Center ____ _ ____", pattern: [4.0, -1.0, 1.0, -1.0])
         pair(0, "ENDTAB")
 
-        // LAYER table (20 municipal layers with ACI color codes)
+        // LAYER table (24 municipal layers with ACI color codes)
         let layers: [(name: String, color: Int, ltype: String)] = [
-            ("UYU_PIPES_MAINS", 5, "CONTINUOUS"),        // Blue
-            ("UYU_PIPES_LATERALS", 4, "DASHED"),         // Cyan dashed
-            ("UYU_JUNCTIONS", 3, "CONTINUOUS"),          // Green
-            ("UYU_RESERVOIRS", 150, "CONTINUOUS"),       // Deep Blue
-            ("UYU_TANKS", 94, "CONTINUOUS"),             // Teal
-            ("UYU_PUMPS", 30, "CONTINUOUS"),             // Orange
-            ("UYU_VALVES", 200, "CONTINUOUS"),           // Purple
-            ("UYU_ISOLATION_VALVES", 140, "CONTINUOUS"), // Steel Blue
-            ("UYU_HYDRANTS", 1, "CONTINUOUS"),           // Red
-            ("UYU_METERS", 40, "CONTINUOUS"),            // Amber
-            ("UYU_ROADS", 9, "CONTINUOUS"),              // Light Gray
-            ("UYU_ROAD_NAMES", 8, "CONTINUOUS"),         // Dark Gray
-            ("UYU_BLDG_RESIDENTIAL", 8, "CONTINUOUS"),   // Gray
-            ("UYU_BLDG_SCHOOLS", 2, "CONTINUOUS"),       // Yellow
-            ("UYU_BLDG_HOTELS", 6, "CONTINUOUS"),        // Magenta
-            ("UYU_BLDG_HOSPITALS", 1, "CONTINUOUS"),     // Red
-            ("UYU_BLDG_COMMERCIAL", 4, "CONTINUOUS"),    // Cyan
-            ("UYU_LABELS_PIPES", 7, "CONTINUOUS"),       // White/Black
-            ("UYU_LABELS_NODES", 7, "CONTINUOUS"),       // White/Black
-            ("UYU_GRID_COORDS", 8, "CENTER"),            // Gray Centerline
-            ("UYU_TITLE_BLOCK", 7, "CONTINUOUS")         // White/Black
+            ("UYU_PIPES_MAINS", 5, "CONTINUOUS"),          // Blue
+            ("UYU_PIPES_LATERALS", 4, "DASHED"),           // Cyan dashed
+            ("UYU_JUNCTIONS", 3, "CONTINUOUS"),            // Green
+            ("UYU_RESERVOIRS", 150, "CONTINUOUS"),         // Deep Blue
+            ("UYU_TANKS", 94, "CONTINUOUS"),               // Teal
+            ("UYU_PUMPS", 30, "CONTINUOUS"),               // Orange
+            ("UYU_VALVES", 200, "CONTINUOUS"),             // Purple
+            ("UYU_ISOLATION_VALVES", 140, "CONTINUOUS"),   // Steel Blue
+            ("UYU_HYDRANTS", 1, "CONTINUOUS"),             // Red
+            ("UYU_METERS", 40, "CONTINUOUS"),              // Amber
+            ("UYU_SUBCATCHMENTS", 4, "CONTINUOUS"),        // Cyan closed polygons
+            ("UYU_SUBCATCHMENT_OUTLETS", 130, "DASHED"),   // Teal dashed outlet leaders
+            ("UYU_SUBCATCHMENT_LABELS", 7, "CONTINUOUS"),  // White/Black centroid labels
+            ("UYU_ROADS", 9, "CONTINUOUS"),                // Light Gray
+            ("UYU_ROAD_NAMES", 8, "CONTINUOUS"),           // Dark Gray
+            ("UYU_BLDG_RESIDENTIAL", 8, "CONTINUOUS"),     // Gray
+            ("UYU_BLDG_SCHOOLS", 2, "CONTINUOUS"),         // Yellow
+            ("UYU_BLDG_HOTELS", 6, "CONTINUOUS"),          // Magenta
+            ("UYU_BLDG_HOSPITALS", 1, "CONTINUOUS"),       // Red
+            ("UYU_BLDG_COMMERCIAL", 4, "CONTINUOUS"),      // Cyan
+            ("UYU_LABELS_PIPES", 7, "CONTINUOUS"),         // White/Black
+            ("UYU_LABELS_NODES", 7, "CONTINUOUS"),         // White/Black
+            ("UYU_GRID_COORDS", 8, "CENTER"),              // Gray Centerline
+            ("UYU_TITLE_BLOCK", 7, "CONTINUOUS")           // White/Black
         ]
         pair(0, "TABLE")
         pair(2, "LAYER")

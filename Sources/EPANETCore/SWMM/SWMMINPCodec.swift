@@ -11,7 +11,7 @@ public struct SWMMINPCodec {
 
     public static func isSWMMINP(text: String) -> Bool {
         let upper = text.uppercased()
-        return upper.contains("[CONDUITS]") || upper.contains("[OUTFALLS]") || upper.contains("[XSECTIONS]")
+        return upper.contains("[CONDUITS]") || upper.contains("[OUTFALLS]") || upper.contains("[XSECTIONS]") || upper.contains("[SUBCATCHMENTS]")
     }
 
     public func parse(url: URL) throws -> SWMMModel {
@@ -251,6 +251,8 @@ public struct SWMMINPCodec {
                         model.junctions[i].baseInflow = base
                         model.junctions[i].inflowTimeSeries = ""
                     }
+                } else {
+                    model.extraSections["INFLOWS", default: []].append(rawLine)
                 }
 
             case "TIMESERIES":
@@ -285,6 +287,33 @@ public struct SWMMINPCodec {
                     model.conduits[i].vertices.append(Point2D(x: x, y: y))
                 }
 
+            case "2D_VERTICES":
+                guard tokens.count >= 3, let x = Double(tokens[0]), let y = Double(tokens[1]), let z = Double(tokens[2]) else { continue }
+                let tag = tokens.count > 3 ? tokens[3] : ""
+                model.surfaceMesh.vertices.append(SWMM2DVertex(x: x, y: y, z: z, tag: tag))
+
+            case "2D_TRIANGLES":
+                guard tokens.count >= 3, let v1 = Int(tokens[0]), let v2 = Int(tokens[1]), let v3 = Int(tokens[2]) else { continue }
+                let n = tokens.count > 3 ? (Double(tokens[3]) ?? 0.025) : 0.025
+                let tag = tokens.count > 4 ? tokens[4] : ""
+                model.surfaceMesh.triangles.append(SWMM2DTriangle(v1: v1, v2: v2, v3: v3, manningsN: n, tag: tag))
+
+            case "2D_VERTEX_NODE_MAP":
+                guard tokens.count >= 2, let vIdx = Int(tokens[0]) else { continue }
+                let cd = tokens.count > 2 ? (Double(tokens[2]) ?? 0.65) : 0.65
+                let area = tokens.count > 3 ? (Double(tokens[3]) ?? 2.0) : 2.0
+                model.surfaceMesh.couplings.append(SWMM2DCoupling(targetIndex: vIdx, targetTag: "", nodeID: tokens[1], cd: cd, area: area, isTriangle: false))
+
+            case "2D_TRIANGLE_NODE_MAP":
+                guard tokens.count >= 2 else { continue }
+                let cd = tokens.count > 2 ? (Double(tokens[2]) ?? 0.65) : 0.65
+                let area = tokens.count > 3 ? (Double(tokens[3]) ?? 2.0) : 2.0
+                if let tIdx = Int(tokens[0]) {
+                    model.surfaceMesh.couplings.append(SWMM2DCoupling(targetIndex: tIdx, targetTag: "", nodeID: tokens[1], cd: cd, area: area, isTriangle: true))
+                } else {
+                    model.surfaceMesh.couplings.append(SWMM2DCoupling(targetIndex: -1, targetTag: tokens[0], nodeID: tokens[1], cd: cd, area: area, isTriangle: true))
+                }
+
             case "REPORT":
                 break
 
@@ -297,11 +326,11 @@ public struct SWMMINPCodec {
         return model
     }
 
-    public func write(_ model: SWMMModel, to url: URL) throws {
-        try serialize(model).write(to: url, atomically: true, encoding: .utf8)
+    public func write(_ model: SWMMModel, to url: URL, include2DSections: Bool = true) throws {
+        try serialize(model, include2DSections: include2DSections).write(to: url, atomically: true, encoding: .utf8)
     }
 
-    public func serialize(_ model: SWMMModel) -> String {
+    public func serialize(_ model: SWMMModel, include2DSections: Bool = true) -> String {
         var out: [String] = []
 
         out.append("[TITLE]")
@@ -343,10 +372,14 @@ public struct SWMMINPCodec {
         }
 
         if !model.subcatchments.isEmpty {
+            let fallbackGage = model.rainGages.first?.id ?? "*"
+            let fallbackOutlet = model.allNodeIDs.first ?? "*"
             out.append("[SUBCATCHMENTS]")
             out.append(";;Name\tRainGage\tOutlet\tArea\t%Imperv\tWidth\t%Slope\tCurbLen")
             for sc in model.subcatchments {
-                out.append("\(sc.id)\t\(sc.rainGage)\t\(sc.outlet)\t\(fmt(sc.area))\t\(fmt(sc.impervPct))\t\(fmt(sc.width))\t\(fmt(sc.slopePct))\t\(fmt(sc.curbLength))")
+                let gage = sc.rainGage.trimmingCharacters(in: .whitespaces).isEmpty ? fallbackGage : sc.rainGage
+                let outlet = sc.outlet.trimmingCharacters(in: .whitespaces).isEmpty ? fallbackOutlet : sc.outlet
+                out.append("\(sc.id)\t\(gage)\t\(outlet)\t\(fmt(sc.area))\t\(fmt(sc.impervPct))\t\(fmt(sc.width))\t\(fmt(sc.slopePct))\t\(fmt(sc.curbLength))")
             }
             out.append("")
 
@@ -436,14 +469,22 @@ public struct SWMMINPCodec {
         }
         out.append("")
 
+        if let pollLines = model.extraSections["POLLUTANTS"], !pollLines.isEmpty {
+            out.append("[POLLUTANTS]")
+            out.append(contentsOf: pollLines)
+            out.append("")
+        }
+
         let inflowNodes = model.junctions.filter { $0.baseInflow != 0 || !$0.inflowTimeSeries.isEmpty }
-        if !inflowNodes.isEmpty {
+        let extraInflowLines = model.extraSections["INFLOWS"] ?? []
+        if !inflowNodes.isEmpty || !extraInflowLines.isEmpty {
             out.append("[INFLOWS]")
             out.append(";;Node\tConstituent\tTimeSeries\tType\tMfactor\tSfactor\tBaseline")
             for j in inflowNodes {
                 let ts = j.inflowTimeSeries.isEmpty ? "\"\"" : j.inflowTimeSeries
                 out.append("\(j.id)\tFLOW\t\(ts)\tFLOW\t1.0\t1.0\t\(fmt(j.baseInflow))")
             }
+            out.append(contentsOf: extraInflowLines)
             out.append("")
         }
 
@@ -486,7 +527,47 @@ public struct SWMMINPCodec {
             out.append("")
         }
 
-        for (sec, secLines) in model.extraSections.sorted(by: { $0.key < $1.key }) {
+        if include2DSections && !model.surfaceMesh.isEmpty {
+            out.append("[2D_VERTICES]")
+            out.append(";;X\tY\tZ\tTAG")
+            for v in model.surfaceMesh.vertices {
+                let tagStr = v.tag.isEmpty ? "" : "\t\(v.tag)"
+                out.append("\(fmt(v.x))\t\(fmt(v.y))\t\(fmt(v.z))\(tagStr)")
+            }
+            out.append("")
+
+            out.append("[2D_TRIANGLES]")
+            out.append(";;V1\tV2\tV3\tMANNINGS_N\tTAG")
+            for t in model.surfaceMesh.triangles {
+                let tagStr = t.tag.isEmpty ? "" : "\t\(t.tag)"
+                out.append("\(t.v1)\t\(t.v2)\t\(t.v3)\t\(fmt(t.manningsN))\(tagStr)")
+            }
+            out.append("")
+
+            let vCouplings = model.surfaceMesh.couplings.filter { !$0.isTriangle }
+            if !vCouplings.isEmpty {
+                out.append("[2D_VERTEX_NODE_MAP]")
+                out.append(";;VERTEX\tSWMM_NODE\tCD\tAREA")
+                for c in vCouplings {
+                    out.append("\(c.targetIndex)\t\(c.nodeID)\t\(fmt(c.cd))\t\(fmt(c.area))")
+                }
+                out.append("")
+            }
+
+            let tCouplings = model.surfaceMesh.couplings.filter { $0.isTriangle }
+            if !tCouplings.isEmpty {
+                out.append("[2D_TRIANGLE_NODE_MAP]")
+                out.append(";;TRIANGLE_OR_TAG\tSWMM_NODE\tCD\tAREA")
+                for c in tCouplings {
+                    let target = c.targetIndex >= 0 ? "\(c.targetIndex)" : c.targetTag
+                    out.append("\(target)\t\(c.nodeID)\t\(fmt(c.cd))\t\(fmt(c.area))")
+                }
+                out.append("")
+            }
+        }
+
+        for (sec, secLines) in model.extraSections.sorted(by: { $0.key < $1.key }) where sec != "POLLUTANTS" && sec != "INFLOWS" {
+            if !include2DSections && sec.hasPrefix("2D_") { continue }
             out.append("[\(sec)]")
             out.append(contentsOf: secLines)
             out.append("")

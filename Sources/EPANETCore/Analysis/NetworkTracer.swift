@@ -36,15 +36,96 @@ public struct HGLProfilePoint: Identifiable, Hashable, Sendable {
     public let distance: Double
     public let elevation: Double
     public let hgl: Double?
+    public let egl: Double?
     public let crownElevation: Double?
+    public let pipeCrownElevation: Double?
+    public let lateralInflow: Double?
+    public let totalInflow: Double?
+    public let flooding: Double?
+    public let isFlooded: Bool
+    public let isSurcharged: Bool
+    public let pollutantValues: [String: Double]
 
-    public init(nodeID: String, distance: Double, elevation: Double, hgl: Double?, crownElevation: Double? = nil) {
+    public init(
+        nodeID: String,
+        distance: Double,
+        elevation: Double,
+        hgl: Double?,
+        egl: Double? = nil,
+        crownElevation: Double? = nil,
+        pipeCrownElevation: Double? = nil,
+        lateralInflow: Double? = nil,
+        totalInflow: Double? = nil,
+        flooding: Double? = nil,
+        isFlooded: Bool = false,
+        isSurcharged: Bool = false,
+        pollutantValues: [String: Double] = [:]
+    ) {
         self.id = "\(nodeID)-\(Int(distance * 100))"
         self.nodeID = nodeID
         self.distance = distance
         self.elevation = elevation
         self.hgl = hgl
+        self.egl = egl
         self.crownElevation = crownElevation
+        self.pipeCrownElevation = pipeCrownElevation
+        self.lateralInflow = lateralInflow
+        self.totalInflow = totalInflow
+        self.flooding = flooding
+        self.isFlooded = isFlooded
+        self.isSurcharged = isSurcharged
+        self.pollutantValues = pollutantValues
+    }
+}
+
+public struct HGLProfileLinkSegment: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let linkID: String
+    public let fromNode: String
+    public let toNode: String
+    public let fromDistance: Double
+    public let toDistance: Double
+    public let fromInvert: Double
+    public let toInvert: Double
+    public let fromCrown: Double
+    public let toCrown: Double
+    public let diameter: Double
+    public let flow: Double?
+    public let velocity: Double?
+    public let fullness: Double?
+    public let pollutantValues: [String: Double]
+
+    public init(
+        linkID: String,
+        fromNode: String,
+        toNode: String,
+        fromDistance: Double,
+        toDistance: Double,
+        fromInvert: Double,
+        toInvert: Double,
+        fromCrown: Double,
+        toCrown: Double,
+        diameter: Double,
+        flow: Double? = nil,
+        velocity: Double? = nil,
+        fullness: Double? = nil,
+        pollutantValues: [String: Double] = [:]
+    ) {
+        self.id = "\(linkID)-\(Int(fromDistance * 10))"
+        self.linkID = linkID
+        self.fromNode = fromNode
+        self.toNode = toNode
+        self.fromDistance = fromDistance
+        self.toDistance = toDistance
+        self.fromInvert = fromInvert
+        self.toInvert = toInvert
+        self.fromCrown = fromCrown
+        self.toCrown = toCrown
+        self.diameter = diameter
+        self.flow = flow
+        self.velocity = velocity
+        self.fullness = fullness
+        self.pollutantValues = pollutantValues
     }
 }
 
@@ -53,6 +134,27 @@ public struct HGLProfilePath: Sendable {
     public let linkIDs: [String]
     public let totalLength: Double
     public let points: [HGLProfilePoint]
+    public let segments: [HGLProfileLinkSegment]
+    public let pollutantNames: [String]
+    public let pollutantUnits: [String]
+
+    public init(
+        nodeIDs: [String],
+        linkIDs: [String],
+        totalLength: Double,
+        points: [HGLProfilePoint],
+        segments: [HGLProfileLinkSegment] = [],
+        pollutantNames: [String] = [],
+        pollutantUnits: [String] = []
+    ) {
+        self.nodeIDs = nodeIDs
+        self.linkIDs = linkIDs
+        self.totalLength = totalLength
+        self.points = points
+        self.segments = segments
+        self.pollutantNames = pollutantNames
+        self.pollutantUnits = pollutantUnits
+    }
 }
 
 // MARK: - Standard Pipe / Conduit Material Library
@@ -376,15 +478,132 @@ public struct NetworkTracer: Sendable {
             rimMap[s.id] = s.invertElev + s.maxDepth
         }
 
+        let conduitByID = Dictionary(uniqueKeysWithValues: model.conduits.map { ($0.id, $0) })
+        let hasSim = (results?.succeeded == true)
+        let g = model.options.flowUnits.isSI ? 9.80665 : 32.174
+        let pNames = hasSim ? (results?.pollutantNames ?? []) : []
+        let pUnits = hasSim ? (results?.pollutantUnits ?? []) : []
+
+        var segments: [HGLProfileLinkSegment] = []
+        segments.reserveCapacity(links.count)
+        var nodeVelocityAccum: [Int: [Double]] = [:]
+        var nodePipeCrown: [Int: Double] = [:]
+
+        for (i, lid) in links.enumerated() {
+            let u = nodes[i]
+            let v = nodes[i + 1]
+            let d1 = cumDist[i]
+            let d2 = cumDist[i + 1]
+            let z1Base = elevMap[u] ?? 0
+            let z2Base = elevMap[v] ?? 0
+            var fromInv = z1Base
+            var toInv = z2Base
+            var diam = 0.3
+            if let c = conduitByID[lid] {
+                diam = max(0.05, c.geom1)
+                if c.fromNode == u && c.toNode == v {
+                    fromInv = z1Base + c.inOffset
+                    toInv = z2Base + c.outOffset
+                } else {
+                    fromInv = z1Base + c.outOffset
+                    toInv = z2Base + c.inOffset
+                }
+            }
+            let fromCr = fromInv + diam
+            let toCr = toInv + diam
+            nodePipeCrown[i] = max(nodePipeCrown[i] ?? fromCr, fromCr)
+            nodePipeCrown[i + 1] = max(nodePipeCrown[i + 1] ?? toCr, toCr)
+
+            let flow = hasSim ? results?.linkValue(id: lid, parameter: .flow, period: period) : nil
+            let vel = hasSim ? results?.linkValue(id: lid, parameter: .velocity, period: period) : nil
+            let full = hasSim ? results?.linkValue(id: lid, parameter: .capacity, period: period) : nil
+            if let velVal = vel, velVal.isFinite {
+                nodeVelocityAccum[i, default: []].append(abs(velVal))
+                nodeVelocityAccum[i + 1, default: []].append(abs(velVal))
+            }
+            var linkPolls: [String: Double] = [:]
+            if hasSim, let res = results {
+                for (qIdx, qName) in pNames.enumerated() {
+                    if let val = res.linkPollutantValue(id: lid, pollutantIndex: qIdx, period: period) {
+                        linkPolls[qName] = val
+                    }
+                }
+            }
+            segments.append(HGLProfileLinkSegment(
+                linkID: lid,
+                fromNode: u,
+                toNode: v,
+                fromDistance: d1,
+                toDistance: d2,
+                fromInvert: fromInv,
+                toInvert: toInv,
+                fromCrown: fromCr,
+                toCrown: toCr,
+                diameter: diam,
+                flow: flow,
+                velocity: vel,
+                fullness: full,
+                pollutantValues: linkPolls
+            ))
+        }
+
         var pts: [HGLProfilePoint] = []
+        pts.reserveCapacity(nodes.count)
         for (i, nid) in nodes.enumerated() {
             let elev = elevMap[nid] ?? 0
-            let head = (results?.succeeded == true)
-                ? results?.nodeValue(id: nid, parameter: .head, period: period)
-                : nil
-            pts.append(HGLProfilePoint(nodeID: nid, distance: cumDist[i], elevation: elev, hgl: head, crownElevation: rimMap[nid]))
+            let rim = rimMap[nid]
+            let head = hasSim ? results?.nodeValue(id: nid, parameter: .head, period: period) : nil
+            let latInflow = hasSim ? results?.nodeValue(id: nid, parameter: .lateralInflow, period: period) : nil
+            let totInflow = hasSim ? results?.nodeValue(id: nid, parameter: .inflow, period: period) : nil
+            let flood = hasSim ? results?.nodeValue(id: nid, parameter: .flooding, period: period) : nil
+            let pipeCrown = nodePipeCrown[i] ?? (elev + (maxGeomAtNode[nid] ?? 0.3))
+
+            let eglVal: Double?
+            if let h = head {
+                let vels = nodeVelocityAccum[i] ?? []
+                let vAvg = vels.isEmpty ? 0.0 : (vels.reduce(0, +) / Double(vels.count))
+                eglVal = h + (vAvg * vAvg) / (2.0 * g)
+            } else {
+                eglVal = nil
+            }
+
+            let isFlooded = (flood ?? 0.0) > 1e-4 || (head != nil && rim != nil && head! >= rim! - 1e-3)
+            let isSurcharged = head != nil && head! > pipeCrown + 1e-3
+
+            var nodePolls: [String: Double] = [:]
+            if hasSim, let res = results {
+                for (qIdx, qName) in pNames.enumerated() {
+                    if let val = res.nodePollutantValue(id: nid, pollutantIndex: qIdx, period: period) {
+                        nodePolls[qName] = val
+                    }
+                }
+            }
+
+            pts.append(HGLProfilePoint(
+                nodeID: nid,
+                distance: cumDist[i],
+                elevation: elev,
+                hgl: head,
+                egl: eglVal,
+                crownElevation: rim,
+                pipeCrownElevation: pipeCrown,
+                lateralInflow: latInflow,
+                totalInflow: totInflow,
+                flooding: flood,
+                isFlooded: isFlooded,
+                isSurcharged: isSurcharged,
+                pollutantValues: nodePolls
+            ))
         }
-        return HGLProfilePath(nodeIDs: nodes, linkIDs: links, totalLength: cumDist.last ?? 0, points: pts)
+        return HGLProfilePath(
+            nodeIDs: nodes,
+            linkIDs: links,
+            totalLength: cumDist.last ?? 0,
+            points: pts,
+            segments: segments,
+            pollutantNames: pNames,
+            pollutantUnits: pUnits
+        )
     }
 
     private func dijkstra(

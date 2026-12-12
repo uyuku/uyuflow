@@ -51,9 +51,29 @@ struct MapAPISettingsSheet: View {
                             .foregroundStyle(.orange)
                     }
                 }
+
+                Section("OpenStreetMap Basemap Tiles") {
+                    TextField("Tile URL Template", text: $config.osmTileURLTemplate, prompt: Text("https://tile.openstreetmap.org/{z}/{x}/{y}.png"))
+                        .font(.system(size: 11.5, design: .monospaced))
+                    HStack(spacing: 6) {
+                        Text("Presets:").font(.caption).foregroundStyle(.secondary)
+                        Button("Standard OSM") {
+                            config.osmTileURLTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+                        }
+                        .controlSize(.mini)
+                        Button("OpenTopoMap") {
+                            config.osmTileURLTemplate = "https://tile.opentopomap.org/{z}/{x}/{y}.png"
+                        }
+                        .controlSize(.mini)
+                        Button("CartoDB Light") {
+                            config.osmTileURLTemplate = "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"
+                        }
+                        .controlSize(.mini)
+                    }
+                }
             }
             .formStyle(.grouped)
-            .frame(height: 250)
+            .frame(height: 340)
 
             HStack(spacing: 8) {
                 Image(systemName: "antenna.radiowaves.left.and.right")
