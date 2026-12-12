@@ -308,6 +308,14 @@ public final class AppState: ObservableObject {
         engineMode == .swmm ? !swmmModel.allNodeIDs.isEmpty : !model.allNodeIDs.isEmpty
     }
 
+    public var isGeoreferencedCRS: Bool {
+        if case let .localAnchor(_, _, lat, lon, _, _) = projectCRS,
+           abs(lat - 39.9208) < 1e-4 && abs(lon - 32.8541) < 1e-4 {
+            return false
+        }
+        return true
+    }
+
     // MARK: - Sample Loading
 
     public func sampleURLs() -> [URL] {
@@ -1329,13 +1337,34 @@ public final class AppState: ObservableObject {
                         let jMap = Dictionary(updated.junctions.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
                         let oMap = Dictionary(updated.outfalls.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
                         let sMap = Dictionary(updated.storages.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        let cover = updated.options.flowUnits.isSI ? 2.5 : 8.0
                         self.mutateSWMM { m in
-                            for i in m.junctions.indices { if let e = jMap[m.junctions[i].id] { m.junctions[i].invertElev = e } }
-                            for i in m.outfalls.indices { if let e = oMap[m.outfalls[i].id] { m.outfalls[i].invertElev = e } }
-                            for i in m.storages.indices { if let e = sMap[m.storages[i].id] { m.storages[i].invertElev = e } }
+                            for i in m.junctions.indices {
+                                if let ground = jMap[m.junctions[i].id] {
+                                    m.junctions[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
+                                    m.junctions[i].maxDepth = cover
+                                }
+                            }
+                            for i in m.outfalls.indices {
+                                if let ground = oMap[m.outfalls[i].id] {
+                                    m.outfalls[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
+                                }
+                            }
+                            for i in m.storages.indices {
+                                if let ground = sMap[m.storages[i].id] {
+                                    m.storages[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
+                                    m.storages[i].maxDepth = max(cover, 3.0)
+                                }
+                            }
+                            // Clear stale drop offsets before re-orienting downhill so leftover offsets never create adverse slopes
+                            for i in m.conduits.indices {
+                                m.conduits[i].inOffset = 0
+                                m.conduits[i].outOffset = 0
+                            }
+                            OSMNetworkBuilder.orientSWMMConduitsDownhill(&m)
                         }
                         self.isFetchingElevations = false
-                        self.lastRunMessage = "Updated SWMM invert elevations for \(updated.allNodeIDs.count) nodes"
+                        self.lastRunMessage = "Updated SWMM terrain elevations (\(String(format: "%.1f", cover)) \(updated.options.flowUnits.isSI ? "m" : "ft") cover), cleared stale offsets & oriented downhill"
                     }
                 } catch {
                     await MainActor.run {

@@ -92,7 +92,12 @@ enum Section18Tests {
             check(swBundle.zipData.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04]), "SWMM AI bundle has valid PKZIP local header")
             check(swBundle.zipData.range(of: Data([0x50, 0x4B, 0x01, 0x02])) != nil, "SWMM AI bundle has valid PKZIP central directory")
             check(swBundle.zipData.range(of: Data([0x50, 0x4B, 0x05, 0x06])) != nil, "SWMM AI bundle has valid PKZIP EOCD")
-            check(swBundle.includedFiles.count == 6, "SWMM AI bundle includes all 6 files (got \(swBundle.includedFiles.count))")
+            check(swBundle.includedFiles.count == 7, "SWMM AI bundle includes all 7 files including 05_COMPLIANCE_SUMMARY.json (got \(swBundle.includedFiles.count))")
+            check(swBundle.includedFiles.contains { $0.name == "05_COMPLIANCE_SUMMARY.json" }, "SWMM AI bundle includes 05_COMPLIANCE_SUMMARY.json")
+            check(swBundle.promptMarkdown.contains("# Scope limits"), "SWMM AI instructions include # Scope limits")
+            check(!swRun1.model.junctions.contains { $0.id.hasPrefix("DM-") }, "SWMM Auto-Design produces zero dummy DM-* nodes")
+            check(swRun1.model.junctions.contains { $0.id.hasPrefix("MH-") }, "SWMM Auto-Design inserts real MH-* manholes on >50 m reaches")
+            check(swRun1.model.junctions.allSatisfy { $0.maxDepth <= 8.05 }, "SWMM Auto-Design respects 8 m max manhole depth cap")
             print("   -> AI Export .zip OK (EP zip=\(epBundle.zipData.count)B, SW zip=\(swBundle.zipData.count)B)")
         } catch {
             check(false, "AI Export Packager threw error: \(error)")

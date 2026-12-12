@@ -109,6 +109,7 @@ public struct HydraulicDesignCriteria: Sendable {
     public var minSewerVelocityMS: Double = 0.50
     public var maxSewerVelocityMS: Double = 3.00
     public var minCoverDepthM: Double = 1.50
+    public var maxManholeDepthM: Double = 8.00
 
     public init(
         standard: DesignStandard = .ilbank,
@@ -123,7 +124,8 @@ public struct HydraulicDesignCriteria: Sendable {
         maxSewerFullness: Double = 0.70,
         minSewerVelocityMS: Double = 0.50,
         maxSewerVelocityMS: Double = 3.00,
-        minCoverDepthM: Double = 1.50
+        minCoverDepthM: Double = 1.50,
+        maxManholeDepthM: Double = 8.00
     ) {
         self.standard = standard
         self.minOperatingPressureM = minOperatingPressureM
@@ -138,6 +140,26 @@ public struct HydraulicDesignCriteria: Sendable {
         self.minSewerVelocityMS = minSewerVelocityMS
         self.maxSewerVelocityMS = maxSewerVelocityMS
         self.minCoverDepthM = minCoverDepthM
+        self.maxManholeDepthM = maxManholeDepthM
+    }
+
+    /// Maximum manhole-to-manhole spacing (m) per municipal standard and nominal pipe diameter.
+    /// İLBANK: Ø200–Ø550 mm -> 50 m, Ø600–Ø800 mm -> 70 m, Ø900–Ø1400 mm -> 100 m, >Ø1400 mm -> 125 m.
+    public func maxManholeSpacingMeters(diameterMeters d: Double) -> Double {
+        let mm = d * 1000.0
+        switch standard {
+        case .ilbank:
+            if mm <= 550.0 { return 50.0 }
+            if mm <= 850.0 { return 70.0 }
+            if mm <= 1400.0 { return 100.0 }
+            return 125.0
+        case .awwa:
+            return 120.0
+        case .eurocode, .who:
+            if mm <= 550.0 { return 60.0 }
+            if mm <= 850.0 { return 80.0 }
+            return 100.0
+        }
     }
 
     /// Diameter-based minimum & maximum gravity slopes (m/m).
@@ -157,9 +179,9 @@ public struct HydraulicDesignCriteria: Sendable {
         return (120.0, "Steel")
     }
 
-    /// Sewer Manning's n by diameter (HDPE SN8 / PVC <= Ø500, Concrete >= Ø600).
+    /// Sewer design Manning's n by diameter (HDPE SN8 / PVC <= Ø550: 0.012, Concrete >= Ø600: 0.013).
     public func sewerManningN(forDiameterMeters d: Double) -> Double {
-        (d * 1000.0) <= 550.0 ? 0.011 : 0.013
+        (d * 1000.0) <= 550.0 ? 0.012 : 0.013
     }
 }
 
@@ -313,6 +335,8 @@ public struct SWMMAutoDesignResult: Sendable {
     public let conduitsDownsized: Int
     public let invertsGraded: Int
     public let dropManholesAdded: Int
+    public let manholesInserted: Int
+    public let depthCapHits: Int
     public let adverseReversed: Int
     public let maxFullness: Double
     public let maxVelocity: Double
@@ -884,7 +908,8 @@ public struct NetworkAutoDesigner: Sendable {
         maxIterations: Int = 6,
         optimizeCost: Bool = true
     ) -> SWMMAutoDesignResult {
-        let sanitizedInput = Self.sanitizeSWMMTopology(inputModel)
+        var sanitizedInput = Self.sanitizeSWMMTopology(inputModel)
+        Self.collapseLegacyDMChains(&sanitizedInput)
         var model = sanitizedInput
         let engine = SWMMEngine()
         let costCatalog = PipeUnitCostCatalog()
@@ -898,14 +923,19 @@ public struct NetworkAutoDesigner: Sendable {
 
         let stdDiamsM = criteria.sewerStandardDiametersMM.map { ($0 / 1000.0) * lenScale }
         let minMainM = (criteria.minSewerMainMM / 1000.0) * lenScale
+        let minCover = criteria.minCoverDepthM * lenScale
+        let maxDepthCap = criteria.maxManholeDepthM * lenScale
+        let defaultBurial = max(minCover + minMainM, 2.2 * lenScale)
 
         var conduitsUpsized = 0
         var conduitsDownsized = 0
         var invertsGraded = 0
         var dropManholesAdded = 0
+        var manholesInserted = 0
+        var depthCapHits = 0
         var adverseReversed = 0
 
-        // 1. Baseline: snap conduits to standard diameters (>= minMain) and assign HDPE/Concrete Manning's n
+        // 1. Baseline: snap conduits to standard diameters (>= minMain) and assign realistic Manning's n
         for i in model.conduits.indices {
             let isLateral = model.conduits[i].id.hasPrefix("L-")
             let minD = isLateral ? (0.15 * lenScale) : minMainM
@@ -919,56 +949,91 @@ public struct NetworkAutoDesigner: Sendable {
             model.conduits[i].outOffset = 0
         }
 
-        // 2. Build acyclic gravity drainage potential toward outfalls (hop distance first -> sink-free DAG)
+        // 2. Capture true ground rim elevation per node (Rim = Invert + MaxDepth)
         let outfallSet = Set(model.outfalls.map(\.id))
-        var adj: [String: [String]] = [:]
-        for c in model.conduits {
-            adj[c.fromNode, default: []].append(c.toNode)
-            adj[c.toNode, default: []].append(c.fromNode)
-        }
-        var hopDist: [String: Int] = [:]
-        var queue = Array(outfallSet)
-        for o in outfallSet { hopDist[o] = 0 }
-        var qi = 0
-        while qi < queue.count {
-            let u = queue[qi]; qi += 1
-            let d = hopDist[u] ?? 0
-            for v in adj[u] ?? [] where hopDist[v] == nil {
-                hopDist[v] = d + 1
-                queue.append(v)
-            }
-        }
-
         var rimMap: [String: Double] = [:]
-        var invertMap: [String: Double] = [:]
+        var origInvertMap: [String: Double] = [:]
         for j in model.junctions {
-            invertMap[j.id] = j.invertElev
-            rimMap[j.id] = j.invertElev + max(j.maxDepth, 2.5 * lenScale)
+            origInvertMap[j.id] = j.invertElev
+            let depth = j.maxDepth > 0.1 * lenScale ? j.maxDepth : defaultBurial
+            rimMap[j.id] = j.invertElev + depth
         }
         for o in model.outfalls {
-            invertMap[o.id] = o.invertElev
-            rimMap[o.id] = o.invertElev + 2.5 * lenScale
+            origInvertMap[o.id] = o.invertElev
+            rimMap[o.id] = o.invertElev + defaultBurial
         }
         for s in model.storages {
-            invertMap[s.id] = s.invertElev
-            rimMap[s.id] = s.invertElev + max(s.maxDepth, 3.0 * lenScale)
+            origInvertMap[s.id] = s.invertElev
+            let depth = s.maxDepth > 0.1 * lenScale ? s.maxDepth : max(defaultBurial, 3.0 * lenScale)
+            rimMap[s.id] = s.invertElev + depth
         }
 
-        func nodePotential(_ id: String) -> (isOutfall: Int, hops: Int, elev: Double, id: String) {
-            (outfallSet.contains(id) ? 0 : 1, hopDist[id] ?? 9999, invertMap[id] ?? 0, id)
-        }
-        func isHigher(_ a: String, than b: String) -> Bool {
-            let pa = nodePotential(a), pb = nodePotential(b)
-            if pa.isOutfall != pb.isOutfall { return pa.isOutfall > pb.isOutfall }
-            if pa.hops != pb.hops { return pa.hops > pb.hops }
-            if abs(pa.elev - pb.elev) > 1e-4 { return pa.elev > pb.elev }
-            return pa.id > pb.id
+        // Compute Terrain-First Dijkstra Drainage Potential from all outfalls:
+        // - Downhill edges (rimU >= rimV) have near-zero cost, so flow ALWAYS follows gravity downhill when a downhill path exists.
+        // - Uphill ridges (rimU < rimV) incur a heavy penalty, so they are avoided on looped grids and ONLY crossed if no downhill path to an outfall exists.
+        // - Guarantees 100% acyclic DAG AND 100% outfall reachability (zero dead-end internal sinks).
+        func computeDrainagePotential(in m: SWMMModel) -> [String: Double] {
+            var adj: [String: [(neighbor: String, length: Double)]] = [:]
+            for c in m.conduits {
+                adj[c.fromNode, default: []].append((c.toNode, c.length))
+                adj[c.toNode, default: []].append((c.fromNode, c.length))
+            }
+            var dist: [String: Double] = [:]
+            for o in outfallSet { dist[o] = 0.0 }
+            var unvisited = Set(m.allNodeIDs)
+            while !unvisited.isEmpty {
+                var bestNode: String? = nil
+                var bestDist = Double.infinity
+                for n in unvisited {
+                    if let d = dist[n], d < bestDist {
+                        bestDist = d
+                        bestNode = n
+                    }
+                }
+                guard let v = bestNode, bestDist.isFinite else { break }
+                unvisited.remove(v)
+                let rimV = rimMap[v] ?? (origInvertMap[v] ?? 0)
+                for edge in adj[v] ?? [] {
+                    let u = edge.neighbor
+                    guard unvisited.contains(u) else { continue }
+                    let rimU = rimMap[u] ?? (origInvertMap[u] ?? 0)
+                    // Moving upstream from v -> u: if u is higher ground than v, draining u -> v is downhill!
+                    let stepCost: Double
+                    if rimU >= rimV - 0.25 * lenScale {
+                        stepCost = max(0.05, edge.length / (1000.0 * lenScale))
+                    } else {
+                        let uphillRise = (rimV - rimU) / lenScale
+                        stepCost = 50.0 + uphillRise * 25.0 + edge.length / (1000.0 * lenScale)
+                    }
+                    let alt = bestDist + stepCost
+                    if alt < (dist[u] ?? Double.infinity) {
+                        dist[u] = alt
+                    }
+                }
+            }
+            return dist
         }
 
+        var drainPotential = computeDrainagePotential(in: model)
+
+        func isHigherDrainage(_ a: String, than b: String, potential: [String: Double]) -> Bool {
+            let aOut = outfallSet.contains(a) ? 0 : 1
+            let bOut = outfallSet.contains(b) ? 0 : 1
+            if aOut != bOut { return aOut > bOut }
+            let pA = potential[a] ?? 1e9
+            let pB = potential[b] ?? 1e9
+            if abs(pA - pB) > 1e-6 { return pA > pB }
+            let rimA = rimMap[a] ?? (origInvertMap[a] ?? 0)
+            let rimB = rimMap[b] ?? (origInvertMap[b] ?? 0)
+            if abs(rimA - rimB) > 1e-4 { return rimA > rimB }
+            return a > b
+        }
+
+        // Orient conduits along the terrain-first drainage potential (guaranteed sink-free & acyclic)
         for i in model.conduits.indices {
             let u = model.conduits[i].fromNode
             let v = model.conduits[i].toNode
-            if isHigher(v, than: u) {
+            if isHigherDrainage(v, than: u, potential: drainPotential) {
                 model.conduits[i].fromNode = v
                 model.conduits[i].toNode = u
                 model.conduits[i].vertices.reverse()
@@ -976,61 +1041,14 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 3. Topological upstream -> downstream invert grading (enforces minimum self-cleansing slope)
-        let topoNodes = model.allNodeIDs.sorted { isHigher($0, than: $1) }
-        var outEdges: [String: [Int]] = [:]
-        for i in model.conduits.indices {
-            outEdges[model.conduits[i].fromNode, default: []].append(i)
-        }
-
-        for u in topoNodes {
-            guard let zU = invertMap[u] else { continue }
-            for ci in outEdges[u] ?? [] {
-                let c = model.conduits[ci]
-                let v = c.toNode
-                guard let zV = invertMap[v] else { continue }
-                let (minS, _) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
-                let reqS = (c.id == "C-OUT" || outfallSet.contains(v)) ? max(0.01, minS) : max(0.0035, minS)
-                let reqDrop = max(0.05 * lenScale, c.length * reqS)
-                let maxAllowedZV = ((zU - reqDrop) * 1000).rounded() / 1000.0
-                if zV > maxAllowedZV {
-                    invertMap[v] = maxAllowedZV
-                    invertsGraded += 1
-                }
-            }
-        }
-
-        let minDepth = max(criteria.minCoverDepthM * lenScale, 2.5 * lenScale)
-        for i in model.junctions.indices {
-            let id = model.junctions[i].id
-            if let z = invertMap[id] {
-                model.junctions[i].invertElev = (z * 100).rounded() / 100.0
-                let rim = rimMap[id] ?? (z + minDepth)
-                model.junctions[i].maxDepth = max(minDepth, ((rim - z) * 100).rounded() / 100.0)
-            }
-        }
-        for i in model.outfalls.indices {
-            let id = model.outfalls[i].id
-            if let z = invertMap[id] {
-                model.outfalls[i].invertElev = (z * 100).rounded() / 100.0
-            }
-        }
-        for i in model.storages.indices {
-            let id = model.storages[i].id
-            if let z = invertMap[id] {
-                model.storages[i].invertElev = (z * 100).rounded() / 100.0
-                let rim = rimMap[id] ?? (z + 3.0 * lenScale)
-                model.storages[i].maxDepth = max(3.0 * lenScale, ((rim - z) * 100).rounded() / 100.0)
-            }
-        }
-
-        // 4. Cascading Drop Manholes (Şütlü Baca) on steep hillsides — strictly idempotent with unique IDs
+        // 3. Real Municipal Manhole Spacing (İLBANK: max 50 m for Ø200-550, 70 m for Ø600-800, 100 m for Ø900-1400)
+        //    Also inserts real MH-* manholes on steep reaches where excess drop exceeds 1 drop-manhole height (4.0 m)
         var usedNodeIDs = Set(model.allNodeIDs)
         var usedLinkIDs = Set(model.allLinkIDs)
-        func nextUniqueDMID() -> String {
+        func nextUniqueMHID() -> String {
             var i = 1
-            while usedNodeIDs.contains("DM-\(i)") { i += 1 }
-            let id = "DM-\(i)"
+            while usedNodeIDs.contains("MH-\(i)") { i += 1 }
+            let id = "MH-\(i)"
             usedNodeIDs.insert(id)
             return id
         }
@@ -1045,98 +1063,222 @@ public struct NetworkAutoDesigner: Sendable {
             return candidate
         }
 
-        var cascadeConduits: [SWMMConduit] = []
-        var dmCount = 0
+        var spacedConduits: [SWMMConduit] = []
         for c in model.conduits {
-            // Never re-split an already-cascaded drop manhole segment or self-loop
-            guard c.fromNode != c.toNode,
-                  !c.fromNode.hasPrefix("DM-"),
-                  !c.toNode.hasPrefix("DM-"),
-                  let z1 = Self.swmmInvert(of: c.fromNode, in: model),
-                  let z2 = Self.swmmInvert(of: c.toNode, in: model),
+            let isSpecial = c.id == "C-OUT" || c.id.hasPrefix("L-") || outfallSet.contains(c.toNode) || outfallSet.contains(c.fromNode)
+            let maxSpacing = criteria.maxManholeSpacingMeters(diameterMeters: c.geom1 / lenScale) * lenScale
+            guard !isSpecial,
+                  c.fromNode != c.toNode,
                   let p1 = model.nodeCoordinate(c.fromNode),
-                  let p2 = model.nodeCoordinate(c.toNode),
-                  c.length >= 20.0 * lenScale else {
-                cascadeConduits.append(c)
+                  let p2 = model.nodeCoordinate(c.toNode) else {
+                spacedConduits.append(c)
                 continue
             }
-            let (_, maxS) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
-            let slopeCap = min(maxS, 0.05)
-            let rawDrop = z1 - z2
-            let maxAllowedDrop = c.length * slopeCap
-            let excessDrop = rawDrop - maxAllowedDrop
-            let maxDropPerManhole = 3.5 * lenScale
 
-            if excessDrop > maxDropPerManhole && !outfallSet.contains(c.toNode) {
-                let maxByLength = max(1, Int(floor(c.length / (10.0 * lenScale))) - 1)
-                let stages = min(4, min(maxByLength, max(1, Int(ceil(excessDrop / maxDropPerManhole)) - 1)))
-                let segCount = stages + 1
-                let segLen = max(8.0 * lenScale, c.length / Double(segCount))
-                let dropStep = rawDrop / Double(segCount)
-                var prevNode = c.fromNode
-                for s in 1...segCount {
-                    let nextNode: String
-                    if s < segCount {
-                        dmCount += 1
-                        let dmID = nextUniqueDMID()
-                        let frac = Double(s) / Double(segCount)
-                        let pt = Point2D(x: p1.x + frac * (p2.x - p1.x), y: p1.y + frac * (p2.y - p1.y))
-                        let dmInv = ((z1 - Double(s) * dropStep) * 100).rounded() / 100.0
-                        model.junctions.append(SWMMJunction(
-                            id: dmID,
-                            x: (pt.x * 100).rounded() / 100.0,
-                            y: (pt.y * 100).rounded() / 100.0,
-                            invertElev: dmInv,
-                            maxDepth: max(minDepth, (dropStep + c.geom1 + 1.0 * lenScale).rounded(.up)),
-                            baseInflow: 0
-                        ))
-                        nextNode = dmID
-                    } else {
-                        nextNode = c.toNode
-                    }
-                    var seg = c
-                    seg.id = s == 1 ? c.id : nextUniqueSegmentID(base: c.id, preferredSuffix: s)
-                    seg.fromNode = prevNode
-                    seg.toNode = nextNode
-                    seg.vertices = []
-                    seg.length = (segLen * 10).rounded() / 10.0
-                    cascadeConduits.append(seg)
-                    prevNode = nextNode
+            let rim1 = rimMap[c.fromNode] ?? ((origInvertMap[c.fromNode] ?? 100.0) + defaultBurial)
+            let rim2 = rimMap[c.toNode] ?? ((origInvertMap[c.toNode] ?? 100.0) + defaultBurial)
+            let (_, maxS) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
+            let slopeCap = min(maxS, 0.025)
+            let rawDrop = max(0.0, rim1 - rim2)
+            let excessDrop = max(0.0, rawDrop - c.length * slopeCap)
+
+            let spacingSegs = c.length > maxSpacing * 1.05 ? Int(ceil(c.length / maxSpacing)) : 1
+            let dropSegs = (excessDrop > 3.5 * lenScale && c.length >= 25.0 * lenScale)
+                ? min(Int(floor(c.length / (15.0 * lenScale))), Int(ceil(excessDrop / (3.5 * lenScale))))
+                : 1
+            let segCount = max(spacingSegs, dropSegs)
+
+            guard segCount >= 2 else {
+                spacedConduits.append(c)
+                continue
+            }
+
+            let fullPoly = [p1] + c.vertices + [p2]
+            let subPolys = Self.splitPolyline(fullPoly, into: segCount)
+            let segLen = (c.length / Double(segCount) * 10.0).rounded() / 10.0
+
+            var prevNode = c.fromNode
+            for s in 1...segCount {
+                let nextNode: String
+                let segVerts: [Point2D]
+                let sub = subPolys[s - 1]
+                if s < segCount {
+                    let mhID = nextUniqueMHID()
+                    let frac = Double(s) / Double(segCount)
+                    let endPt = sub.last ?? Point2D(x: p1.x + frac * (p2.x - p1.x), y: p1.y + frac * (p2.y - p1.y))
+                    let mhRim = rim1 + frac * (rim2 - rim1)
+                    let mhInv = ((mhRim - defaultBurial) * 100).rounded() / 100.0
+                    rimMap[mhID] = mhRim
+                    origInvertMap[mhID] = mhInv
+                    model.junctions.append(SWMMJunction(
+                        id: mhID,
+                        x: (endPt.x * 100).rounded() / 100.0,
+                        y: (endPt.y * 100).rounded() / 100.0,
+                        invertElev: mhInv,
+                        maxDepth: (defaultBurial * 100).rounded() / 100.0,
+                        baseInflow: 0
+                    ))
+                    manholesInserted += 1
+                    nextNode = mhID
+                } else {
+                    nextNode = c.toNode
                 }
-            } else {
-                cascadeConduits.append(c)
+                segVerts = sub.count > 2 ? Array(sub.dropFirst().dropLast()) : []
+
+                var seg = c
+                seg.id = s == 1 ? c.id : nextUniqueSegmentID(base: c.id, preferredSuffix: s)
+                seg.fromNode = prevNode
+                seg.toNode = nextNode
+                seg.vertices = segVerts
+                seg.length = max(5.0 * lenScale, segLen)
+                spacedConduits.append(seg)
+                prevNode = nextNode
             }
         }
-        model.conduits = cascadeConduits
+        model.conduits = spacedConduits
+        drainPotential = computeDrainagePotential(in: model)
 
+        // 4. Depth-Capped Topological Invert Grading (start from shallow cover, never bury beyond maxManholeDepthM)
+        var maxDiamAtNode: [String: Double] = [:]
+        for c in model.conduits {
+            maxDiamAtNode[c.fromNode] = max(maxDiamAtNode[c.fromNode] ?? minMainM, c.geom1)
+            maxDiamAtNode[c.toNode] = max(maxDiamAtNode[c.toNode] ?? minMainM, c.geom1)
+        }
+
+        var invertMap: [String: Double] = [:]
+        for j in model.junctions {
+            let rim = rimMap[j.id] ?? (j.invertElev + defaultBurial)
+            let dNode = maxDiamAtNode[j.id] ?? minMainM
+            let shallowTarget = rim - max(minCover + dNode, 2.0 * lenScale)
+            let deepestAllowed = rim - maxDepthCap
+            invertMap[j.id] = max(deepestAllowed, shallowTarget)
+        }
+        for o in model.outfalls {
+            invertMap[o.id] = o.invertElev
+        }
+        for s in model.storages {
+            let rim = rimMap[s.id] ?? (s.invertElev + max(defaultBurial, 3.0 * lenScale))
+            let dNode = maxDiamAtNode[s.id] ?? minMainM
+            let shallowTarget = rim - max(minCover + dNode, 2.5 * lenScale)
+            invertMap[s.id] = max(rim - maxDepthCap, shallowTarget)
+        }
+
+        // Pre-deepen upstream manholes on steep reaches (within maxDepthCap) so outgoing pipes stay underground
+        // at a velocity-safe slope and drop inside the manhole (Şütlü Baca) rather than mutating inverts post-grading.
+        for c in model.conduits {
+            let u = c.fromNode
+            let v = c.toNode
+            guard !outfallSet.contains(u), !outfallSet.contains(v),
+                  let rimU = rimMap[u], let rimV = rimMap[v],
+                  let curZU = invertMap[u], c.length > 0 else { continue }
+            let (_, maxS) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
+            let slopeCap = min(maxS, 0.025)
+            let shallowV = rimV - max(minCover + (maxDiamAtNode[v] ?? minMainM), 2.0 * lenScale)
+            let maxStartZ = shallowV + c.length * slopeCap
+            if curZU > maxStartZ + 0.05 * lenScale {
+                let deepened = max(rimU - maxDepthCap, maxStartZ)
+                if deepened < curZU {
+                    invertMap[u] = ((deepened * 1000).rounded()) / 1000.0
+                }
+            }
+        }
+
+        let topoNodes = model.allNodeIDs.sorted { isHigherDrainage($0, than: $1, potential: drainPotential) }
+        var outEdges: [String: [Int]] = [:]
+        for i in model.conduits.indices {
+            outEdges[model.conduits[i].fromNode, default: []].append(i)
+        }
+
+        for u in topoNodes {
+            guard let zU = invertMap[u] else { continue }
+            for ci in outEdges[u] ?? [] {
+                let c = model.conduits[ci]
+                let v = c.toNode
+                guard let zV = invertMap[v] else { continue }
+                let (minS, _) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
+                let reqS = (c.id == "C-OUT" || outfallSet.contains(v)) ? max(0.005, minS) : max(0.0035, minS)
+                let reqDrop = max(0.05 * lenScale, c.length * reqS)
+                let desiredZV = ((zU - reqDrop) * 1000).rounded() / 1000.0
+                if zV > desiredZV {
+                    if outfallSet.contains(v) {
+                        invertMap[v] = desiredZV
+                        invertsGraded += 1
+                    } else {
+                        let rimV = rimMap[v] ?? (zV + defaultBurial)
+                        let floorZV = ((rimV - maxDepthCap) * 1000).rounded() / 1000.0
+                        if desiredZV < floorZV {
+                            if zV > floorZV + 1e-3 {
+                                invertMap[v] = floorZV
+                                invertsGraded += 1
+                            }
+                            depthCapHits += 1
+                        } else {
+                            invertMap[v] = desiredZV
+                            invertsGraded += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write graded inverts and ALWAYS recompute MaxDepth = Rim - Invert so MaxDepth is never stale
+        for i in model.junctions.indices {
+            let id = model.junctions[i].id
+            if let z = invertMap[id] {
+                let roundedZ = (z * 100).rounded() / 100.0
+                let rim = rimMap[id] ?? (roundedZ + defaultBurial)
+                model.junctions[i].invertElev = roundedZ
+                let computedDepth = max(minCover + (maxDiamAtNode[id] ?? minMainM), rim - roundedZ)
+                model.junctions[i].maxDepth = (min(maxDepthCap, computedDepth) * 100).rounded() / 100.0
+            }
+        }
+        for i in model.outfalls.indices {
+            let id = model.outfalls[i].id
+            if let z = invertMap[id] {
+                model.outfalls[i].invertElev = (z * 100).rounded() / 100.0
+            }
+        }
+        for i in model.storages.indices {
+            let id = model.storages[i].id
+            if let z = invertMap[id] {
+                let roundedZ = (z * 100).rounded() / 100.0
+                let rim = rimMap[id] ?? (roundedZ + 3.0 * lenScale)
+                model.storages[i].invertElev = roundedZ
+                model.storages[i].maxDepth = (min(maxDepthCap, max(3.0 * lenScale, rim - roundedZ)) * 100).rounded() / 100.0
+            }
+        }
+
+        // 5. Real Drop Manholes (Şütlü Baca, outOffset <= 4.0 m) at existing manholes — NEVER mutates invertElev
         func applyDropOffsets(_ m: inout SWMMModel) -> Int {
             var inv: [String: Double] = [:]
-            var jIdxMap: [String: Int] = [:]
-            for (idx, j) in m.junctions.enumerated() { inv[j.id] = j.invertElev; jIdxMap[j.id] = idx }
+            var depthMap: [String: Double] = [:]
+            for j in m.junctions { inv[j.id] = j.invertElev; depthMap[j.id] = j.maxDepth }
             for o in m.outfalls { inv[o.id] = o.invertElev }
-            for s in m.storages { inv[s.id] = s.invertElev }
+            for s in m.storages { inv[s.id] = s.invertElev; depthMap[s.id] = s.maxDepth }
 
-            var drops = dmCount
+            let maxRealDrop = 4.0 * lenScale
+            let vTarget = 0.88 * criteria.maxSewerVelocityMS
+            var drops = 0
             for i in m.conduits.indices {
                 let c = m.conduits[i]
                 guard let z1 = inv[c.fromNode], let z2 = inv[c.toNode], c.length > 0 else { continue }
-                let (_, maxS) = criteria.sewerSlopeLimits(diameterMeters: c.geom1 / lenScale)
-                let slopeCap = min(maxS, 0.05)
+                let dMeters = max(0.15, c.geom1 / lenScale)
+                let (minS, maxS) = criteria.sewerSlopeLimits(diameterMeters: dMeters)
+                let n = max(0.009, c.roughness)
+                // Manning velocity-limited slope cap so V_peak stays <= maxSewerVelocityMS even after upsizing
+                let sVelCap = pow((vTarget * n) / (1.12 * pow(dMeters / 4.0, 2.0 / 3.0)), 2.0)
+                let slopeCap = max(minS * 1.5, min(maxS, sVelCap))
                 let rawDrop = z1 - z2
                 let maxAllowedDrop = c.length * slopeCap
-                if rawDrop > maxAllowedDrop + 0.05 * lenScale {
+                if rawDrop > maxAllowedDrop + 0.05 * lenScale, let nodeDepth = depthMap[c.toNode] {
                     let neededOffset = rawDrop - maxAllowedDrop
-                    if let ji = jIdxMap[c.toNode] {
-                        let reqDepth = neededOffset + c.geom1 + 0.6 * lenScale
-                        if m.junctions[ji].maxDepth < reqDepth {
-                            m.junctions[ji].maxDepth = min(8.0 * lenScale, (reqDepth * 10).rounded(.up) / 10.0)
-                        }
-                        let safeMaxOffset = max(0.0, m.junctions[ji].maxDepth - c.geom1 - 0.5 * lenScale)
-                        let applied = min(neededOffset, safeMaxOffset)
-                        if applied > 0.05 * lenScale {
-                            m.conduits[i].outOffset = (applied * 100).rounded() / 100.0
-                            drops += 1
-                        }
+                    let safeMaxOffset = max(0.0, min(maxRealDrop, nodeDepth - c.geom1 - 0.5 * lenScale))
+                    let applied = min(neededOffset, safeMaxOffset)
+                    if applied > 0.05 * lenScale {
+                        m.conduits[i].outOffset = (applied * 100).rounded() / 100.0
+                        drops += 1
+                    } else {
+                        m.conduits[i].outOffset = 0
                     }
                 } else {
                     m.conduits[i].outOffset = 0
@@ -1147,7 +1289,7 @@ public struct NetworkAutoDesigner: Sendable {
 
         dropManholesAdded = applyDropOffsets(&model)
 
-        // 5. Iterative SWMM 5.2 simulation & direct Manning jump-sizing
+        // 6. Iterative SWMM 5.2 simulation & direct Manning jump-sizing
         var sim = engine.run(model: model)
         var usedIterations = 0
         let maxVelLimit = criteria.maxSewerVelocityMS * lenScale
@@ -1207,7 +1349,7 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 6. Cost-Optimized Sizing Pass for SWMM: downsize over-sized conduits by highest pipe+excavation savings
+        // 7. Cost-Optimized Sizing Pass for SWMM: downsize over-sized conduits by highest pipe savings
         let preOptCost = costCatalog.estimateSWMMCost(model: model).totalCostUSD
         if optimizeCost && sim.succeeded {
             let lenToM = isSI ? 1.0 : 0.3048
@@ -1251,7 +1393,7 @@ public struct NetworkAutoDesigner: Sendable {
             if origSim.succeeded {
                 model = sanitizedInput
                 sim = origSim
-                conduitsUpsized = 0; conduitsDownsized = 0; invertsGraded = 0; dropManholesAdded = 0; adverseReversed = 0
+                conduitsUpsized = 0; conduitsDownsized = 0; invertsGraded = 0; dropManholesAdded = 0; manholesInserted = 0; depthCapHits = 0; adverseReversed = 0
             }
         }
 
@@ -1259,9 +1401,15 @@ public struct NetworkAutoDesigner: Sendable {
         let costSaved = max(0.0, preOptCost - finalCost)
         let (maxCap, maxV) = sim.succeeded ? Self.swmmPeakMetrics(sim: sim) : (0, 0)
 
+        var extras: [String] = []
+        if manholesInserted > 0 { extras.append("\(manholesInserted) MH inserted") }
+        if dropManholesAdded > 0 { extras.append("\(dropManholesAdded) drop MH") }
+        if depthCapHits > 0 { extras.append("\(depthCapHits) depth-capped (≤\(Int(criteria.maxManholeDepthM))m)") }
+        let extraStr = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
+
         let summary = String(
-            format: "%@ Sewer Auto-Design: %d upsized, %d downsized, %d inverts graded, %d drop manhole(s) • max d/D: %.2f, Vmax: %.2f %@ • Est. $%.0fk",
-            criteria.standard.shortName, conduitsUpsized, conduitsDownsized, invertsGraded, dropManholesAdded, maxCap, maxV, isSI ? "m/s" : "ft/s", finalCost / 1000.0
+            format: "%@ Sewer Auto-Design: %d upsized, %d downsized, %d inverts graded%@ • max d/D: %.2f, Vmax: %.2f %@ • Est. $%.0fk",
+            criteria.standard.shortName, conduitsUpsized, conduitsDownsized, invertsGraded, extraStr, maxCap, maxV, isSI ? "m/s" : "ft/s", finalCost / 1000.0
         )
 
         return SWMMAutoDesignResult(
@@ -1273,6 +1421,8 @@ public struct NetworkAutoDesigner: Sendable {
             conduitsDownsized: conduitsDownsized,
             invertsGraded: invertsGraded,
             dropManholesAdded: dropManholesAdded,
+            manholesInserted: manholesInserted,
+            depthCapHits: depthCapHits,
             adverseReversed: adverseReversed,
             maxFullness: maxCap,
             maxVelocity: maxV,
@@ -1283,6 +1433,101 @@ public struct NetworkAutoDesigner: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Collapses legacy degree-2 dummy DM-* stair-step nodes back into clean conduits and strips orphan DM-* nodes.
+    private static func collapseLegacyDMChains(_ m: inout SWMMModel) {
+        var changed = true
+        var guardPasses = 0
+        while changed && guardPasses < 100 {
+            changed = false
+            guardPasses += 1
+            let dmNodes = m.junctions.filter { $0.id.hasPrefix("DM-") && abs($0.baseInflow) < 1e-6 }
+            for dm in dmNodes {
+                let incident = m.conduits.enumerated().filter { $0.element.fromNode == dm.id || $0.element.toNode == dm.id }
+                let hasOtherLinks = m.pumps.contains { $0.fromNode == dm.id || $0.toNode == dm.id }
+                    || m.orifices.contains { $0.fromNode == dm.id || $0.toNode == dm.id }
+                    || m.weirs.contains { $0.fromNode == dm.id || $0.toNode == dm.id }
+                if incident.isEmpty && !hasOtherLinks {
+                    m.junctions.removeAll { $0.id == dm.id }
+                    changed = true
+                    break
+                }
+                guard incident.count == 2, !hasOtherLinks else { continue }
+
+                let i1 = incident[0].offset, c1 = incident[0].element
+                let i2 = incident[1].offset, c2 = incident[1].element
+                let other1 = c1.fromNode == dm.id ? c1.toNode : c1.fromNode
+                let other2 = c2.fromNode == dm.id ? c2.toNode : c2.fromNode
+                guard other1 != other2 else { continue }
+
+                // Merge c1 and c2 into a single conduit preserving length & geometry
+                let (first, second): (SWMMConduit, SWMMConduit) = (c1.toNode == dm.id && c2.fromNode == dm.id) ? (c1, c2) : (c2, c1)
+                let v1 = first.toNode == dm.id ? first.vertices : first.vertices.reversed()
+                let v2 = second.fromNode == dm.id ? second.vertices : second.vertices.reversed()
+                var merged = first
+                merged.fromNode = first.toNode == dm.id ? first.fromNode : first.toNode
+                merged.toNode = second.fromNode == dm.id ? second.toNode : second.fromNode
+                merged.length = ((first.length + second.length) * 10.0).rounded() / 10.0
+                merged.vertices = v1 + [Point2D(x: dm.x, y: dm.y)] + v2
+                merged.inOffset = 0
+                merged.outOffset = 0
+
+                let hiIdx = max(i1, i2)
+                let loIdx = min(i1, i2)
+                m.conduits.remove(at: hiIdx)
+                m.conduits.remove(at: loIdx)
+                m.conduits.append(merged)
+                m.junctions.removeAll { $0.id == dm.id }
+                changed = true
+                break
+            }
+        }
+    }
+
+    /// Splits a polyline into `count` equal-arc-length sub-polylines.
+    private static func splitPolyline(_ pts: [Point2D], into count: Int) -> [[Point2D]] {
+        guard pts.count >= 2, count >= 2 else { return [pts] }
+        var cumLen: [Double] = [0.0]
+        for i in 1..<pts.count {
+            cumLen.append(cumLen[i - 1] + hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y))
+        }
+        let total = cumLen.last ?? 0
+        guard total > 1e-6 else {
+            return Array(repeating: [pts.first!, pts.last!], count: count)
+        }
+
+        func pointAt(dist target: Double) -> Point2D {
+            if target <= 0 { return pts.first! }
+            if target >= total { return pts.last! }
+            for i in 1..<cumLen.count {
+                if cumLen[i] >= target {
+                    let segLen = max(1e-9, cumLen[i] - cumLen[i - 1])
+                    let t = (target - cumLen[i - 1]) / segLen
+                    return Point2D(
+                        x: pts[i - 1].x + t * (pts[i].x - pts[i - 1].x),
+                        y: pts[i - 1].y + t * (pts[i].y - pts[i - 1].y)
+                    )
+                }
+            }
+            return pts.last!
+        }
+
+        var result: [[Point2D]] = []
+        let step = total / Double(count)
+        for s in 0..<count {
+            let dStart = Double(s) * step
+            let dEnd = s == count - 1 ? total : Double(s + 1) * step
+            var sub: [Point2D] = [pointAt(dist: dStart)]
+            for i in 1..<(pts.count - 1) {
+                if cumLen[i] > dStart + 1e-6 && cumLen[i] < dEnd - 1e-6 {
+                    sub.append(pts[i])
+                }
+            }
+            sub.append(pointAt(dist: dEnd))
+            result.append(sub)
+        }
+        return result
+    }
 
     /// Removes duplicate node/link IDs and self-loop conduits so SWMM never hits ERROR 207 or self-loop traps.
     private static func sanitizeSWMMTopology(_ input: SWMMModel) -> SWMMModel {

@@ -718,7 +718,7 @@ public struct OSMNetworkBuilder: Sendable {
         options: OSMNetworkBuildOptions
     ) throws -> OSMSWMMBuildResult {
         let crs = area.suggestedUTMCRS()
-        let (nodes, edges, connectedBuildings, notes) = try buildGraph(from: data, area: area, crs: crs, options: options)
+        let (nodes, edges, connectedBuildings, notes) = try buildGraph(from: data, area: area, crs: crs, options: options, nodePrefix: "MH-")
 
         var swmm = SWMMModel()
         swmm.title = ["Auto-Generated SWMM Gravity Network from OpenStreetMap (\(area.displayName))"]
@@ -849,7 +849,8 @@ public struct OSMNetworkBuilder: Sendable {
         from data: OSMExtractedData,
         area: MapSelectionArea,
         crs: CRSDefinition,
-        options: OSMNetworkBuildOptions
+        options: OSMNetworkBuildOptions,
+        nodePrefix: String = "J-"
     ) throws -> (nodes: [GraphNode], edges: [GraphEdge], connectedBuildings: Int, notes: [String]) {
         guard !data.roads.isEmpty else {
             throw OSMBuilderError.noRoadsFound
@@ -926,7 +927,7 @@ public struct OSMNetworkBuilder: Sendable {
 
         func getOrCreateNode(pointIdx: Int) -> String {
             if let existing = nodeIndexToID[pointIdx] { return existing }
-            let id = "J-\(nodes.count + 1)"
+            let id = "\(nodePrefix)\(nodes.count + 1)"
             nodeIndexToID[pointIdx] = id
             nodes.append(GraphNode(id: id, point: canonicalPoints[pointIdx]))
             return id
@@ -1093,7 +1094,7 @@ public struct OSMNetworkBuilder: Sendable {
         model.conduits[outConduitIdx].vertices = []
     }
 
-    private static func orientSWMMConduitsDownhill(_ model: inout SWMMModel) {
+    public static func orientSWMMConduitsDownhill(_ model: inout SWMMModel) {
         var elevMap: [String: Double] = [:]
         for j in model.junctions { elevMap[j.id] = j.invertElev }
         for o in model.outfalls { elevMap[o.id] = o.invertElev }

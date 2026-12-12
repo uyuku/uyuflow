@@ -321,7 +321,9 @@ struct EPANETToolbarsView: View {
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
                         .help("Automatically fetch ground elevation (altitude) when placing nodes on Apple Maps")
+                }
 
+                if state.mapUnderlayMode != .none || state.isGeoreferencedCRS {
                     Button {
                         state.fetchAllElevationsFromMap()
                     } label: {
@@ -334,7 +336,7 @@ struct EPANETToolbarsView: View {
                     }
                     .controlSize(.small)
                     .disabled(state.isFetchingElevations || !state.hasAnyNodes)
-                    .help("Fetch terrain elevations for all nodes from Open-Meteo Copernicus DEM")
+                    .help("Fetch terrain elevations for all nodes using the configured elevation provider (works in Schematic Only mode when georeferenced)")
                 }
 
                 if let startNode = state.pendingLinkStartNode {

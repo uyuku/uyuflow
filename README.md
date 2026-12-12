@@ -25,7 +25,7 @@
 
 - **Dual Hydraulic Engines**: Switch seamlessly between **Water Supply (EPANET 2.3)** and **Sewer & Drainage (SWMM 5.2.4)** from `File → New` or automatically when opening `.inp` files.
 - **Auto-Build Network from Map Area (`⇧⌘M`)**: Select any Rectangle, Circle, or Polygon on Apple Maps to extract OpenStreetMap roads and building footprints, populate terrain elevations (Open-Meteo Copernicus DEM or Google Maps Elevation API), and generate a ready-to-simulate EPANET or SWMM network with optional stormwater subcatchments and IDF design storms.
-- **Multi-Standard Auto-Design (`⌥⌘D`)**: Automatically size EPANET mains, PRVs, booster pumps, and hilltop tanks or grade SWMM sewers with cascading drop manholes under **İLBANK**, **AWWA / Ten States**, **EN 805 / EN 752**, or **WHO** standards with unit-cost optimization.
+- **Multi-Standard Auto-Design (`⌥⌘D`)**: Automatically size EPANET mains, PRVs, booster pumps, and hilltop tanks or grade SWMM sewers with municipal manhole spacing (`MH-*`, max 50 m under İLBANK), terrain-first gravity routing, depth-capped inverts (≤ 8 m), and real drop manholes under **İLBANK**, **AWWA / Ten States**, **EN 805 / EN 752**, or **WHO** standards with unit-cost optimization.
 - **Native Apple Maps Underlays**: Render pipes, conduits, junctions, tanks, pumps, valves, and flow results directly on Apple Maps (Standard, Hybrid, Satellite) with built-in geodetic CRS transforms (WGS 84, UTM 1–60 N/S, ITRF96/TUREF TM, Web Mercator, Local Anchor).
 - **AutoCAD DXF R2000 & BOQ Export**: Export layered AutoCAD `.dxf` drawings with UTM coordinate grid frames, title block, scale bar, classified OSM buildings, perpendicular service laterals, hydrants, isolation valves, and Bill of Quantities (BOQ).
 - **KML / KMZ & GIS Import/Export**: Import Google Earth `.kml`/`.kmz` placemarks and paths with automatic endpoint snapping and terrain elevation scaling, or export color-coded `.kml`/`.kmz`, GeoJSON, CSV, and WNTR `.py` scripts for both EPANET and SWMM.
@@ -35,7 +35,7 @@
   - **Flow & Topology Tracing**: Upstream, downstream, and connected-zone tracing on both canvases.
   - **Resilience & Pipe Criticality**: Multi-core PDA pipe-break sweep, Todini resilience index, and Water Service Availability (WSA).
 - **Charts, Profiles & Reports**: Interactive Time Series, Dijkstra Shortest-Path HGL Profiles, System Flow Balance, Energy Reports, Status Reports (`⌘F` searchable), and universal CSV/PNG/PDF exports powered by **Swift Charts**.
-- **Native `.net` & AI Export**: Open Windows EPANET 2.0/2.2 binary `.net` files directly, or package `.inp`, results, and diagnostics into an AI-ready `.zip` bundle. See [User Manual](docs/USER_MANUAL.md) for full workflows.
+- **Native `.net` & AI Export**: Open Windows EPANET 2.0/2.2 binary `.net` files directly, or package `.inp`, results, structured compliance JSON, and diagnostics into an AI-ready `.zip` bundle. See [User Manual](docs/USER_MANUAL.md) for full workflows.
 
 ---
 
@@ -52,7 +52,7 @@
 Requires macOS 14+ with Command Line Tools (`Swift 6+`). Full Xcode is not required.
 
 ```bash
-# Run the 251-check verification suite (EPANET 2.3, SWMM 5.2.4, .net, CRS, KML/KMZ, OSM, DXF, Auto-Design, Fire-Flow)
+# Run the 256-check verification suite (EPANET 2.3, SWMM 5.2.4, .net, CRS, KML/KMZ, OSM, DXF, Auto-Design, Fire-Flow, AI Export)
 swift run -c release EPANETSelfTest
 
 # Build and install /Applications/uyuflow.app (and dist/uyuflow.app)

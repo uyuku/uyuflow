@@ -672,4 +672,202 @@ public struct NetworkReviewer: Sendable {
         let rank: [ReviewSeverity: Int] = [.error: 0, .warning: 1, .info: 2]
         return issues.sorted { (rank[$0.severity] ?? 3) < (rank[$1.severity] ?? 3) }
     }
+
+    // MARK: - SWMM Standard Compliance & Terrain QA Engine
+
+    /// Comprehensive post-simulation & terrain compliance audit for SWMM 5.2.4 networks.
+    public func reviewSWMMCompliance(
+        model: SWMMModel,
+        results: SWMMSimulationResults?,
+        standard: DesignStandard = .ilbank,
+        period: Int = 0
+    ) -> SWMMComplianceReport {
+        let criteria = standard.criteria
+        let isSI = model.options.flowUnits.isSI
+        let lenToM = isSI ? 1.0 : 0.3048
+        let velToMS = isSI ? 1.0 : 0.3048
+
+        var invMap: [String: Double] = [:]
+        var rimMap: [String: Double] = [:]
+        var depthMap: [String: Double] = [:]
+        for j in model.junctions {
+            invMap[j.id] = j.invertElev * lenToM
+            depthMap[j.id] = j.maxDepth * lenToM
+            rimMap[j.id] = (j.invertElev + j.maxDepth) * lenToM
+        }
+        for o in model.outfalls {
+            invMap[o.id] = o.invertElev * lenToM
+            depthMap[o.id] = 2.5
+            rimMap[o.id] = o.invertElev * lenToM + 2.5
+        }
+        for s in model.storages {
+            invMap[s.id] = s.invertElev * lenToM
+            depthMap[s.id] = s.maxDepth * lenToM
+            rimMap[s.id] = (s.invertElev + s.maxDepth) * lenToM
+        }
+
+        // Check whole-meter DEM elevation resolution
+        let isWholeMeterResolution: Bool = !model.junctions.isEmpty && model.junctions.allSatisfy { j in
+            let invM = j.invertElev * lenToM
+            return abs(invM - invM.rounded()) < 1e-3
+        }
+
+        var uphillConduits: [String] = []
+        var uphillLengthM = 0.0
+        var terrainJumpConduits: [String] = []
+        var lowVelocityIDs: [String] = []
+        var highVelocityIDs: [String] = []
+        var highFullnessIDs: [String] = []
+        var shallowCoverIDs: [String] = []
+        var deepManholeIDs: [String] = []
+        var undersizedDiamIDs: [String] = []
+        var adverseSlopeIDs: [String] = []
+        var flatSlopeIDs: [String] = []
+        var steepSlopeIDs: [String] = []
+        var excessSpacingIDs: [String] = []
+        var totalLengthM = 0.0
+        var maxManholeDepthM = 0.0
+
+        for j in model.junctions {
+            let dM = j.maxDepth * lenToM
+            maxManholeDepthM = max(maxManholeDepthM, dM)
+            if dM > criteria.maxManholeDepthM + 0.05 {
+                deepManholeIDs.append(j.id)
+            }
+            if dM > 0 && dM < criteria.minCoverDepthM - 0.05 {
+                shallowCoverIDs.append(j.id)
+            }
+        }
+
+        for c in model.conduits {
+            let lenM = c.length * lenToM
+            totalLengthM += lenM
+            let diamM = c.geom1 * lenToM
+            let diamMM = diamM * 1000.0
+            let isLateral = c.id.hasPrefix("L-")
+
+            if !isLateral && diamMM < criteria.minSewerMainMM - 1.0 {
+                undersizedDiamIDs.append(c.id)
+            }
+
+            let maxSpaceM = criteria.maxManholeSpacingMeters(diameterMeters: diamM)
+            if !isLateral && c.id != "C-OUT" && lenM > maxSpaceM * 1.05 {
+                excessSpacingIDs.append(c.id)
+            }
+
+            if let g1 = rimMap[c.fromNode], let g2 = rimMap[c.toNode] {
+                if g2 > g1 + 0.5 {
+                    uphillConduits.append(c.id)
+                    uphillLengthM += lenM
+                }
+                if abs(g2 - g1) > 3.0 {
+                    terrainJumpConduits.append(c.id)
+                }
+            }
+
+            if let z1 = invMap[c.fromNode], let z2 = invMap[c.toNode], lenM > 0 {
+                let inZ = z1 + c.inOffset * lenToM
+                let outZ = z2 + c.outOffset * lenToM
+                let slope = (inZ - outZ) / lenM
+                let (minS, maxS) = criteria.sewerSlopeLimits(diameterMeters: diamM)
+                if slope < -1e-6 {
+                    adverseSlopeIDs.append(c.id)
+                } else if slope < minS - 1e-5 {
+                    flatSlopeIDs.append(c.id)
+                } else if slope > max(maxS, 0.15) {
+                    steepSlopeIDs.append(c.id)
+                }
+            }
+
+            if let sim = results, sim.succeeded {
+                let pCount = max(1, sim.periodCount)
+                var peakV = 0.0
+                var peakCap = 0.0
+                var peakQ = 0.0
+                for p in 0..<pCount {
+                    if let v = sim.linkValue(id: c.id, parameter: .velocity, period: p) { peakV = max(peakV, abs(v) * velToMS) }
+                    if let cap = sim.linkValue(id: c.id, parameter: .capacity, period: p) { peakCap = max(peakCap, cap) }
+                    if let q = sim.linkValue(id: c.id, parameter: .flow, period: p) { peakQ = max(peakQ, abs(q)) }
+                }
+                if peakQ > 1e-4 && peakV < criteria.minSewerVelocityMS - 1e-3 {
+                    lowVelocityIDs.append(c.id)
+                }
+                if peakV > criteria.maxSewerVelocityMS + 1e-3 {
+                    highVelocityIDs.append(c.id)
+                }
+                if peakCap > criteria.maxSewerFullness + 1e-3 {
+                    highFullnessIDs.append(c.id)
+                }
+            }
+        }
+
+        // Parse WARNING / ERROR lines directly from the raw SWMM status report so diagnostics never contradict it
+        var reportWarnings: [String] = []
+        var reportErrors: [String] = []
+        if let raw = results?.statusReport {
+            for line in raw.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("WARNING ") || trimmed.contains("WARNING 0") || trimmed.contains("WARNING 1") {
+                    reportWarnings.append(trimmed)
+                } else if trimmed.hasPrefix("ERROR ") {
+                    reportErrors.append(trimmed)
+                }
+            }
+        }
+
+        return SWMMComplianceReport(
+            standard: standard.rawValue,
+            conduitCount: model.conduits.count,
+            manholeCount: model.junctions.count,
+            totalLengthMeters: (totalLengthM * 10).rounded() / 10.0,
+            maxManholeDepthMeters: (maxManholeDepthM * 100).rounded() / 100.0,
+            isWholeMeterElevationResolution: isWholeMeterResolution,
+            uphillConduitIDs: uphillConduits,
+            uphillLengthMeters: (uphillLengthM * 10).rounded() / 10.0,
+            terrainJumpConduitIDs: terrainJumpConduits,
+            lowVelocityConduitIDs: lowVelocityIDs,
+            highVelocityConduitIDs: highVelocityIDs,
+            highFullnessConduitIDs: highFullnessIDs,
+            shallowCoverManholeIDs: shallowCoverIDs,
+            deepManholeIDs: deepManholeIDs,
+            undersizedDiameterConduitIDs: undersizedDiamIDs,
+            adverseSlopeConduitIDs: adverseSlopeIDs,
+            flatSlopeConduitIDs: flatSlopeIDs,
+            steepSlopeConduitIDs: steepSlopeIDs,
+            excessSpacingConduitIDs: excessSpacingIDs,
+            swmmReportWarnings: reportWarnings,
+            swmmReportErrors: reportErrors
+        )
+    }
+}
+
+public struct SWMMComplianceReport: Codable, Sendable {
+    public let standard: String
+    public let conduitCount: Int
+    public let manholeCount: Int
+    public let totalLengthMeters: Double
+    public let maxManholeDepthMeters: Double
+    public let isWholeMeterElevationResolution: Bool
+    public let uphillConduitIDs: [String]
+    public let uphillLengthMeters: Double
+    public let terrainJumpConduitIDs: [String]
+    public let lowVelocityConduitIDs: [String]
+    public let highVelocityConduitIDs: [String]
+    public let highFullnessConduitIDs: [String]
+    public let shallowCoverManholeIDs: [String]
+    public let deepManholeIDs: [String]
+    public let undersizedDiameterConduitIDs: [String]
+    public let adverseSlopeConduitIDs: [String]
+    public let flatSlopeConduitIDs: [String]
+    public let steepSlopeConduitIDs: [String]
+    public let excessSpacingConduitIDs: [String]
+    public let swmmReportWarnings: [String]
+    public let swmmReportErrors: [String]
+
+    public var totalViolationCount: Int {
+        uphillConduitIDs.count + lowVelocityConduitIDs.count + highVelocityConduitIDs.count
+            + highFullnessConduitIDs.count + shallowCoverManholeIDs.count + deepManholeIDs.count
+            + undersizedDiameterConduitIDs.count + adverseSlopeConduitIDs.count + flatSlopeConduitIDs.count
+            + steepSlopeConduitIDs.count + excessSpacingConduitIDs.count
+    }
 }
