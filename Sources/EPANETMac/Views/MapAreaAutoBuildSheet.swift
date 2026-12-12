@@ -501,6 +501,7 @@ struct MapAreaAutoBuildSheet: View {
     @State private var isBuilding: Bool = false
     @State private var statusText: String = "Draw a Rectangle, Circle, or Custom Polygon on the map to detect roads & buildings."
     @State private var errorText: String? = nil
+    @State private var showAPISettings: Bool = false
 
     private var currentMKMapType: Binding<MKMapType> {
         Binding(
@@ -540,8 +541,19 @@ struct MapAreaAutoBuildSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    showAPISettings = true
+                } label: {
+                    Label("API Settings", systemImage: "key.horizontal")
+                        .font(.caption)
+                }
+                .controlSize(.small)
+                .help("Configure custom Overpass server or Google Maps API key")
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+            }
+            .sheet(isPresented: $showAPISettings) {
+                MapAPISettingsSheet()
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -685,7 +697,7 @@ struct MapAreaAutoBuildSheet: View {
                                     Toggle("Include service roads & alleys", isOn: $options.includeServiceRoads)
                                     Toggle("Keep largest connected network", isOn: $options.keepLargestComponentOnly)
                                     Toggle(options.targetEngine == .swmm ? "Auto-assign lowest node as Outfall" : "Auto-place preliminary Reservoir", isOn: $options.autoPlaceBoundaryNode)
-                                    Toggle("Fetch Copernicus DEM elevations", isOn: $options.fetchElevations)
+                                    Toggle("Fetch terrain elevations (DEM / Google Maps)", isOn: $options.fetchElevations)
                                     if options.targetEngine == .swmm {
                                         Toggle("Generate stormwater subcatchments & IDF storm", isOn: $options.generateStormSubcatchments)
                                         if options.generateStormSubcatchments {
@@ -1019,11 +1031,17 @@ struct MapAreaAutoBuildSheet: View {
                     await MainActor.run {
                         self.state.engineMode = .swmm
                         self.state.swmmUndoStack.append(self.state.swmmModel)
+                        self.state.swmmRedoStack.removeAll()
                         self.state.swmmModel = finalModel
                         self.state.projectCRS = built.crs
                         self.state.lastExtractedOSMData = extracted
                         self.state.swmmResults = finalResults
+                        self.state.currentPeriod = 0
                         self.state.swmmSelection = nil
+                        self.state.activeTrace = nil
+                        self.state.lastReviewReport = nil
+                        self.state.regionSelectedNodes.removeAll()
+                        self.state.regionSelectedLinks.removeAll()
                         self.state.currentFileURL = nil
                         self.state.isDirty = true
                         self.state.mapUnderlayMode = .hybrid
@@ -1044,11 +1062,17 @@ struct MapAreaAutoBuildSheet: View {
                     await MainActor.run {
                         self.state.engineMode = .epanet
                         self.state.undoStack.append(self.state.model)
+                        self.state.redoStack.removeAll()
                         self.state.model = finalModel
                         self.state.projectCRS = built.crs
                         self.state.lastExtractedOSMData = extracted
                         self.state.results = finalResults
+                        self.state.currentPeriod = 0
                         self.state.selectedElement = nil
+                        self.state.activeTrace = nil
+                        self.state.lastReviewReport = nil
+                        self.state.regionSelectedNodes.removeAll()
+                        self.state.regionSelectedLinks.removeAll()
                         self.state.currentFileURL = nil
                         self.state.isDirty = true
                         self.state.mapUnderlayMode = .hybrid

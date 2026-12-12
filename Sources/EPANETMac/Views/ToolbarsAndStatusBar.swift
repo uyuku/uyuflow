@@ -120,6 +120,9 @@ struct EPANETToolbarsView: View {
                     Button("Export KML / KMZ (Google Earth)...") { state.activeSheet = .kmlExport }
                     Divider()
                     Button("Export GeoJSON...") { state.exportGeoJSONPanel() }
+                    Button("Export for AI / LLM (.zip)...") { state.activeSheet = .aiExport }
+                    Divider()
+                    Button("Map & API Settings...") { state.activeSheet = .mapAPISettings }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "globe.europe.africa.fill")
@@ -150,6 +153,87 @@ struct EPANETToolbarsView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Select an area on Apple Maps to auto-detect roads & buildings and build a connected network (⇧⌘M)")
+
+                // Standalone Auto-Design & Stormwater Automation Menu (works on any open EPANET or SWMM network)
+                Menu {
+                    Button {
+                        state.runAutoDesign(showPopup: true)
+                    } label: {
+                        Label("Run Auto-Design (\(state.designStandard.shortName))", systemImage: "sparkles")
+                    }
+                    .disabled(!state.hasAnyNodes || state.isAutoDesigning || state.isRunningSimulation)
+
+                    Menu("Design Standard: \(state.designStandard.shortName)") {
+                        ForEach(DesignStandard.allCases) { std in
+                            Button {
+                                state.designStandard = std
+                            } label: {
+                                if state.designStandard == std {
+                                    Label(std.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(std.rawValue)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    if state.engineMode == .swmm {
+                        Menu("Generate Stormwater & IDF Storm") {
+                            ForEach([5, 10, 25, 50], id: \.self) { yr in
+                                Button("\(yr)-Year Design Storm (Subcatchments + IDF)") {
+                                    state.generateStormwaterSubcatchments(returnPeriodYears: yr)
+                                }
+                            }
+                        }
+                        .disabled(state.swmmModel.junctions.isEmpty)
+
+                        if !state.swmmModel.subcatchments.isEmpty {
+                            Button("Clear Subcatchments (\(state.swmmModel.subcatchments.count))") {
+                                state.clearStormwaterSubcatchments()
+                            }
+                        }
+                    } else {
+                        Button("Fire-Flow Compliance & Auto-Size...") {
+                            state.activeSheet = .fireFlowCompliance
+                        }
+                        .disabled(!state.hasAnyNodes)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if state.isAutoDesigning {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(.mint)
+                        }
+                        Text("Auto-Design")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Run hydraulic Auto-Design, choose design standard, or generate stormwater subcatchments on the current network (⌥⌘D)")
+
+                Button {
+                    state.activeSheet = .aiExport
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "brain.head.profile")
+                            .foregroundStyle(.pink)
+                        Text("AI Export")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.pink.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Export .inp, simulation report, diagnostics, CSV & LLM instructions as a .zip (⇧⌘E)")
 
                 if state.engineMode == .epanet {
                     Button {

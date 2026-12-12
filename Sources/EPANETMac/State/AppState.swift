@@ -141,6 +141,8 @@ public enum ActiveSheet: Identifiable {
     case resilienceAnalyzer
     case fireFlowCompliance
     case networkReview
+    case aiExport
+    case mapAPISettings
     case helpReference
     case about
 
@@ -169,6 +171,8 @@ public enum ActiveSheet: Identifiable {
         case .resilienceAnalyzer: return "resilience"
         case .fireFlowCompliance: return "fire-flow"
         case .networkReview: return "network-review"
+        case .aiExport: return "ai-export"
+        case .mapAPISettings: return "map-api-settings"
         case .helpReference: return "help"
         case .about: return "about"
         }
@@ -591,7 +595,7 @@ public final class AppState: ObservableObject {
         imgView.image = image
         imgView.imageScaling = .scaleProportionallyDown
 
-        let printInfo = NSPrintInfo.shared.copy() as! NSPrintInfo
+        let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
         printInfo.orientation = image.size.width >= image.size.height ? .landscape : .portrait
         printInfo.isHorizontallyCentered = true
         printInfo.isVerticallyCentered = true
@@ -831,10 +835,21 @@ public final class AppState: ObservableObject {
                     self.swmmModel = res.model
                     self.swmmResults = res.results
                     self.currentPeriod = 0
+                    self.activeTrace = nil
+                    self.regionSelectedNodes.removeAll()
+                    self.regionSelectedLinks.removeAll()
+                    if let sel = self.swmmSelection {
+                        let exists = sel.kind.isNode ? res.model.allNodeIDs.contains(sel.id) : res.model.allLinkIDs.contains(sel.id)
+                        if !exists { self.swmmSelection = nil }
+                    }
                     self.isDirty = true
-                    self.lastRunMessage = res.summary
+                    self.lastRunMessage = res.results.succeeded ? res.summary : "Auto-Design finished with solver error"
                     if showPopup {
-                        self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Complete", message: res.summary)
+                        if res.results.succeeded {
+                            self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Complete", message: res.summary)
+                        } else {
+                            self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Warning", message: "\(res.summary)\n\nSolver error: \(res.results.errorMessage ?? "Check Report -> Status")")
+                        }
                     }
                     onComplete?()
                 }
@@ -851,15 +866,57 @@ public final class AppState: ObservableObject {
                     self.model = res.model
                     self.results = res.results
                     self.currentPeriod = 0
+                    self.activeTrace = nil
+                    self.regionSelectedNodes.removeAll()
+                    self.regionSelectedLinks.removeAll()
+                    if let sel = self.selectedElement, sel.kind != .label {
+                        let exists = sel.kind.isNode ? res.model.allNodeIDs.contains(sel.id) : res.model.allLinkIDs.contains(sel.id)
+                        if !exists { self.selectedElement = nil }
+                    }
                     self.isDirty = true
-                    self.lastRunMessage = res.summary
+                    self.lastRunMessage = res.results.succeeded ? res.summary : "Auto-Design finished with solver error"
                     if showPopup {
-                        self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Complete", message: res.summary)
+                        if res.results.succeeded {
+                            self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Complete", message: res.summary)
+                        } else {
+                            self.presentAlert(title: "\(chosen.shortName) Water Auto-Design Warning", message: "\(res.summary)\n\nSolver error: \(res.results.errorMessage ?? "Check Report -> Status")")
+                        }
                     }
                     onComplete?()
                 }
             }
         }
+    }
+
+    public func generateStormwaterSubcatchments(returnPeriodYears: Int = 10) {
+        guard engineMode == .swmm else { return }
+        guard !swmmModel.junctions.isEmpty else {
+            presentAlert(title: "Stormwater Subcatchments", message: "Add or import SWMM manholes first before generating stormwater subcatchments.")
+            return
+        }
+        let osm = lastExtractedOSMData ?? OSMExtractedData(roads: [], buildings: [])
+        let crs = projectCRS
+        var createdCount = 0
+        mutateSWMM { m in
+            createdCount = OSMNetworkBuilder.attachStormwaterHydrology(
+                to: &m,
+                osmData: osm,
+                crs: crs,
+                returnPeriodYears: returnPeriodYears
+            )
+        }
+        lastRunMessage = "Generated \(createdCount) stormwater subcatchments (\(returnPeriodYears)-yr IDF storm)"
+        runAnalysis(showPopup: false)
+    }
+
+    public func clearStormwaterSubcatchments() {
+        guard engineMode == .swmm, !swmmModel.subcatchments.isEmpty || !swmmModel.rainGages.isEmpty else { return }
+        mutateSWMM { m in
+            m.subcatchments.removeAll()
+            m.rainGages.removeAll()
+            m.timeSeries.removeAll { $0.id.hasPrefix("IDF-") }
+        }
+        lastRunMessage = "Cleared stormwater subcatchments"
     }
 
     // MARK: - Playback Controls (Browser -> Map -> Time)

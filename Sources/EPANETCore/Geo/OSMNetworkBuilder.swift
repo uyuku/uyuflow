@@ -381,15 +381,30 @@ public struct OSMOverpassClient: Sendable {
         let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: Self.formAllowed) ?? query
         let encodedBody = "data=\(encodedQuery)"
 
+        let config = MapAPISettingsStore.current
+        var targets: [(url: String, apiKey: String?)] = []
+        let customURL = config.customOverpassURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customKey = config.customOverpassAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if config.overpassMode == .customOverpass, !customURL.isEmpty {
+            targets.append((customURL, customKey.isEmpty ? nil : customKey))
+        }
+        for ep in Self.endpoints {
+            targets.append((ep, nil))
+        }
+
         var lastError: Error = OSMBuilderError.networkFailure("No endpoints available")
-        for endpoint in Self.endpoints {
-            guard let url = URL(string: endpoint) else { continue }
+        for target in targets {
+            guard let url = URL(string: target.url) else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.httpBody = encodedBody.data(using: .utf8)
             req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("uyuflow-macOS/1.0 (hydraulic-network-builder)", forHTTPHeaderField: "User-Agent")
+            req.setValue("uyuflow-macOS/1.4 (hydraulic-network-builder)", forHTTPHeaderField: "User-Agent")
+            if let key = target.apiKey, !key.isEmpty {
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                req.setValue(key, forHTTPHeaderField: "X-API-Key")
+            }
             req.timeoutInterval = 30
 
             do {

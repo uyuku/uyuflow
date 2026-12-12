@@ -71,6 +71,11 @@ struct EPANETMacApp: App {
         }
         .defaultSize(width: 1360, height: 860)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Map & API Settings...") { state.activeSheet = .mapAPISettings }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+
             // 1. FILE MENU (Exact EPANET 2.2 Order + New Chooser & KML/KMZ Import/Export)
             CommandGroup(replacing: .newItem) {
                 Button("New...") { state.activeSheet = .newProjectChooser }
@@ -111,6 +116,9 @@ struct EPANETMacApp: App {
                     Button("GeoJSON (.geojson)...") { state.exportGeoJSONPanel() }
                     Button("Results Table (.csv)...") { state.exportResultsCSVPanel() }
                     Button("WNTR Python Script (.py)...") { state.exportWNTRScriptPanel() }
+                    Divider()
+                    Button("Export for AI / LLM (.zip)...") { state.activeSheet = .aiExport }
+                        .keyboardShortcut("e", modifiers: [.command, .shift])
                 }
                 Divider()
                 Button("Print Map...") { state.printMap() }
@@ -352,6 +360,10 @@ struct MainWorkspaceView: View {
             FireFlowComplianceSheet(state: state)
         case .networkReview:
             NetworkReviewSheet(state: state)
+        case .aiExport:
+            AIExportSheet(state: state)
+        case .mapAPISettings:
+            MapAPISettingsSheet()
         case .helpReference:
             HelpReferenceSheet()
         case .about:

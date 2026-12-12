@@ -76,6 +76,32 @@ public struct NetworkReviewer: Sendable {
     public func review(model: NetworkModel, proximityTolerance: Double? = nil) -> NetworkReviewReport {
         var issues: [NetworkReviewIssue] = []
 
+        // 0. Duplicate node / link IDs
+        var seenNodeIDs = Set<String>()
+        var dupNodeIDs = Set<String>()
+        for nid in model.allNodeIDs where !seenNodeIDs.insert(nid).inserted { dupNodeIDs.insert(nid) }
+        for nid in dupNodeIDs.sorted() {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .topology,
+                title: "Duplicate node ID \(nid)",
+                detail: "Multiple nodes share ID \(nid). Rename or remove duplicates before simulation.",
+                nodeIDs: [nid]
+            ))
+        }
+        var seenLinkIDs = Set<String>()
+        var dupLinkIDs = Set<String>()
+        for lid in model.allLinkIDs where !seenLinkIDs.insert(lid).inserted { dupLinkIDs.insert(lid) }
+        for lid in dupLinkIDs.sorted() {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .topology,
+                title: "Duplicate link ID \(lid)",
+                detail: "Multiple links share ID \(lid). Rename or remove duplicates before simulation.",
+                linkIDs: [lid]
+            ))
+        }
+
         let allNodes = Set(model.allNodeIDs)
         let sourceNodes = Set(model.reservoirs.map(\.id) + model.tanks.map(\.id))
         let coords = model.nodeCoordinatesMap()
@@ -265,6 +291,32 @@ public struct NetworkReviewer: Sendable {
 
     public func review(swmmModel model: SWMMModel, proximityTolerance: Double? = nil) -> NetworkReviewReport {
         var issues: [NetworkReviewIssue] = []
+
+        // 0. Duplicate node / link IDs (SWMM ERROR 207)
+        var seenNodeIDs = Set<String>()
+        var dupNodeIDs = Set<String>()
+        for nid in model.allNodeIDs where !seenNodeIDs.insert(nid).inserted { dupNodeIDs.insert(nid) }
+        for nid in dupNodeIDs.sorted() {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .topology,
+                title: "Duplicate node ID \(nid) (SWMM Error 207)",
+                detail: "Multiple nodes share ID \(nid). Run Auto-Design to sanitize duplicates or remove them manually.",
+                nodeIDs: [nid]
+            ))
+        }
+        var seenLinkIDs = Set<String>()
+        var dupLinkIDs = Set<String>()
+        for lid in model.allLinkIDs where !seenLinkIDs.insert(lid).inserted { dupLinkIDs.insert(lid) }
+        for lid in dupLinkIDs.sorted() {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .topology,
+                title: "Duplicate link ID \(lid) (SWMM Error 207)",
+                detail: "Multiple links share ID \(lid). Run Auto-Design to sanitize duplicates or remove them manually.",
+                linkIDs: [lid]
+            ))
+        }
 
         let allNodes = Set(model.allNodeIDs)
         let outfallIDs = Set(model.outfalls.map(\.id))

@@ -7,15 +7,14 @@ public enum ElevationServiceError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidResponse: return "Invalid elevation data returned by Open-Meteo."
+        case .invalidResponse: return "Invalid elevation data returned by the elevation provider."
         case .httpError(let code): return "Elevation service returned HTTP \(code)."
         case .offline(let msg): return "Could not reach elevation service: \(msg)"
         }
     }
 }
 
-/// Fetches real-world terrain elevations (Copernicus 90m DEM) via Open-Meteo Elevation API.
-/// Batches up to 100 coordinates per request, zero API key required.
+/// Fetches real-world terrain elevations via Google Maps Elevation API (if configured) or free Open-Meteo Copernicus DEM.
 public struct ElevationService: Sendable {
     public init() {}
 
@@ -23,13 +22,106 @@ public struct ElevationService: Sendable {
         let elevation: [Double]
     }
 
-    public func fetchElevationMeters(for coord: GeoCoordinate) async throws -> Double {
-        let vals = try await fetchElevationsMeters(for: [coord])
+    private struct GoogleElevationResult: Decodable {
+        let elevation: Double
+    }
+    private struct GoogleElevationPayload: Decodable {
+        let status: String
+        let results: [GoogleElevationResult]?
+    }
+
+    public func fetchElevationMeters(
+        for coord: GeoCoordinate,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async throws -> Double {
+        let vals = try await fetchElevationsMeters(for: [coord], config: config)
         return vals.first ?? 0.0
     }
 
-    public func fetchElevationsMeters(for coords: [GeoCoordinate]) async throws -> [Double] {
+    /// Tests a single coordinate against `config` without persisting settings, reporting the exact provider that responded.
+    public func fetchElevationWithProvider(
+        for coord: GeoCoordinate,
+        config: MapAPIConfiguration
+    ) async throws -> (meters: Double, provider: String, fallbackNote: String?) {
+        if config.elevationMode == .googleMaps && !config.hasGoogleKey {
+            throw ElevationServiceError.offline("Google Maps Elevation mode is selected, but no Google Maps API key is entered.")
+        }
+        if config.effectiveUsesGoogleElevation {
+            do {
+                let vals = try await fetchViaGoogleMaps(
+                    coords: [coord],
+                    apiKey: config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                return (vals.first ?? 0.0, "Google Maps Elevation API", nil)
+            } catch {
+                if config.elevationMode == .googleMaps {
+                    throw error
+                }
+                let fallbackVals = try await fetchViaOpenMeteo(coords: [coord])
+                return (fallbackVals.first ?? 0.0, "Free Open-Meteo DEM (Fallback)", error.localizedDescription)
+            }
+        }
+        let vals = try await fetchViaOpenMeteo(coords: [coord])
+        return (vals.first ?? 0.0, "Free Open-Meteo DEM", nil)
+    }
+
+    public func fetchElevationsMeters(
+        for coords: [GeoCoordinate],
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async throws -> [Double] {
         guard !coords.isEmpty else { return [] }
+        if config.elevationMode == .googleMaps && !config.hasGoogleKey {
+            throw ElevationServiceError.offline("Google Maps Elevation mode is selected, but no Google Maps API key is entered.")
+        }
+        if config.effectiveUsesGoogleElevation {
+            do {
+                return try await fetchViaGoogleMaps(coords: coords, apiKey: config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            } catch {
+                if config.elevationMode == .googleMaps {
+                    throw error
+                }
+            }
+        }
+        return try await fetchViaOpenMeteo(coords: coords)
+    }
+
+    private func fetchViaGoogleMaps(coords: [GeoCoordinate], apiKey: String) async throws -> [Double] {
+        var all: [Double] = []
+        all.reserveCapacity(coords.count)
+        let batchSize = 95
+        var idx = 0
+        while idx < coords.count {
+            let end = min(idx + batchSize, coords.count)
+            let batch = Array(coords[idx..<end])
+            let locs = batch.map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }.joined(separator: "|")
+            var comps = URLComponents(string: "https://maps.googleapis.com/maps/api/elevation/json")
+            comps?.queryItems = [
+                URLQueryItem(name: "locations", value: locs),
+                URLQueryItem(name: "key", value: apiKey)
+            ]
+            guard let url = comps?.url else { throw ElevationServiceError.invalidResponse }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            let (data, response): (Data, URLResponse)
+            do {
+                (data, response) = try await URLSession.shared.data(for: req)
+            } catch {
+                throw ElevationServiceError.offline(error.localizedDescription)
+            }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw ElevationServiceError.httpError(http.statusCode)
+            }
+            let decoded = try JSONDecoder().decode(GoogleElevationPayload.self, from: data)
+            guard decoded.status == "OK", let results = decoded.results, results.count == batch.count else {
+                throw ElevationServiceError.offline("Google Maps Elevation API status: \(decoded.status)")
+            }
+            all.append(contentsOf: results.map(\.elevation))
+            idx = end
+        }
+        return all
+    }
+
+    private func fetchViaOpenMeteo(coords: [GeoCoordinate]) async throws -> [Double] {
         var all: [Double] = []
         all.reserveCapacity(coords.count)
 

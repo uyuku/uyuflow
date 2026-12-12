@@ -498,7 +498,8 @@ public struct NetworkAutoDesigner: Sendable {
             if !highZone.isEmpty {
                 var boostCuts: [(pipeID: String, lowSideID: String, highSideID: String, deficit: Double)] = []
                 for pipe in model.pipes {
-                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") { continue }
+                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") || pipe.id.hasPrefix("P-PMP-") || pipe.id.hasPrefix("P-PRV-") || pipe.id.hasPrefix("P-TANK-") { continue }
+                    if pipe.startNode.hasPrefix("J-PMP-") || pipe.endNode.hasPrefix("J-PMP-") || pipe.startNode.hasPrefix("J-PRV-") || pipe.endNode.hasPrefix("J-PRV-") { continue }
                     let sInHigh = highZone.contains(pipe.startNode)
                     let eInHigh = highZone.contains(pipe.endNode)
                     if sInHigh == eInHigh { continue }
@@ -667,7 +668,8 @@ public struct NetworkAutoDesigner: Sendable {
             if !lowZone.isEmpty {
                 var cutPipes: [(pipeID: String, upID: String, downID: String, downP: Double)] = []
                 for pipe in model.pipes {
-                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") || pipe.id.hasPrefix("P-TANK-") { continue }
+                    if pipe.id == "P-SRC" || pipe.id.hasPrefix("L-") || pipe.id.hasPrefix("P-TANK-") || pipe.id.hasPrefix("P-PRV-") || pipe.id.hasPrefix("P-PMP-") { continue }
+                    if pipe.startNode.hasPrefix("J-PRV-") || pipe.endNode.hasPrefix("J-PRV-") || pipe.startNode.hasPrefix("J-PMP-") || pipe.endNode.hasPrefix("J-PMP-") { continue }
                     let sInLow = lowZone.contains(pipe.startNode)
                     let eInLow = lowZone.contains(pipe.endNode)
                     if sInLow == eInLow { continue }
@@ -817,6 +819,16 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
+        // Safety rollback: never turn a runnable model into an un-runnable one
+        if !sim.succeeded {
+            let origSim = engine.run(model: inputModel)
+            if origSim.succeeded {
+                model = inputModel
+                sim = origSim
+                pipesUpsized = 0; pipesDownsized = 0; prvsAdded = 0; boostersAdded = 0; tanksAdded = 0; reservoirAdjusted = false
+            }
+        }
+
         let finalCost = costCatalog.estimateEPANETCost(model: model).totalCostUSD
         let costSaved = max(0.0, preOptCost - finalCost)
         let (minP, maxP) = sim.succeeded ? Self.epanetPressureRange(model: model, sim: sim) : (0, 0)
@@ -872,7 +884,8 @@ public struct NetworkAutoDesigner: Sendable {
         maxIterations: Int = 6,
         optimizeCost: Bool = true
     ) -> SWMMAutoDesignResult {
-        var model = inputModel
+        let sanitizedInput = Self.sanitizeSWMMTopology(inputModel)
+        var model = sanitizedInput
         let engine = SWMMEngine()
         let costCatalog = PipeUnitCostCatalog()
         let isSI = model.options.flowUnits.isSI
@@ -1011,15 +1024,39 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
-        // 4. Cascading Drop Manholes (Şütlü Baca) on steep hillsides
+        // 4. Cascading Drop Manholes (Şütlü Baca) on steep hillsides — strictly idempotent with unique IDs
+        var usedNodeIDs = Set(model.allNodeIDs)
+        var usedLinkIDs = Set(model.allLinkIDs)
+        func nextUniqueDMID() -> String {
+            var i = 1
+            while usedNodeIDs.contains("DM-\(i)") { i += 1 }
+            let id = "DM-\(i)"
+            usedNodeIDs.insert(id)
+            return id
+        }
+        func nextUniqueSegmentID(base: String, preferredSuffix: Int) -> String {
+            var candidate = "\(base)-\(preferredSuffix)"
+            var extra = preferredSuffix
+            while usedLinkIDs.contains(candidate) {
+                extra += 1
+                candidate = "\(base)-\(extra)"
+            }
+            usedLinkIDs.insert(candidate)
+            return candidate
+        }
+
         var cascadeConduits: [SWMMConduit] = []
         var dmCount = 0
         for c in model.conduits {
-            guard let z1 = Self.swmmInvert(of: c.fromNode, in: model),
+            // Never re-split an already-cascaded drop manhole segment or self-loop
+            guard c.fromNode != c.toNode,
+                  !c.fromNode.hasPrefix("DM-"),
+                  !c.toNode.hasPrefix("DM-"),
+                  let z1 = Self.swmmInvert(of: c.fromNode, in: model),
                   let z2 = Self.swmmInvert(of: c.toNode, in: model),
                   let p1 = model.nodeCoordinate(c.fromNode),
                   let p2 = model.nodeCoordinate(c.toNode),
-                  c.length > 10.0 * lenScale else {
+                  c.length >= 20.0 * lenScale else {
                 cascadeConduits.append(c)
                 continue
             }
@@ -1031,16 +1068,17 @@ public struct NetworkAutoDesigner: Sendable {
             let maxDropPerManhole = 3.5 * lenScale
 
             if excessDrop > maxDropPerManhole && !outfallSet.contains(c.toNode) {
-                let stages = min(5, max(1, Int(ceil(excessDrop / maxDropPerManhole)) - 1))
+                let maxByLength = max(1, Int(floor(c.length / (10.0 * lenScale))) - 1)
+                let stages = min(4, min(maxByLength, max(1, Int(ceil(excessDrop / maxDropPerManhole)) - 1)))
                 let segCount = stages + 1
-                let segLen = max(5.0 * lenScale, c.length / Double(segCount))
+                let segLen = max(8.0 * lenScale, c.length / Double(segCount))
                 let dropStep = rawDrop / Double(segCount)
                 var prevNode = c.fromNode
                 for s in 1...segCount {
                     let nextNode: String
                     if s < segCount {
                         dmCount += 1
-                        let dmID = "DM-\(dmCount)"
+                        let dmID = nextUniqueDMID()
                         let frac = Double(s) / Double(segCount)
                         let pt = Point2D(x: p1.x + frac * (p2.x - p1.x), y: p1.y + frac * (p2.y - p1.y))
                         let dmInv = ((z1 - Double(s) * dropStep) * 100).rounded() / 100.0
@@ -1057,7 +1095,7 @@ public struct NetworkAutoDesigner: Sendable {
                         nextNode = c.toNode
                     }
                     var seg = c
-                    seg.id = s == 1 ? c.id : "\(c.id)-\(s)"
+                    seg.id = s == 1 ? c.id : nextUniqueSegmentID(base: c.id, preferredSuffix: s)
                     seg.fromNode = prevNode
                     seg.toNode = nextNode
                     seg.vertices = []
@@ -1207,6 +1245,16 @@ public struct NetworkAutoDesigner: Sendable {
             }
         }
 
+        // Safety rollback: never turn a runnable SWMM model into an un-runnable one
+        if !sim.succeeded {
+            let origSim = engine.run(model: sanitizedInput)
+            if origSim.succeeded {
+                model = sanitizedInput
+                sim = origSim
+                conduitsUpsized = 0; conduitsDownsized = 0; invertsGraded = 0; dropManholesAdded = 0; adverseReversed = 0
+            }
+        }
+
         let finalCost = costCatalog.estimateSWMMCost(model: model).totalCostUSD
         let costSaved = max(0.0, preOptCost - finalCost)
         let (maxCap, maxV) = sim.succeeded ? Self.swmmPeakMetrics(sim: sim) : (0, 0)
@@ -1235,6 +1283,30 @@ public struct NetworkAutoDesigner: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Removes duplicate node/link IDs and self-loop conduits so SWMM never hits ERROR 207 or self-loop traps.
+    private static func sanitizeSWMMTopology(_ input: SWMMModel) -> SWMMModel {
+        var m = input
+        var seenNodes = Set<String>()
+        m.junctions = m.junctions.filter { seenNodes.insert($0.id).inserted }
+        m.outfalls = m.outfalls.filter { seenNodes.insert($0.id).inserted }
+        m.storages = m.storages.filter { seenNodes.insert($0.id).inserted }
+
+        var seenLinks = Set<String>()
+        m.conduits = m.conduits.filter { c in
+            c.fromNode != c.toNode && seenNodes.contains(c.fromNode) && seenNodes.contains(c.toNode) && seenLinks.insert(c.id).inserted
+        }
+        m.pumps = m.pumps.filter { p in
+            p.fromNode != p.toNode && seenNodes.contains(p.fromNode) && seenNodes.contains(p.toNode) && seenLinks.insert(p.id).inserted
+        }
+        m.orifices = m.orifices.filter { o in
+            o.fromNode != o.toNode && seenNodes.contains(o.fromNode) && seenNodes.contains(o.toNode) && seenLinks.insert(o.id).inserted
+        }
+        m.weirs = m.weirs.filter { w in
+            w.fromNode != w.toNode && seenNodes.contains(w.fromNode) && seenNodes.contains(w.toNode) && seenLinks.insert(w.id).inserted
+        }
+        return m
+    }
 
     private static func swmmInvert(of nodeID: String, in model: SWMMModel) -> Double? {
         if let j = model.junctions.first(where: { $0.id == nodeID }) { return j.invertElev }

@@ -1035,6 +1035,8 @@ struct EPANETSelfTest {
             check(false, "Section 17 Advanced Automation test threw error: \(error)")
         }
 
+        Section18Tests.run { cond, msg in check(cond, msg) }
+
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")
         if failures > 0 { exit(1) }
     }

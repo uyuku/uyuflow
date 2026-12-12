@@ -285,6 +285,9 @@ public struct SWMMINPCodec {
                     model.conduits[i].vertices.append(Point2D(x: x, y: y))
                 }
 
+            case "REPORT":
+                break
+
             default:
                 if !section.isEmpty {
                     model.extraSections[section, default: []].append(rawLine)

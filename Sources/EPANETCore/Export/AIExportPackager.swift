@@ -1,0 +1,527 @@
+import Foundation
+
+public struct AIExportOptions: Sendable {
+    public var projectName: String
+    public var engineerQuestion: String
+    public var designStandard: DesignStandard
+    public var includeStatusReport: Bool
+    public var includeDiagnostics: Bool
+    public var includeElementsCSV: Bool
+
+    public init(
+        projectName: String = "Network",
+        engineerQuestion: String = "",
+        designStandard: DesignStandard = .ilbank,
+        includeStatusReport: Bool = true,
+        includeDiagnostics: Bool = true,
+        includeElementsCSV: Bool = true
+    ) {
+        self.projectName = projectName
+        self.engineerQuestion = engineerQuestion
+        self.designStandard = designStandard
+        self.includeStatusReport = includeStatusReport
+        self.includeDiagnostics = includeDiagnostics
+        self.includeElementsCSV = includeElementsCSV
+    }
+}
+
+public struct AIExportBundle: Sendable {
+    public let zipData: Data
+    public let promptMarkdown: String
+    public let includedFiles: [(name: String, sizeBytes: Int)]
+}
+
+/// Packages a complete hydraulic network (.inp), simulation results, diagnostics, element CSV,
+/// design criteria, BOQ, and tailored LLM editing instructions into a single portable .zip archive.
+public struct AIExportPackager: Sendable {
+    public init() {}
+
+    public func packageEPANET(
+        model: NetworkModel,
+        results: SimulationResults?,
+        period: Int = 0,
+        options: AIExportOptions
+    ) throws -> AIExportBundle {
+        let safeBase = Self.sanitizeFilename(options.projectName.isEmpty ? "WaterNetwork" : options.projectName)
+        let inpName = "\(safeBase).inp"
+        let inpText = INPWriter().serialize(model)
+        let review = NetworkReviewer().review(model: model)
+        let cost = PipeUnitCostCatalog().estimateEPANETCost(model: model)
+        let criteria = options.designStandard.criteria
+
+        var entries: [(name: String, data: Data)] = []
+
+        let prompt = buildEPANETPrompt(
+            inpName: inpName,
+            model: model,
+            results: results,
+            review: review,
+            cost: cost,
+            criteria: criteria,
+            options: options
+        )
+        entries.append(("00_AI_INSTRUCTIONS.md", Data(prompt.utf8)))
+        entries.append((inpName, Data(inpText.utf8)))
+
+        if options.includeDiagnostics {
+            let diag = formatReviewMarkdown(review, title: "EPANET 2.3 Network Diagnostics")
+            entries.append(("01_NETWORK_DIAGNOSTICS.md", Data(diag.utf8)))
+        }
+
+        if options.includeStatusReport {
+            let simDoc = formatEPANETSimulationMarkdown(model: model, results: results, period: period)
+            entries.append(("02_SIMULATION_REPORT.md", Data(simDoc.utf8)))
+        }
+
+        if options.includeElementsCSV {
+            let csv = formatEPANETElementsCSV(model: model, results: results, period: period)
+            entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
+        }
+
+        let boq = formatEPANETStandardsAndBOQ(model: model, criteria: criteria, cost: cost)
+        entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
+
+        let zipData = PureSwiftZIPWriter.createArchive(entries: entries)
+        let manifest = entries.map { ($0.name, $0.data.count) }
+        return AIExportBundle(zipData: zipData, promptMarkdown: prompt, includedFiles: manifest)
+    }
+
+    public func packageSWMM(
+        model: SWMMModel,
+        results: SWMMSimulationResults?,
+        period: Int = 0,
+        options: AIExportOptions
+    ) throws -> AIExportBundle {
+        let safeBase = Self.sanitizeFilename(options.projectName.isEmpty ? "SewerNetwork" : options.projectName)
+        let inpName = "\(safeBase).inp"
+        let inpText = SWMMINPCodec().serialize(model)
+        let review = NetworkReviewer().review(swmmModel: model)
+        let cost = PipeUnitCostCatalog().estimateSWMMCost(model: model)
+        let criteria = options.designStandard.criteria
+
+        var entries: [(name: String, data: Data)] = []
+
+        let prompt = buildSWMMPrompt(
+            inpName: inpName,
+            model: model,
+            results: results,
+            review: review,
+            cost: cost,
+            criteria: criteria,
+            options: options
+        )
+        entries.append(("00_AI_INSTRUCTIONS.md", Data(prompt.utf8)))
+        entries.append((inpName, Data(inpText.utf8)))
+
+        if options.includeDiagnostics {
+            let diag = formatReviewMarkdown(review, title: "SWMM 5.2.4 Network Diagnostics")
+            entries.append(("01_NETWORK_DIAGNOSTICS.md", Data(diag.utf8)))
+        }
+
+        if options.includeStatusReport {
+            let simDoc = formatSWMMSimulationMarkdown(model: model, results: results, period: period)
+            entries.append(("02_SIMULATION_REPORT.md", Data(simDoc.utf8)))
+        }
+
+        if options.includeElementsCSV {
+            let csv = formatSWMMElementsCSV(model: model, results: results, period: period)
+            entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
+        }
+
+        let boq = formatSWMMStandardsAndBOQ(model: model, criteria: criteria, cost: cost)
+        entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
+
+        let zipData = PureSwiftZIPWriter.createArchive(entries: entries)
+        let manifest = entries.map { ($0.name, $0.data.count) }
+        return AIExportBundle(zipData: zipData, promptMarkdown: prompt, includedFiles: manifest)
+    }
+
+    // MARK: - Prompt Builders
+
+    private func buildEPANETPrompt(
+        inpName: String,
+        model: NetworkModel,
+        results: SimulationResults?,
+        review: NetworkReviewReport,
+        cost: NetworkCostEstimate,
+        criteria: HydraulicDesignCriteria,
+        options: AIExportOptions
+    ) -> String {
+        let q = options.engineerQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userGoal = q.isEmpty
+            ? "Review this water distribution network, diagnose any hydraulic or topological problems (low/high pressures, excessive velocities/headlosses, disconnected nodes, or pump/PRV issues), and produce a fixed, ready-to-import `\(inpName)` file."
+            : q
+
+        let simStatus: String = {
+            guard let r = results else { return "Not run yet" }
+            if !r.succeeded { return "FAILED — \(r.errorMessage ?? "see 02_SIMULATION_REPORT.md")" }
+            return "Succeeded (\(r.periodCount) periods, \(r.warnings.count) warning(s))"
+        }()
+
+        return """
+        # AI Hydraulic Engineering Assistant Context — EPANET 2.3 (`uyuflow`)
+
+        ## Engineer's Request
+        \(userGoal)
+
+        ## Project Overview
+        - **Engine**: OWA-EPANET 2.3 (Pressurized Water Distribution)
+        - **Network File**: `\(inpName)`
+        - **Flow Units**: `\(model.hydraulics.flowUnits.rawValue)` | **Headloss Formula**: `\(model.hydraulics.headlossFormula.rawValue)` | **Demand Model**: `\(model.hydraulics.demandModel.rawValue)`
+        - **Elements**: \(model.junctions.count) junctions, \(model.reservoirs.count) reservoirs, \(model.tanks.count) tanks, \(model.pipes.count) pipes, \(model.pumps.count) pumps, \(model.valves.count) valves
+        - **Simulation Status**: \(simStatus)
+        - **Diagnostics Summary**: \(review.errorCount) error(s), \(review.warningCount) warning(s), \(review.infoCount) info
+        - **Active Design Standard**: \(criteria.standard.rawValue) (P: \(String(format: "%.1f–%.1f", criteria.minOperatingPressureM, criteria.maxStaticPressureM)) m, Vmax: \(String(format: "%.2f", criteria.maxWaterVelocityMS)) m/s, Jmax: \(String(format: "%.1f", criteria.maxUnitHeadlossMPerKm)) m/km, Dmin: \(String(format: "%.0f", criteria.minWaterMainMM)) mm)
+        - **Estimated Cost**: $\(Int(cost.totalCostUSD)) (\(String(format: "%.0f", cost.totalLengthMeters)) m total pipe)
+
+        ## Files Included in This Bundle
+        1. `\(inpName)` — Full EPANET 2.3 input file (exact project state).
+        2. `01_NETWORK_DIAGNOSTICS.md` — Pre-simulation topology & engineering checks.
+        3. `02_SIMULATION_REPORT.md` — Computed pressure/velocity summary and full EPANET status report.
+        4. `03_ELEMENTS_AND_RESULTS.csv` — Complete node & link table with geometry and simulation results.
+        5. `04_STANDARDS_AND_BOQ.md` — Municipal standard limits and diameter Bill of Quantities.
+
+        ## Rules When Editing `\(inpName)`
+        1. Return a **complete, valid EPANET 2.2/2.3 `.inp` file** (not a partial snippet) so the engineer can open it directly in `uyuflow`.
+        2. Preserve all `[COORDINATES]` and `[VERTICES]` so the network stays georeferenced on Apple Maps.
+        3. Never introduce duplicate node/link IDs, self-loops (`Node1 == Node2`), or dangling node references.
+        4. If adding pumps or PRVs, include required `[CURVES]` and dedicated inlet/outlet junctions so EPANET does not raise Error 220 (valve connected to another valve/pump/reservoir).
+        5. List every parameter change you made (pipe diameters, roughness, PRV settings, pump curves, elevations) in a short changelog above the `.inp` file.
+        """
+    }
+
+    private func buildSWMMPrompt(
+        inpName: String,
+        model: SWMMModel,
+        results: SWMMSimulationResults?,
+        review: NetworkReviewReport,
+        cost: NetworkCostEstimate,
+        criteria: HydraulicDesignCriteria,
+        options: AIExportOptions
+    ) -> String {
+        let q = options.engineerQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userGoal = q.isEmpty
+            ? "Review this gravity sewer/stormwater network, diagnose any SWMM 5.2 errors, adverse/flat/steep slopes, surcharging, flooding, or routing issues, and produce a fixed, ready-to-import `\(inpName)` file."
+            : q
+
+        let simStatus: String = {
+            guard let r = results else { return "Not run yet" }
+            if !r.succeeded { return "FAILED — \(r.errorMessage ?? "see 02_SIMULATION_REPORT.md")" }
+            return String(format: "Succeeded (%d periods, mass routing error %.3f%%)", r.periodCount, r.flowRoutingErrorPct)
+        }()
+
+        return """
+        # AI Hydraulic Engineering Assistant Context — SWMM 5.2.4 (`uyuflow`)
+
+        ## Engineer's Request
+        \(userGoal)
+
+        ## Project Overview
+        - **Engine**: OWA-SWMM 5.2.4 (Gravity Sewer & Stormwater Drainage)
+        - **Network File**: `\(inpName)`
+        - **Flow Units**: `\(model.options.flowUnits.rawValue)` | **Routing Model**: `\(model.options.routingModel.rawValue)`
+        - **Elements**: \(model.junctions.count) manholes, \(model.outfalls.count) outfalls, \(model.storages.count) storages, \(model.conduits.count) conduits, \(model.pumps.count) pumps, \(model.subcatchments.count) subcatchments
+        - **Simulation Status**: \(simStatus)
+        - **Diagnostics Summary**: \(review.errorCount) error(s), \(review.warningCount) warning(s), \(review.infoCount) info
+        - **Active Design Standard**: \(criteria.standard.rawValue) (Dmin: \(String(format: "%.0f", criteria.minSewerMainMM)) mm, max d/D: \(String(format: "%.2f", criteria.maxSewerFullness)), V: \(String(format: "%.2f–%.2f", criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS)) m/s, min cover: \(String(format: "%.2f", criteria.minCoverDepthM)) m)
+        - **Estimated Cost**: $\(Int(cost.totalCostUSD)) (\(String(format: "%.0f", cost.totalLengthMeters)) m total conduit)
+
+        ## Files Included in This Bundle
+        1. `\(inpName)` — Full SWMM 5.2.4 input file (exact project state).
+        2. `01_NETWORK_DIAGNOSTICS.md` — Pre-simulation topology, slope, cover, and outfall checks.
+        3. `02_SIMULATION_REPORT.md` — Computed depth/fullness/velocity summary and full SWMM status report.
+        4. `03_ELEMENTS_AND_RESULTS.csv` — Complete manhole, outfall, and conduit table with geometry and simulation results.
+        5. `04_STANDARDS_AND_BOQ.md` — Municipal standard limits and conduit diameter Bill of Quantities.
+
+        ## Rules When Editing `\(inpName)`
+        1. Return a **complete, valid SWMM 5.2 `.inp` file** (not a partial snippet) so the engineer can open it directly in `uyuflow`.
+        2. Preserve `[COORDINATES]`, `[VERTICES]`, and `[Polygons]` so the network stays aligned on Apple Maps.
+        3. Never introduce duplicate IDs (`ERROR 207`), self-loop conduits (`FromNode == ToNode`), or multiple links into a single outfall (`ERROR 141`).
+        4. Keep `FLOW_ROUTING DYNWAVE` for looped street networks so SWMM does not fail with `ERROR 133` (multiple outlet links under KINWAVE).
+        5. List every parameter change you made (invert elevations, conduit diameters, drop offsets, roughness, subcatchments) in a short changelog above the `.inp` file.
+        """
+    }
+
+    // MARK: - Section Formatters
+
+    private func formatReviewMarkdown(_ review: NetworkReviewReport, title: String) -> String {
+        var out = "# \(title)\n\n"
+        out += "- Errors: \(review.errorCount)\n"
+        out += "- Warnings: \(review.warningCount)\n"
+        out += "- Info: \(review.infoCount)\n\n"
+        if review.issues.isEmpty {
+            out += "No issues detected.\n"
+            return out
+        }
+        for issue in review.issues {
+            out += "- **[\(issue.severity.rawValue.uppercased())]** (\(issue.category.rawValue)) \(issue.title)\n"
+            out += "  - \(issue.detail)\n"
+        }
+        return out
+    }
+
+    private func formatEPANETSimulationMarkdown(model: NetworkModel, results: SimulationResults?, period: Int) -> String {
+        guard let res = results else {
+            return "# EPANET Simulation Report\n\nSimulation has not been run yet.\n"
+        }
+        var out = "# EPANET 2.3 Simulation Report\n\n"
+        out += "- **Succeeded**: \(res.succeeded)\n"
+        out += "- **Periods**: \(res.periodCount) (current period: \(res.formattedTime(at: period)))\n"
+        if let err = res.errorMessage { out += "- **Error**: \(err)\n" }
+        if !res.warnings.isEmpty {
+            out += "\n## Warnings\n"
+            for w in res.warnings { out += "- \(w)\n" }
+        }
+        if res.succeeded {
+            let pRange = res.nodeRange(parameter: .pressure, period: period, model: model)
+            let vRange = res.linkRange(parameter: .velocity, period: period, model: model)
+            out += "\n## Hydraulic Snapshot (Period \(res.formattedTime(at: period)))\n"
+            out += String(format: "- Pressure Range: %.2f to %.2f\n", pRange.min, pRange.max)
+            out += String(format: "- Velocity Range: %.2f to %.2f\n", vRange.min, vRange.max)
+        }
+        out += "\n## Raw EPANET Status Report\n```\n\(res.statusReport)\n```\n"
+        return out
+    }
+
+    private func formatSWMMSimulationMarkdown(model: SWMMModel, results: SWMMSimulationResults?, period: Int) -> String {
+        guard let res = results else {
+            return "# SWMM Simulation Report\n\nSimulation has not been run yet.\n"
+        }
+        var out = "# SWMM 5.2.4 Simulation Report\n\n"
+        out += "- **Succeeded**: \(res.succeeded)\n"
+        out += "- **Periods**: \(res.periodCount) (current period: \(res.formattedTime(at: period)))\n"
+        out += String(format: "- **Flow Routing Mass Balance Error**: %.3f%%\n", res.flowRoutingErrorPct)
+        if let err = res.errorMessage { out += "- **Error**: \(err)\n" }
+        if res.succeeded {
+            let dRange = res.nodeRange(parameter: .depth, period: period)
+            let cRange = res.linkRange(parameter: .capacity, period: period)
+            let vRange = res.linkRange(parameter: .velocity, period: period)
+            out += "\n## Hydraulic Snapshot (Period \(res.formattedTime(at: period)))\n"
+            out += String(format: "- Node Depth Range: %.2f to %.2f\n", dRange.min, dRange.max)
+            out += String(format: "- Conduit Fullness (d/D) Range: %.2f to %.2f\n", cRange.min, cRange.max)
+            out += String(format: "- Conduit Velocity Range: %.2f to %.2f\n", vRange.min, vRange.max)
+        }
+        out += "\n## Raw SWMM Status Report\n```\n\(res.statusReport)\n```\n"
+        return out
+    }
+
+    private func formatEPANETElementsCSV(model: NetworkModel, results: SimulationResults?, period: Int) -> String {
+        var lines = ["Kind,ID,FromNode,ToNode,ElevationOrHead,BaseDemand,Length,Diameter,Roughness,StatusOrSetting,SimHead,SimPressure,SimFlow,SimVelocity,SimUnitHeadloss"]
+        for j in model.junctions {
+            let h = results?.nodeValue(id: j.id, parameter: .head, period: period, model: model)
+            let p = results?.nodeValue(id: j.id, parameter: .pressure, period: period, model: model)
+            lines.append("Junction,\(j.id),,,\(fmt(j.elevation)),\(fmt(j.baseDemand)),,,,,\(fmtOpt(h)),\(fmtOpt(p)),,,")
+        }
+        for r in model.reservoirs {
+            let h = results?.nodeValue(id: r.id, parameter: .head, period: period, model: model)
+            lines.append("Reservoir,\(r.id),,,\(fmt(r.totalHead)),,,,,,\(fmtOpt(h)),,,,")
+        }
+        for t in model.tanks {
+            let h = results?.nodeValue(id: t.id, parameter: .head, period: period, model: model)
+            let p = results?.nodeValue(id: t.id, parameter: .pressure, period: period, model: model)
+            lines.append("Tank,\(t.id),,,\(fmt(t.elevation)),,,,\(fmt(t.diameter)),,\(fmtOpt(h)),\(fmtOpt(p)),,,")
+        }
+        for p in model.pipes {
+            let q = results?.linkValue(id: p.id, parameter: .flow, period: period, model: model)
+            let v = results?.linkValue(id: p.id, parameter: .velocity, period: period, model: model)
+            let hl = results?.linkValue(id: p.id, parameter: .unitHeadloss, period: period, model: model)
+            lines.append("Pipe,\(p.id),\(p.startNode),\(p.endNode),,,\(fmt(p.length)),\(fmt(p.diameter)),\(fmt(p.roughness)),\(p.initialStatus.rawValue),,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(hl))")
+        }
+        for pm in model.pumps {
+            let q = results?.linkValue(id: pm.id, parameter: .flow, period: period, model: model)
+            lines.append("Pump,\(pm.id),\(pm.startNode),\(pm.endNode),,,,,,\(pm.pumpCurve),,,\(fmtOpt(q)),,")
+        }
+        for v in model.valves {
+            let q = results?.linkValue(id: v.id, parameter: .flow, period: period, model: model)
+            lines.append("Valve-\(v.valveType.rawValue),\(v.id),\(v.startNode),\(v.endNode),,,,\(fmt(v.diameter)),,\(v.setting),,,\(fmtOpt(q)),,")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func formatSWMMElementsCSV(model: SWMMModel, results: SWMMSimulationResults?, period: Int) -> String {
+        var lines = ["Kind,ID,FromNode,ToNode,InvertElev,MaxDepth,BaseInflow,Length,Diameter,Roughness,InOffset,OutOffset,SlopePct,SimDepth,SimHead,SimFlooding,SimFlow,SimVelocity,SimFullness"]
+        var invMap: [String: Double] = [:]
+        for j in model.junctions { invMap[j.id] = j.invertElev }
+        for o in model.outfalls { invMap[o.id] = o.invertElev }
+        for s in model.storages { invMap[s.id] = s.invertElev }
+
+        for j in model.junctions {
+            let d = results?.nodeValue(id: j.id, parameter: .depth, period: period)
+            let h = results?.nodeValue(id: j.id, parameter: .head, period: period)
+            let f = results?.nodeValue(id: j.id, parameter: .flooding, period: period)
+            lines.append("Manhole,\(j.id),,,\(fmt(j.invertElev)),\(fmt(j.maxDepth)),\(fmt(j.baseInflow)),,,,,,,\(fmtOpt(d)),\(fmtOpt(h)),\(fmtOpt(f)),,,")
+        }
+        for o in model.outfalls {
+            let d = results?.nodeValue(id: o.id, parameter: .depth, period: period)
+            let h = results?.nodeValue(id: o.id, parameter: .head, period: period)
+            lines.append("Outfall,\(o.id),,,\(fmt(o.invertElev)),,,,,,,,,\(fmtOpt(d)),\(fmtOpt(h)),,,,")
+        }
+        for s in model.storages {
+            let d = results?.nodeValue(id: s.id, parameter: .depth, period: period)
+            let h = results?.nodeValue(id: s.id, parameter: .head, period: period)
+            lines.append("Storage,\(s.id),,,\(fmt(s.invertElev)),\(fmt(s.maxDepth)),,,,,,,,\(fmtOpt(d)),\(fmtOpt(h)),,,,")
+        }
+        for c in model.conduits {
+            let z1 = (invMap[c.fromNode] ?? 0) + c.inOffset
+            let z2 = (invMap[c.toNode] ?? 0) + c.outOffset
+            let slopePct = c.length > 0 ? ((z1 - z2) / c.length) * 100.0 : 0
+            let q = results?.linkValue(id: c.id, parameter: .flow, period: period)
+            let v = results?.linkValue(id: c.id, parameter: .velocity, period: period)
+            let cap = results?.linkValue(id: c.id, parameter: .capacity, period: period)
+            lines.append("Conduit,\(c.id),\(c.fromNode),\(c.toNode),,,,\(fmt(c.length)),\(fmt(c.geom1)),\(fmt(c.roughness)),\(fmt(c.inOffset)),\(fmt(c.outOffset)),\(fmt(slopePct)),,,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(cap))")
+        }
+        for sc in model.subcatchments {
+            lines.append("Subcatchment,\(sc.id),,\(sc.outlet),,,,\(fmt(sc.area)),\(fmt(sc.impervPct)),\(fmt(sc.width)),,,\(fmt(sc.slopePct)),,,,,,")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func formatEPANETStandardsAndBOQ(model: NetworkModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate) -> String {
+        var byDiam: [Int: Double] = [:]
+        for p in model.pipes {
+            let key = Int(p.diameter.rounded())
+            byDiam[key, default: 0] += p.length
+        }
+        var out = "# Design Standard & Bill of Quantities\n\n"
+        out += "- **Standard**: \(criteria.standard.rawValue)\n"
+        out += String(format: "- **Operating Pressure**: %.1f – %.1f m\n", criteria.minOperatingPressureM, criteria.maxStaticPressureM)
+        out += String(format: "- **Velocity**: %.2f – %.2f m/s | **Max Unit Headloss**: %.1f m/km\n\n", criteria.minWaterVelocityMS, criteria.maxWaterVelocityMS, criteria.maxUnitHeadlossMPerKm)
+        out += "## Pipe Quantities\n| Diameter | Total Length |\n|---|---|\n"
+        for d in byDiam.keys.sorted() {
+            out += String(format: "| Ø%d | %.1f |\n", d, byDiam[d] ?? 0)
+        }
+        out += String(format: "\n- **Pipe Cost**: $%.0f\n- **Excavation Cost**: $%.0f\n- **Appurtenances (PRVs/Pumps/Tanks)**: $%.0f\n- **Estimated Total**: $%.0f\n", cost.pipeCostUSD, cost.excavationCostUSD, cost.appurtenanceCostUSD, cost.totalCostUSD)
+        return out
+    }
+
+    private func formatSWMMStandardsAndBOQ(model: SWMMModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate) -> String {
+        var byDiam: [Int: Double] = [:]
+        let isSI = model.options.flowUnits.isSI
+        for c in model.conduits {
+            let mm = Int((c.geom1 * (isSI ? 1000.0 : 304.8)).rounded())
+            byDiam[mm, default: 0] += c.length
+        }
+        var out = "# Design Standard & Bill of Quantities\n\n"
+        out += "- **Standard**: \(criteria.standard.rawValue)\n"
+        out += String(format: "- **Max Fullness (d/D)**: %.2f | **Velocity**: %.2f – %.2f m/s | **Min Cover**: %.2f m\n\n", criteria.maxSewerFullness, criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS, criteria.minCoverDepthM)
+        out += "## Conduit Quantities\n| Diameter (mm) | Total Length |\n|---|---|\n"
+        for d in byDiam.keys.sorted() {
+            out += String(format: "| Ø%d mm | %.1f |\n", d, byDiam[d] ?? 0)
+        }
+        out += String(format: "\n- **Conduit Cost**: $%.0f\n- **Excavation Cost**: $%.0f\n- **Drop Manholes**: $%.0f\n- **Estimated Total**: $%.0f\n", cost.pipeCostUSD, cost.excavationCostUSD, cost.appurtenanceCostUSD, cost.totalCostUSD)
+        return out
+    }
+
+    private func fmt(_ v: Double) -> String { String(format: "%.3f", v) }
+    private func fmtOpt(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
+
+    private static func sanitizeFilename(_ name: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = name.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let s = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return s.isEmpty ? "Network" : s
+    }
+}
+
+// MARK: - Pure-Swift PKZIP Writer (Zero External Dependencies)
+
+public enum PureSwiftZIPWriter {
+    public static func createArchive(entries: [(name: String, data: Data)]) -> Data {
+        var out = Data()
+        var centralDirectory = Data()
+        var entryCount: UInt16 = 0
+
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let payload = entry.data
+            let crc = crc32(payload)
+            let localOffset = UInt32(out.count)
+            let size32 = UInt32(payload.count)
+            let nameLen = UInt16(nameData.count)
+
+            // Local file header (PK\x03\x04)
+            out.appendLE(UInt32(0x04034B50))
+            out.appendLE(UInt16(20))       // version needed
+            out.appendLE(UInt16(0x0800))   // UTF-8 filename flag
+            out.appendLE(UInt16(0))        // store (method 0)
+            out.appendLE(UInt16(0))        // mod time
+            out.appendLE(UInt16(0x5421))   // mod date
+            out.appendLE(crc)
+            out.appendLE(size32)
+            out.appendLE(size32)
+            out.appendLE(nameLen)
+            out.appendLE(UInt16(0))        // extra length
+            out.append(nameData)
+            out.append(payload)
+
+            // Central directory header (PK\x01\x02)
+            centralDirectory.appendLE(UInt32(0x02014B50))
+            centralDirectory.appendLE(UInt16(20))       // version made by
+            centralDirectory.appendLE(UInt16(20))       // version needed
+            centralDirectory.appendLE(UInt16(0x0800))   // UTF-8 flag
+            centralDirectory.appendLE(UInt16(0))        // store
+            centralDirectory.appendLE(UInt16(0))        // mod time
+            centralDirectory.appendLE(UInt16(0x5421))   // mod date
+            centralDirectory.appendLE(crc)
+            centralDirectory.appendLE(size32)
+            centralDirectory.appendLE(size32)
+            centralDirectory.appendLE(nameLen)
+            centralDirectory.appendLE(UInt16(0))        // extra len
+            centralDirectory.appendLE(UInt16(0))        // comment len
+            centralDirectory.appendLE(UInt16(0))        // disk start
+            centralDirectory.appendLE(UInt16(0))        // internal attrs
+            centralDirectory.appendLE(UInt32(0))        // external attrs
+            centralDirectory.appendLE(localOffset)
+            centralDirectory.append(nameData)
+
+            entryCount &+= 1
+        }
+
+        let cdOffset = UInt32(out.count)
+        let cdSize = UInt32(centralDirectory.count)
+        out.append(centralDirectory)
+
+        // End of central directory record (PK\x05\x06)
+        out.appendLE(UInt32(0x06054B50))
+        out.appendLE(UInt16(0))          // disk number
+        out.appendLE(UInt16(0))          // cd start disk
+        out.appendLE(entryCount)
+        out.appendLE(entryCount)
+        out.appendLE(cdSize)
+        out.appendLE(cdOffset)
+        out.appendLE(UInt16(0))          // comment len
+
+        return out
+    }
+
+    private static let crcTable: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            let idx = Int((crc ^ UInt32(byte)) & 0xFF)
+            crc = crcTable[idx] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+}
+
+private extension Data {
+    mutating func appendLE(_ value: UInt16) {
+        var v = value.littleEndian
+        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+    }
+
+    mutating func appendLE(_ value: UInt32) {
+        var v = value.littleEndian
+        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+    }
+}

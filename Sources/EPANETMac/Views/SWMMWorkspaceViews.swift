@@ -440,6 +440,14 @@ struct SWMMCanvasView: View {
         let isTraced: Bool
     }
 
+    private struct GeoSWMMSubcatchmentItem: Identifiable {
+        let id: String
+        let polygon: [CLLocationCoordinate2D]
+        let centroid: CLLocationCoordinate2D
+        let outletLeader: [CLLocationCoordinate2D]
+        let labelText: String?
+    }
+
     private struct GeoSWMMNodeItem: Identifiable {
         let id: String
         let kind: SWMMElementKind
@@ -450,7 +458,7 @@ struct SWMMCanvasView: View {
         let labelText: String?
     }
 
-    private func buildSWMMGeoData(tf: CoordinateTransform) -> (links: [GeoSWMMLinkItem], nodes: [GeoSWMMNodeItem]) {
+    private func buildSWMMGeoData(tf: CoordinateTransform) -> (subcatchments: [GeoSWMMSubcatchmentItem], links: [GeoSWMMLinkItem], nodes: [GeoSWMMNodeItem]) {
         let m = state.swmmModel
         let opts = state.mapOptions
         let res = state.swmmResults
@@ -526,7 +534,24 @@ struct SWMMCanvasView: View {
             guard let c = clNodes[o.id] else { continue }
             nodes.append(GeoSWMMNodeItem(id: o.id, kind: .outfall, coordinate: c, color: .orange, isSelected: sel == SWMMSelection(kind: .outfall, id: o.id) || regNodes.contains(o.id), isTraced: trace?.nodeIDs.contains(o.id) ?? false, labelText: opts.showNodeIDs ? o.id : nil))
         }
-        return (links, nodes)
+
+        var subcatchments: [GeoSWMMSubcatchmentItem] = []
+        for sc in m.subcatchments {
+            let poly = sc.polygon.compactMap(toCL)
+            guard poly.count >= 3 else { continue }
+            let avgLat = poly.reduce(0.0) { $0 + $1.latitude } / Double(poly.count)
+            let avgLon = poly.reduce(0.0) { $0 + $1.longitude } / Double(poly.count)
+            let center = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+            let leader: [CLLocationCoordinate2D] = clNodes[sc.outlet].map { [center, $0] } ?? []
+            subcatchments.append(GeoSWMMSubcatchmentItem(
+                id: sc.id,
+                polygon: poly,
+                centroid: center,
+                outletLeader: leader,
+                labelText: opts.showMapLabels ? sc.id : nil
+            ))
+        }
+        return (subcatchments, links, nodes)
     }
 
     private func geoMapView(size: CGSize) -> some View {
@@ -556,6 +581,27 @@ struct SWMMCanvasView: View {
             }
             ZStack {
                 Map(position: $mapPosition, interactionModes: .all) {
+                    ForEach(renderData.subcatchments) { sc in
+                        MapPolygon(coordinates: sc.polygon)
+                            .foregroundStyle(Color.cyan.opacity(0.14))
+                            .stroke(Color.teal.opacity(0.75), style: StrokeStyle(lineWidth: 1.4, dash: [5, 3]))
+                        if sc.outletLeader.count == 2 {
+                            MapPolyline(coordinates: sc.outletLeader)
+                                .stroke(Color.teal.opacity(0.55), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+                        }
+                        if let lbl = sc.labelText {
+                            Annotation("", coordinate: sc.centroid, anchor: .center) {
+                                Text(lbl)
+                                    .font(.system(size: max(8, opts.fontSize - 2), weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.teal)
+                                    .padding(.horizontal, 3)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.black.opacity(0.52), in: RoundedRectangle(cornerRadius: 3))
+                                    .allowsHitTesting(false)
+                            }
+                            .annotationTitles(.hidden)
+                        }
+                    }
                     ForEach(renderData.links.filter { $0.isTraced || $0.isSelected }) { l in
                         MapPolyline(coordinates: l.coordinates)
                             .stroke(l.isTraced ? Color.cyan.opacity(0.75) : Color.accentColor.opacity(0.6), lineWidth: l.width + 6)
@@ -780,6 +826,36 @@ struct SWMMCanvasView: View {
             let textColor = dark ? Color.white : Color.black
             let nodeR = CGFloat(opts.nodeSize)
             let lw = CGFloat(opts.linkWidth)
+
+            // 0. Stormwater Subcatchments
+            for sc in m.subcatchments {
+                let polyPts: [CGPoint] = sc.polygon.compactMap { wp in
+                    if let geoProjector { return geoProjector(wp) }
+                    return CGPoint(x: t.ox + wp.x * t.s, y: t.oy - wp.y * t.s)
+                }
+                guard polyPts.count >= 3 else { continue }
+                var poly = Path()
+                poly.move(to: polyPts[0])
+                for p in polyPts.dropFirst() { poly.addLine(to: p) }
+                poly.closeSubpath()
+                ctx.fill(poly, with: .color(Color.cyan.opacity(dark ? 0.14 : 0.11)))
+                ctx.stroke(poly, with: .color(Color.teal.opacity(0.75)), style: StrokeStyle(lineWidth: 1.3, dash: [5, 3]))
+                let cx = polyPts.reduce(0.0) { $0 + $1.x } / CGFloat(polyPts.count)
+                let cy = polyPts.reduce(0.0) { $0 + $1.y } / CGFloat(polyPts.count)
+                let center = CGPoint(x: cx, y: cy)
+                if let outPt = pt(sc.outlet) {
+                    var leader = Path()
+                    leader.move(to: center)
+                    leader.addLine(to: outPt)
+                    ctx.stroke(leader, with: .color(Color.teal.opacity(0.55)), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+                }
+                if opts.showMapLabels {
+                    ctx.draw(
+                        Text(sc.id).font(.system(size: max(8, opts.fontSize - 1.5), weight: .semibold, design: .monospaced)).foregroundColor(.teal),
+                        at: center
+                    )
+                }
+            }
 
             // 1. Conduits
             for c in m.conduits {
