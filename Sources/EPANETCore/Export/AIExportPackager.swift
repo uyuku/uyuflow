@@ -90,16 +90,24 @@ public struct AIExportPackager: Sendable {
         model: SWMMModel,
         results: SWMMSimulationResults?,
         period: Int = 0,
-        options: AIExportOptions
+        options: AIExportOptions,
+        designResult: SWMMAutoDesignResult? = nil
     ) throws -> AIExportBundle {
         let safeBase = Self.sanitizeFilename(options.projectName.isEmpty ? "SewerNetwork" : options.projectName)
         let inpName = "\(safeBase).inp"
         let inpText = SWMMINPCodec().serialize(model)
         let reviewer = NetworkReviewer()
-        let review = reviewer.review(swmmModel: model)
-        let compliance = reviewer.reviewSWMMCompliance(model: model, results: results, standard: options.designStandard, period: period)
+        let review = reviewer.review(swmmModel: model, results: results, standard: options.designStandard)
+        let compliance = reviewer.reviewSWMMCompliance(
+            model: model,
+            results: results,
+            standard: options.designStandard,
+            period: period,
+            designResult: designResult
+        )
         let cost = PipeUnitCostCatalog().estimateSWMMCost(model: model)
         let criteria = options.designStandard.criteria
+        let exportTimestamp = ISO8601DateFormatter().string(from: Date())
 
         var entries: [(name: String, data: Data)] = []
 
@@ -131,7 +139,7 @@ public struct AIExportPackager: Sendable {
             entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
         }
 
-        let boq = formatSWMMStandardsAndBOQ(model: model, criteria: criteria, cost: cost)
+        let boq = formatSWMMStandardsAndBOQ(model: model, criteria: criteria, cost: cost, timestamp: exportTimestamp)
         entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
 
         let encoder = JSONEncoder()
@@ -139,6 +147,9 @@ public struct AIExportPackager: Sendable {
         if let complianceJSON = try? encoder.encode(compliance) {
             entries.append(("05_COMPLIANCE_SUMMARY.json", complianceJSON))
         }
+
+        let designLog = formatSWMMDesignLogMarkdown(compliance: compliance, model: model)
+        entries.append(("06_DESIGN_LOG.md", Data(designLog.utf8)))
 
         let zipData = PureSwiftZIPWriter.createArchive(entries: entries)
         let manifest = entries.map { ($0.name, $0.data.count) }
@@ -227,22 +238,21 @@ public struct AIExportPackager: Sendable {
         # Project Snapshot
         - Network File: `\(inpName)` (`\(model.options.flowUnits.rawValue)`, `\(model.options.routingModel.rawValue)`)
         - Elements: \(model.junctions.count) manholes, \(model.outfalls.count) outfalls, \(model.storages.count) storages, \(model.conduits.count) conduits, \(model.subcatchments.count) subcatchments
+        - Elevation Source: \(compliance.elevationSource) (\(compliance.elevationResolutionMeters > 0 ? String(format: "%.0f m", compliance.elevationResolutionMeters) : "unknown resolution"))
         - Simulation: \(simStatus)
         - Active Standard: \(criteria.standard.rawValue) (Dmin \(Int(criteria.minSewerMainMM)) mm, max d/D \(String(format: "%.2f", criteria.maxSewerFullness)), V \(String(format: "%.2f–%.2f", criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS)) m/s, cover ≥ \(String(format: "%.2f", criteria.minCoverDepthM)) m, depth cap ≤ \(String(format: "%.1f", criteria.maxManholeDepthM)) m)
-        - Pre-Audit Summary: \(review.errorCount) topology error(s), \(compliance.uphillConduitIDs.count) uphill conduit(s), \(compliance.deepManholeIDs.count) manhole(s) > \(Int(criteria.maxManholeDepthM)) m (max \(String(format: "%.2f", compliance.maxManholeDepthMeters)) m), \(compliance.terrainJumpConduitIDs.count) terrain-jump suspect(s), Est. $\(Int(cost.totalCostUSD))
+        - Pre-Audit Summary: \(review.errorCount) topology error(s), \(compliance.uphillByDesignGroundConduitIDs.count) uphill-by-design-ground conduit(s), \(compliance.infeasibleReaches.count) infeasible reach(es), \(compliance.deepManholeIDs.count) manhole(s) > \(Int(criteria.maxManholeDepthM)) m (max \(String(format: "%.2f", compliance.maxManholeDepthMeters)) m), \(compliance.terrainJumpConduitIDs.count) terrain-jump suspect(s), Est. $\(Int(cost.totalCostUSD))
 
         # Inputs
         `\(inpName)`, `03_ELEMENTS_AND_RESULTS.csv`, `04_STANDARDS_AND_BOQ.md`,
-        `01_NETWORK_DIAGNOSTICS.md`, `05_COMPLIANCE_SUMMARY.json`. The raw SWMM report (`02_SIMULATION_REPORT.md`) is consulted only for
-        WARNING/ERROR lines.
+        `01_NETWORK_DIAGNOSTICS.md`, `05_COMPLIANCE_SUMMARY.json`, `06_DESIGN_LOG.md`.
+        The raw SWMM report (`02_SIMULATION_REPORT.md`) is consulted only for
+        continuity, flooding summary, outfall loading, and WARNING/ERROR lines.
 
         # Required analysis before any edit
-        - Recompute ground level per node (InvertElev + MaxDepth) and list every conduit
-          whose downstream ground is higher than upstream by more than 0.5 m.
-        - List every violation of the active standard with element IDs: velocity,
-          d/D, cover, diameter, slope, manhole depth above 8 m.
-        - Separate terrain-data suspects (ground jump above 3 m between adjacent nodes)
-          from true design problems.
+        - Recompute ground level per node (`GroundRaw`, `GroundDesign`, and `RimElev = InvertElev + MaxDepth`) and list every conduit whose downstream ground is higher than upstream by more than 0.5 m.
+        - List every violation of the active standard with element IDs: velocity (with the flow it was computed at), d/D, cover, diameter (undersized and oversized-for-flow), slope, manhole depth above cap, reverse flow, and infeasible reaches.
+        - Separate terrain-data suspects (raw ground jump above 3 m between adjacent nodes, or whole-metre ground resolution, or conduit lengths below DEM resolution) from true design problems.
         - Cross-check diagnostics against SWMM WARNING/ERROR lines and report mismatches.
 
         # Allowed edits
@@ -264,11 +274,11 @@ public struct AIExportPackager: Sendable {
         - Pipes are not buried beyond the engineer-supplied depth cap to force gravity flow.
           When the cap is hit, the AI reports the reach and proposes a drop, reroute or
           lift station.
+        - Never upsize adverse, flat, or infeasible reaches; never use low dry-weather velocity to drive upsizing or deeper burial.
         - MaxDepth is recomputed as rim minus invert for every edited node. Stale values
           are reported as a finding.
         - Cost and BOQ are marked "not recomputed" unless re-derived from the edited model.
-        - Elevation resolution is checked: if all inverts are whole metres, the AI says
-          slope design is below data resolution.
+        - Elevation resolution is checked on ground levels: if all raw ground levels are whole metres or conduit lengths are below DEM resolution, the AI states slope design is below data resolution.
         - Missing inputs (depth cap, peaking factor, unit costs, DEM source) are listed as
           explicit questions, with no assumed values.
 
@@ -362,21 +372,19 @@ public struct AIExportPackager: Sendable {
         guard let res = results else {
             return "# SWMM Simulation Report\n\nSimulation has not been run yet.\n"
         }
-        var out = "# SWMM 5.2.4 Simulation Report (Compact Summary)\n\n"
+        var out = "# SWMM 5.2.4 Simulation Report (Options, Continuity, Flooding, Outfall & Warnings)\n\n"
         out += "- **Succeeded**: \(res.succeeded)\n"
         out += "- **Periods**: \(res.periodCount) (snapshot period: \(res.formattedTime(at: period)))\n"
         out += String(format: "- **Flow Routing Mass Balance Error**: %.3f%%\n", res.flowRoutingErrorPct)
+        if let fPct = compliance.floodVolumeShareOfInflow {
+            out += String(format: "- **Flooding Loss Share of Inflow**: %.1f%%\n", fPct)
+        }
+        if let oPct = compliance.outfallShareOfInflow {
+            out += String(format: "- **Outfall Discharge Share of Inflow**: %.1f%%\n", oPct)
+        }
         out += "- **SWMM Report Errors**: \(compliance.swmmReportErrors.count) | **SWMM Report Warnings**: \(compliance.swmmReportWarnings.count)\n"
         if let err = res.errorMessage { out += "- **Error**: \(err)\n" }
-        if res.succeeded {
-            let dRange = res.nodeRange(parameter: .depth, period: period)
-            let cRange = res.linkRange(parameter: .capacity, period: period)
-            let vRange = res.linkRange(parameter: .velocity, period: period)
-            out += "\n## Hydraulic Snapshot (Period \(res.formattedTime(at: period)))\n"
-            out += String(format: "- Node Depth Range: %.2f to %.2f\n", dRange.min, dRange.max)
-            out += String(format: "- Conduit Fullness (d/D) Range: %.2f to %.2f\n", cRange.min, cRange.max)
-            out += String(format: "- Conduit Velocity Range: %.2f to %.2f\n", vRange.min, vRange.max)
-        }
+
         out += "\n## SWMM Report WARNING / ERROR Lines\n"
         if compliance.swmmReportErrors.isEmpty && compliance.swmmReportWarnings.isEmpty {
             out += "None.\n"
@@ -386,30 +394,55 @@ public struct AIExportPackager: Sendable {
         }
         let compactExcerpt = Self.extractCompactSWMMReportExcerpt(res.statusReport)
         if !compactExcerpt.isEmpty {
-            out += "\n## Compact SWMM Status Excerpt (Time-Step Tables Omitted)\n```\n\(compactExcerpt)\n```\n"
+            out += "\n## SWMM Report Summary Sections (Per-Period Tables Omitted)\n```\n\(compactExcerpt)\n```\n"
         }
         return out
     }
 
+    /// Part B3: Retain strictly Analysis Options, Continuity, Highest Continuity Errors, Node Flooding Summary,
+    /// Outfall Loading Summary, and WARNING/ERROR lines (omitting all per-period & per-element time-step tables).
     private static func extractCompactSWMMReportExcerpt(_ raw: String) -> String {
+        let allowedSectionMarkers = [
+            "Analysis Options",
+            "Runoff Quantity Continuity",
+            "Flow Routing Continuity",
+            "Highest Continuity Errors",
+            "Node Flooding Summary",
+            "Outfall Loading Summary"
+        ]
         let lines = raw.components(separatedBy: .newlines)
         var kept: [String] = []
-        var skipTable = false
+        var inAllowedSection = false
         for line in lines {
             let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("<<< Node ") || t.hasPrefix("<<< Link ") || t.hasPrefix("<<< Subcatchment ") {
-                skipTable = true
+            if t.hasPrefix("WARNING ") || t.contains("WARNING 0") || t.contains("WARNING 1") || t.hasPrefix("ERROR ") {
+                kept.append(line)
                 continue
             }
-            if t.hasPrefix("Analysis begun") || t.hasPrefix("Analysis ended") || t.hasPrefix("Total elapsed") {
-                skipTable = false
+            if t.hasPrefix("<<< Node ") || t.hasPrefix("<<< Link ") || t.hasPrefix("<<< Subcatchment ") {
+                inAllowedSection = false
+                continue
             }
-            if !skipTable {
+            if t.hasPrefix("***") || t.hasPrefix("---") {
+                // Keep dividers inside allowed sections
+                if inAllowedSection { kept.append(line) }
+                continue
+            }
+            if let _ = allowedSectionMarkers.first(where: { t.contains($0) }) {
+                inAllowedSection = true
+                kept.append("")
                 kept.append(line)
-                if kept.count >= 220 {
-                    kept.append("... (truncated for LLM token efficiency; full element values are in 03_ELEMENTS_AND_RESULTS.csv)")
-                    break
-                }
+                continue
+            }
+            if t.hasPrefix("Node Depth Summary") || t.hasPrefix("Node Inflow Summary") || t.hasPrefix("Node Surcharge Summary")
+                || t.hasPrefix("Link Flow Summary") || t.hasPrefix("Conduit Surcharge Summary")
+                || t.hasPrefix("Subcatchment Runoff Summary") || t.hasPrefix("Time-Step Critical")
+                || t.hasPrefix("Highest Flow Instability") || t.hasPrefix("Routing Time Step Summary") {
+                inAllowedSection = false
+                continue
+            }
+            if inAllowedSection {
+                kept.append(line)
             }
         }
         return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -449,27 +482,57 @@ public struct AIExportPackager: Sendable {
     }
 
     private func formatSWMMElementsCSV(model: SWMMModel, results: SWMMSimulationResults?, period: Int) -> String {
-        var lines = ["Kind,ID,FromNode,ToNode,InvertElev,MaxDepth,BaseInflow,Length,Diameter,Roughness,InOffset,OutOffset,SlopePct,SimDepth,SimHead,SimFlooding,SimFlow,SimVelocity,SimFullness"]
+        var lines = ["Kind,ID,FromNode,ToNode,GroundRaw,GroundDesign,RimElev,ElevSource,InvertElev,MaxDepth,BaseInflow,Length,Diameter,Roughness,InOffset,OutOffset,SlopePct,SimDepth,PeakDepth,SimHead,SimFlooding,PeakFlooding,FloodVolume,SimFlow,SimVelocity,PeakVelocity,MinVelocity,SimFullness,PeakFullness,ReverseFlowFlag"]
         var invMap: [String: Double] = [:]
         for j in model.junctions { invMap[j.id] = j.invertElev }
         for o in model.outfalls { invMap[o.id] = o.invertElev }
         for s in model.storages { invMap[s.id] = s.invertElev }
 
+        let elevSrc = model.elevationSource.replacingOccurrences(of: ",", with: " ")
+        let pCount = max(1, results?.periodCount ?? 0)
+        let stepSec = Double(max(1, results?.reportStepSeconds ?? 900))
+        let flowToM3s: Double = {
+            switch model.options.flowUnits {
+            case .lps: return 0.001
+            case .cms: return 1.0
+            case .mld: return 1.0 / 86.4
+            case .cfs: return 0.0283168
+            case .gpm: return 0.0000630902
+            case .mgd: return 0.0438126
+            }
+        }()
+
+        func nodePeaks(id: String) -> (peakD: Double?, peakF: Double?, floodVolM3: Double?) {
+            guard let res = results, res.succeeded, res.periodCount > 0 else { return (nil, nil, nil) }
+            var maxD = 0.0, maxF = 0.0, vol = 0.0
+            for p in 0..<pCount {
+                if let d = res.nodeValue(id: id, parameter: .depth, period: p) { maxD = max(maxD, d) }
+                if let f = res.nodeValue(id: id, parameter: .flooding, period: p) {
+                    maxF = max(maxF, f)
+                    vol += max(0.0, f) * flowToM3s * stepSec
+                }
+            }
+            return (maxD, maxF, vol)
+        }
+
         for j in model.junctions {
             let d = results?.nodeValue(id: j.id, parameter: .depth, period: period)
             let h = results?.nodeValue(id: j.id, parameter: .head, period: period)
             let f = results?.nodeValue(id: j.id, parameter: .flooding, period: period)
-            lines.append("Manhole,\(j.id),,,\(fmt(j.invertElev)),\(fmt(j.maxDepth)),\(fmt(j.baseInflow)),,,,,,,\(fmtOpt(d)),\(fmtOpt(h)),\(fmtOpt(f)),,,")
+            let pk = nodePeaks(id: j.id)
+            lines.append("Manhole,\(j.id),,,\(fmt(j.effectiveGroundRaw)),\(fmt(j.effectiveGroundDesign)),\(fmt(j.rimElev)),\(elevSrc),\(fmt(j.invertElev)),\(fmt(j.maxDepth)),\(fmt(j.baseInflow)),,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),\(fmtOpt(f)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,")
         }
         for o in model.outfalls {
             let d = results?.nodeValue(id: o.id, parameter: .depth, period: period)
             let h = results?.nodeValue(id: o.id, parameter: .head, period: period)
-            lines.append("Outfall,\(o.id),,,\(fmt(o.invertElev)),,,,,,,,,\(fmtOpt(d)),\(fmtOpt(h)),,,,")
+            let pk = nodePeaks(id: o.id)
+            lines.append("Outfall,\(o.id),,,\(fmt(o.effectiveGroundRaw)),\(fmt(o.effectiveGroundDesign)),\(fmt(o.effectiveGroundDesign)),\(elevSrc),\(fmt(o.invertElev)),,,,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,")
         }
         for s in model.storages {
             let d = results?.nodeValue(id: s.id, parameter: .depth, period: period)
             let h = results?.nodeValue(id: s.id, parameter: .head, period: period)
-            lines.append("Storage,\(s.id),,,\(fmt(s.invertElev)),\(fmt(s.maxDepth)),,,,,,,,\(fmtOpt(d)),\(fmtOpt(h)),,,,")
+            let pk = nodePeaks(id: s.id)
+            lines.append("Storage,\(s.id),,,\(fmt(s.effectiveGroundRaw)),\(fmt(s.effectiveGroundDesign)),\(fmt(s.rimElev)),\(elevSrc),\(fmt(s.invertElev)),\(fmt(s.maxDepth)),,,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),,\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,")
         }
         for c in model.conduits {
             let z1 = (invMap[c.fromNode] ?? 0) + c.inOffset
@@ -478,10 +541,28 @@ public struct AIExportPackager: Sendable {
             let q = results?.linkValue(id: c.id, parameter: .flow, period: period)
             let v = results?.linkValue(id: c.id, parameter: .velocity, period: period)
             let cap = results?.linkValue(id: c.id, parameter: .capacity, period: period)
-            lines.append("Conduit,\(c.id),\(c.fromNode),\(c.toNode),,,,\(fmt(c.length)),\(fmt(c.geom1)),\(fmt(c.roughness)),\(fmt(c.inOffset)),\(fmt(c.outOffset)),\(fmt(slopePct)),,,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(cap))")
+            var peakV: Double? = nil, minV: Double? = nil, peakCap: Double? = nil
+            var revFlag = ""
+            if let res = results, res.succeeded, res.periodCount > 0 {
+                var hiV = 0.0, loV = Double.infinity, hiC = 0.0, rev = false
+                for p in 0..<pCount {
+                    if let vp = res.linkValue(id: c.id, parameter: .velocity, period: p) {
+                        let av = abs(vp)
+                        hiV = max(hiV, av)
+                        loV = min(loV, av)
+                    }
+                    if let cp = res.linkValue(id: c.id, parameter: .capacity, period: p) { hiC = max(hiC, cp) }
+                    if let qp = res.linkValue(id: c.id, parameter: .flow, period: p), qp < -1e-4 { rev = true }
+                }
+                peakV = hiV
+                minV = loV.isFinite ? loV : 0.0
+                peakCap = hiC
+                revFlag = rev ? "YES" : "NO"
+            }
+            lines.append("Conduit,\(c.id),\(c.fromNode),\(c.toNode),,,,,,,,\(fmt(c.length)),\(fmt(c.geom1)),\(fmt(c.roughness)),\(fmt(c.inOffset)),\(fmt(c.outOffset)),\(fmt(slopePct)),,,,,,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(peakV)),\(fmtOpt(minV)),\(fmtOpt(cap)),\(fmtOpt(peakCap)),\(revFlag)")
         }
         for sc in model.subcatchments {
-            lines.append("Subcatchment,\(sc.id),,\(sc.outlet),,,,\(fmt(sc.area)),\(fmt(sc.impervPct)),\(fmt(sc.width)),,,\(fmt(sc.slopePct)),,,,,,")
+            lines.append("Subcatchment,\(sc.id),,\(sc.outlet),,,,,,,,\(fmt(sc.area)),\(fmt(sc.impervPct)),\(fmt(sc.width)),,,\(fmt(sc.slopePct)),,,,,,,,,,,,,")
         }
         return lines.joined(separator: "\n")
     }
@@ -504,7 +585,7 @@ public struct AIExportPackager: Sendable {
         return out
     }
 
-    private func formatSWMMStandardsAndBOQ(model: SWMMModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate) -> String {
+    private func formatSWMMStandardsAndBOQ(model: SWMMModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate, timestamp: String) -> String {
         var byDiam: [Int: Double] = [:]
         let isSI = model.options.flowUnits.isSI
         for c in model.conduits {
@@ -512,13 +593,63 @@ public struct AIExportPackager: Sendable {
             byDiam[mm, default: 0] += c.length
         }
         var out = "# Design Standard & Bill of Quantities\n\n"
+        out += "- **BOQ & Cost Status**: Recomputed from exported model at `\(timestamp)`\n"
         out += "- **Standard**: \(criteria.standard.rawValue)\n"
-        out += String(format: "- **Max Fullness (d/D)**: %.2f | **Velocity**: %.2f – %.2f m/s | **Min Cover**: %.2f m\n\n", criteria.maxSewerFullness, criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS, criteria.minCoverDepthM)
+        out += String(format: "- **Max Fullness (d/D)**: %.2f | **Velocity**: %.2f – %.2f m/s | **Min Cover**: %.2f m | **Depth Cap**: %.1f m\n\n", criteria.maxSewerFullness, criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS, criteria.minCoverDepthM, criteria.maxManholeDepthM)
         out += "## Conduit Quantities\n| Diameter (mm) | Total Length |\n|---|---|\n"
         for d in byDiam.keys.sorted() {
             out += String(format: "| Ø%d mm | %.1f |\n", d, byDiam[d] ?? 0)
         }
         out += String(format: "\n- **Conduit Cost**: $%.0f\n- **Excavation Cost**: $%.0f\n- **Drop Manholes**: $%.0f\n- **Estimated Total**: $%.0f\n", cost.pipeCostUSD, cost.excavationCostUSD, cost.appurtenanceCostUSD, cost.totalCostUSD)
+        return out
+    }
+
+    private func formatSWMMDesignLogMarkdown(compliance: SWMMComplianceReport, model: SWMMModel) -> String {
+        let isSI = model.options.flowUnits.isSI
+        let lenUnit = isSI ? "m" : "ft"
+        let flowUnit = model.options.flowUnits.flowLabel
+        var out = "# SWMM Auto-Design Log\n\n"
+        out += "- **Elevation Source**: \(compliance.elevationSource) (resolution: \(compliance.elevationResolutionMeters > 0 ? String(format: "%.0f m", compliance.elevationResolutionMeters) : "unknown"))\n"
+        out += "- **Upsized Conduits Logged**: \(compliance.upsizeLog.count)\n"
+        out += "- **Infeasible Reaches**: \(compliance.infeasibleReaches.count)\n"
+        out += "- **Ground Profile Fit Deviations**: \(compliance.groundFitDeviations.count)\n\n"
+
+        out += "## 1. Conduit Upsize Log\n"
+        if compliance.upsizeLog.isEmpty {
+            out += "No conduits were upsized.\n\n"
+        } else {
+            out += "| Conduit | Old D (\(lenUnit)) | New D (\(lenUnit)) | Flow (\(flowUnit)) | Slope (%) | d/D Before | d/D After | Rule |\n"
+            out += "|---|---|---|---|---|---|---|---|\n"
+            for e in compliance.upsizeLog {
+                out += String(format: "| %@ | %.3f | %.3f | %.2f | %.3f | %.2f | %.2f | %@ |\n", e.conduitID, e.oldDiameter, e.newDiameter, e.flow, e.slope * 100.0, e.fullnessBefore, e.fullnessAfter, e.rule)
+            }
+            out += "\n"
+        }
+
+        out += "## 2. Infeasible Reaches (Depth Cap Exceeded)\n"
+        if compliance.infeasibleReaches.isEmpty {
+            out += "None — all reaches satisfied minimum slope within the manhole depth cap.\n\n"
+        } else {
+            let totalLen = compliance.infeasibleReaches.reduce(0.0) { $0 + $1.length }
+            out += String(format: "Total affected length: %.1f %@ across %d reach(es).\n\n", totalLen, lenUnit, compliance.infeasibleReaches.count)
+            out += "| Conduit | From | To | Length (\(lenUnit)) | Required Depth (\(lenUnit)) | Cap (\(lenUnit)) | Engineer Options |\n"
+            out += "|---|---|---|---|---|---|---|\n"
+            for r in compliance.infeasibleReaches {
+                out += String(format: "| %@ | %@ | %@ | %.1f | %.2f | %.2f | %@ |\n", r.conduitID, r.fromNode, r.toNode, r.length, r.requiredDepth, r.maxDepthCap, r.options.joined(separator: "; "))
+            }
+            out += "\n"
+        }
+
+        out += "## 3. Ground Profile Fit Deviations\n"
+        if compliance.groundFitDeviations.isEmpty {
+            out += "Raw ground profile was already monotone along all flow paths.\n"
+        } else {
+            out += "| Node | GroundRaw (\(lenUnit)) | GroundDesign (\(lenUnit)) | Delta (\(lenUnit)) | Terrain-Jump Suspect (>3 m) |\n"
+            out += "|---|---|---|---|---|\n"
+            for d in compliance.groundFitDeviations {
+                out += String(format: "| %@ | %.2f | %.2f | %+.2f | %@ |\n", d.nodeID, d.groundRaw, d.groundDesign, d.delta, d.isTerrainJumpSuspect ? "YES" : "No")
+            }
+        }
         return out
     }
 

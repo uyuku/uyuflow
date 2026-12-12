@@ -59,6 +59,50 @@ public struct SWMMSimulationResults: Sendable {
     public let errorMessage: String?
     public let succeeded: Bool
 
+    public init(
+        flowUnits: SWMMFlowUnits = .lps,
+        periodCount: Int,
+        reportStepSeconds: Int,
+        nodeIDs: [String],
+        linkIDs: [String],
+        nodeIndex: [String: Int]? = nil,
+        linkIndex: [String: Int]? = nil,
+        nodeDepth: [[Double]],
+        nodeHead: [[Double]],
+        nodeInflow: [[Double]],
+        nodeFlooding: [[Double]],
+        linkFlow: [[Double]],
+        linkDepth: [[Double]],
+        linkVelocity: [[Double]],
+        linkCapacity: [[Double]],
+        flowRoutingErrorPct: Double,
+        statusReport: String,
+        warningsCount: Int,
+        errorMessage: String?,
+        succeeded: Bool
+    ) {
+        self.flowUnits = flowUnits
+        self.periodCount = periodCount
+        self.reportStepSeconds = reportStepSeconds
+        self.nodeIDs = nodeIDs
+        self.linkIDs = linkIDs
+        self.nodeIndex = nodeIndex ?? Dictionary(uniqueKeysWithValues: nodeIDs.enumerated().map { ($0.element, $0.offset) })
+        self.linkIndex = linkIndex ?? Dictionary(uniqueKeysWithValues: linkIDs.enumerated().map { ($0.element, $0.offset) })
+        self.nodeDepth = nodeDepth
+        self.nodeHead = nodeHead
+        self.nodeInflow = nodeInflow
+        self.nodeFlooding = nodeFlooding
+        self.linkFlow = linkFlow
+        self.linkDepth = linkDepth
+        self.linkVelocity = linkVelocity
+        self.linkCapacity = linkCapacity
+        self.flowRoutingErrorPct = flowRoutingErrorPct
+        self.statusReport = statusReport
+        self.warningsCount = warningsCount
+        self.errorMessage = errorMessage
+        self.succeeded = succeeded
+    }
+
     public func formattedTime(at period: Int) -> String {
         let secs = period * reportStepSeconds
         let h = secs / 3600

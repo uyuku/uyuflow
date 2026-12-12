@@ -483,9 +483,14 @@ struct SWMMCanvasView: View {
 
         var links: [GeoSWMMLinkItem] = []
         let lw = CGFloat(opts.linkWidth) + 1.2
+        let infeasibleIDs = state.infeasibleSWMMConduitIDs
         for c in m.conduits {
             guard let c1 = clNodes[c.fromNode], let c2 = clNodes[c.toNode] else { continue }
+            let isInfeasible = infeasibleIDs.contains(c.id)
             let col: Color = {
+                if isInfeasible {
+                    return Color(red: 1.0, green: 0.10, blue: 0.45)
+                }
                 if let res, res.succeeded, let v = res.linkValue(id: c.id, parameter: state.swmmLinkParam, period: period) {
                     let rgb = RGBColor.colorForValue(state.swmmLinkParam == .flow ? abs(v) : v, min: lRange.min, max: lRange.max)
                     return Color(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255)
@@ -496,7 +501,7 @@ struct SWMMCanvasView: View {
                 id: "c_\(c.id)",
                 coordinates: [c1] + c.vertices.compactMap(toCL) + [c2],
                 color: col,
-                width: lw,
+                width: isInfeasible ? lw + 2.5 : lw,
                 isSelected: sel == SWMMSelection(kind: .conduit, id: c.id) || regLinks.contains(c.id),
                 isTraced: trace?.linkIDs.contains(c.id) ?? false
             ))
@@ -858,6 +863,7 @@ struct SWMMCanvasView: View {
             }
 
             // 1. Conduits
+            let infeasibleIDs = state.infeasibleSWMMConduitIDs
             for c in m.conduits {
                 guard let p1 = pt(c.fromNode), let p2 = pt(c.toNode) else { continue }
                 let verts: [CGPoint] = isGeo
@@ -865,10 +871,14 @@ struct SWMMCanvasView: View {
                     : c.vertices.map { CGPoint(x: t.ox + $0.x * t.s, y: t.oy - $0.y * t.s) }
                 let allPts = [p1] + verts + [p2]
                 let isSel = (sel == SWMMSelection(kind: .conduit, id: c.id)) || regLinks.contains(c.id)
+                let isInfeasible = infeasibleIDs.contains(c.id)
                 var path = Path()
                 path.move(to: allPts[0])
                 for p in allPts.dropFirst() { path.addLine(to: p) }
                 let col: Color = {
+                    if isInfeasible {
+                        return Color(red: 1.0, green: 0.10, blue: 0.45)
+                    }
                     if let res, res.succeeded, let v = res.linkValue(id: c.id, parameter: state.swmmLinkParam, period: period) {
                         let rgb = RGBColor.colorForValue(state.swmmLinkParam == .flow ? abs(v) : v, min: lRange.min, max: lRange.max)
                         return Color(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255)
@@ -878,10 +888,15 @@ struct SWMMCanvasView: View {
                 if let trace, trace.linkIDs.contains(c.id) {
                     ctx.stroke(path, with: .color(.cyan.opacity(0.65)), lineWidth: lw + 7)
                 }
-                if isSel {
-                    ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: lw + 6)
+                if isInfeasible {
+                    ctx.stroke(path, with: .color(Color(red: 1.0, green: 0.10, blue: 0.45).opacity(0.35)), lineWidth: lw + 7)
+                    ctx.stroke(path, with: .color(col), style: StrokeStyle(lineWidth: lw + 2.0, lineCap: .round, dash: [8, 5]))
+                } else {
+                    if isSel {
+                        ctx.stroke(path, with: .color(.accentColor.opacity(0.45)), lineWidth: lw + 6)
+                    }
+                    ctx.stroke(path, with: .color(col), lineWidth: lw + 0.5)
                 }
-                ctx.stroke(path, with: .color(col), lineWidth: lw + 0.5)
 
                 if !isGeo && activeTool == .selectVertex && sel == SWMMSelection(kind: .conduit, id: c.id) {
                     for vPt in verts {

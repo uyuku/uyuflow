@@ -115,6 +115,14 @@ public struct SWMMJunction: Identifiable, Hashable, Codable, Sendable {
     public var pondedArea: Double
     public var baseInflow: Double
     public var inflowTimeSeries: String
+    /// Raw ground elevation from DEM/survey (never overwritten by Auto-Design).
+    public var groundRaw: Double?
+    /// Monotone-fitted design ground elevation derived by Auto-Design.
+    public var groundDesign: Double?
+
+    public var rimElev: Double { invertElev + maxDepth }
+    public var effectiveGroundRaw: Double { groundRaw ?? rimElev }
+    public var effectiveGroundDesign: Double { groundDesign ?? effectiveGroundRaw }
 
     public init(
         id: String,
@@ -126,7 +134,9 @@ public struct SWMMJunction: Identifiable, Hashable, Codable, Sendable {
         surchargeDepth: Double = 0,
         pondedArea: Double = 0,
         baseInflow: Double = 0,
-        inflowTimeSeries: String = ""
+        inflowTimeSeries: String = "",
+        groundRaw: Double? = nil,
+        groundDesign: Double? = nil
     ) {
         self.id = id
         self.x = x
@@ -138,6 +148,8 @@ public struct SWMMJunction: Identifiable, Hashable, Codable, Sendable {
         self.pondedArea = pondedArea
         self.baseInflow = baseInflow
         self.inflowTimeSeries = inflowTimeSeries
+        self.groundRaw = groundRaw
+        self.groundDesign = groundDesign
     }
 }
 
@@ -149,6 +161,11 @@ public struct SWMMOutfall: Identifiable, Hashable, Codable, Sendable {
     public var outfallType: SWMMOutfallType
     public var fixedStage: Double
     public var gated: Bool
+    public var groundRaw: Double?
+    public var groundDesign: Double?
+
+    public var effectiveGroundRaw: Double { groundRaw ?? (invertElev + 2.5) }
+    public var effectiveGroundDesign: Double { groundDesign ?? effectiveGroundRaw }
 
     public init(
         id: String,
@@ -157,7 +174,9 @@ public struct SWMMOutfall: Identifiable, Hashable, Codable, Sendable {
         invertElev: Double = 95,
         outfallType: SWMMOutfallType = .free,
         fixedStage: Double = 0,
-        gated: Bool = false
+        gated: Bool = false,
+        groundRaw: Double? = nil,
+        groundDesign: Double? = nil
     ) {
         self.id = id
         self.x = x
@@ -166,6 +185,8 @@ public struct SWMMOutfall: Identifiable, Hashable, Codable, Sendable {
         self.outfallType = outfallType
         self.fixedStage = fixedStage
         self.gated = gated
+        self.groundRaw = groundRaw
+        self.groundDesign = groundDesign
     }
 }
 
@@ -179,6 +200,12 @@ public struct SWMMStorage: Identifiable, Hashable, Codable, Sendable {
     public var coeffA: Double
     public var expB: Double
     public var constC: Double
+    public var groundRaw: Double?
+    public var groundDesign: Double?
+
+    public var rimElev: Double { invertElev + maxDepth }
+    public var effectiveGroundRaw: Double { groundRaw ?? rimElev }
+    public var effectiveGroundDesign: Double { groundDesign ?? effectiveGroundRaw }
 
     public init(
         id: String,
@@ -189,7 +216,9 @@ public struct SWMMStorage: Identifiable, Hashable, Codable, Sendable {
         initDepth: Double = 0.5,
         coeffA: Double = 100.0,
         expB: Double = 0.0,
-        constC: Double = 0.0
+        constC: Double = 0.0,
+        groundRaw: Double? = nil,
+        groundDesign: Double? = nil
     ) {
         self.id = id
         self.x = x
@@ -200,6 +229,8 @@ public struct SWMMStorage: Identifiable, Hashable, Codable, Sendable {
         self.coeffA = coeffA
         self.expB = expB
         self.constC = constC
+        self.groundRaw = groundRaw
+        self.groundDesign = groundDesign
     }
 }
 
@@ -475,6 +506,10 @@ public struct SWMMModel: Hashable, Codable, Sendable {
     public var weirs: [SWMMWeir] = []
     public var timeSeries: [SWMMTimeSeries] = []
     public var extraSections: [String: [String]] = [:]
+
+    // Elevation provenance (Part A9)
+    public var elevationSource: String = "Unknown"
+    public var elevationResolutionMeters: Double = 0.0
 
     // Defaults for new elements
     public var defaultDiameter: Double = 0.4

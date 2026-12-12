@@ -88,12 +88,13 @@ enum Section18Tests {
             check(epBundle.includedFiles.count == 6, "EPANET AI bundle includes all 6 files (got \(epBundle.includedFiles.count))")
             check(epBundle.promptMarkdown.contains("Check peak velocities"), "EPANET AI instructions include engineer prompt")
 
-            let swBundle = try packager.packageSWMM(model: swRun1.model, results: swRun1.results, options: aiOpts)
+            let swBundle = try packager.packageSWMM(model: swRun1.model, results: swRun1.results, options: aiOpts, designResult: swRun1)
             check(swBundle.zipData.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04]), "SWMM AI bundle has valid PKZIP local header")
             check(swBundle.zipData.range(of: Data([0x50, 0x4B, 0x01, 0x02])) != nil, "SWMM AI bundle has valid PKZIP central directory")
             check(swBundle.zipData.range(of: Data([0x50, 0x4B, 0x05, 0x06])) != nil, "SWMM AI bundle has valid PKZIP EOCD")
-            check(swBundle.includedFiles.count == 7, "SWMM AI bundle includes all 7 files including 05_COMPLIANCE_SUMMARY.json (got \(swBundle.includedFiles.count))")
+            check(swBundle.includedFiles.count == 8, "SWMM AI bundle includes all 8 files including 05_COMPLIANCE_SUMMARY.json & 06_DESIGN_LOG.md (got \(swBundle.includedFiles.count))")
             check(swBundle.includedFiles.contains { $0.name == "05_COMPLIANCE_SUMMARY.json" }, "SWMM AI bundle includes 05_COMPLIANCE_SUMMARY.json")
+            check(swBundle.includedFiles.contains { $0.name == "06_DESIGN_LOG.md" }, "SWMM AI bundle includes 06_DESIGN_LOG.md")
             check(swBundle.promptMarkdown.contains("# Scope limits"), "SWMM AI instructions include # Scope limits")
             check(!swRun1.model.junctions.contains { $0.id.hasPrefix("DM-") }, "SWMM Auto-Design produces zero dummy DM-* nodes")
             check(swRun1.model.junctions.contains { $0.id.hasPrefix("MH-") }, "SWMM Auto-Design inserts real MH-* manholes on >50 m reaches")
@@ -126,6 +127,126 @@ enum Section18Tests {
         let reportCount = ser2.components(separatedBy: "[REPORT]").count - 1
         check(reportCount == 1, "SWMMINPCodec round-trip emits exactly 1 [REPORT] section (got \(reportCount))")
 
-        print("   -> Idempotency, Healing, AI Export .zip & Map API Settings OK")
+        // 18g. Part D Self-Tests (1–9): Ground Profile Fit, Interpolation, Infeasible Reach, Guards, Consistency, Warnings, Whole-Metre Ground & Peak Export
+        print("18g. Running Part D Sewer Auto-Design & AI Bundle Self-Tests (1–9)...")
+
+        // D1: Length-weighted L2 monotone ground fit + terrain jump suspect detection
+        let rawProfile: [String: Double] = ["N1": 100.0, "N2": 102.0, "N3": 99.0, "N4": 103.5, "N5": 95.0]
+        let pathEdges: [(from: String, to: String, length: Double)] = [
+            ("N1", "N2", 50.0), ("N2", "N3", 50.0), ("N3", "N4", 50.0), ("N4", "N5", 50.0)
+        ]
+        let fit = NetworkAutoDesigner.fitMonotoneGroundProfile(
+            rawGround: rawProfile,
+            conduits: pathEdges,
+            topoOrder: ["N1", "N2", "N3", "N4", "N5"]
+        )
+        check(pathEdges.allSatisfy { (fit.groundDesign[$0.from] ?? 0) >= (fit.groundDesign[$0.to] ?? 0) - 1e-6 },
+              "D1: Monotone groundDesign satisfies g[u] >= g[v] on every conduit")
+        check(fit.deviations.contains { $0.isTerrainJumpSuspect }, "D1: Terrain jump (>3 m) flagged as suspect")
+
+        // D2: Inserted-manhole linear interpolation along monotone groundDesign (0 uphill sub-segments)
+        var longReach = SWMMModel()
+        longReach.options.flowUnits = .lps
+        longReach.elevationSource = "Open-Meteo Copernicus GLO-90"
+        longReach.elevationResolutionMeters = 90.0
+        longReach.junctions = [
+            SWMMJunction(id: "J-1", x: 0, y: 0, invertElev: 100.0, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 102.5),
+            SWMMJunction(id: "J-2", x: 140, y: 0, invertElev: 101.0, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 103.5),
+            SWMMJunction(id: "J-3", x: 280, y: 0, invertElev: 96.0, maxDepth: 2.5, baseInflow: 10.0, groundRaw: 98.5)
+        ]
+        longReach.outfalls = [SWMMOutfall(id: "OF-1", x: 300, y: 0, invertElev: 95.0, outfallType: .free, groundRaw: 97.5)]
+        longReach.conduits = [
+            SWMMConduit(id: "C-1", fromNode: "J-1", toNode: "J-2", length: 140, roughness: 0.013, geom1: 0.2),
+            SWMMConduit(id: "C-2", fromNode: "J-2", toNode: "J-3", length: 140, roughness: 0.013, geom1: 0.2),
+            SWMMConduit(id: "C-OUT", fromNode: "J-3", toNode: "OF-1", length: 20, roughness: 0.013, geom1: 0.3)
+        ]
+        let d2Res = designer.autoDesignSWMM(model: longReach, standard: .ilbank)
+        let d2Comp = NetworkReviewer().reviewSWMMCompliance(model: d2Res.model, results: d2Res.results, standard: .ilbank, designResult: d2Res)
+        check(d2Res.manholesInserted > 0, "D2: Inserted spacing manholes on 140 m reaches (\(d2Res.manholesInserted) inserted)")
+        check(d2Comp.uphillByDesignGroundConduitIDs.isEmpty, "D2: 0 uphill-by-design-ground conduits after monotone fit & interpolation")
+        check(d2Comp.subSegmentGroundNoiseConduitIDs.isEmpty, "D2: 0 uphill sub-segments on inserted MH-* manholes")
+        check(d2Res.model.junctions.first(where: { $0.id == "J-2" })?.groundRaw == 103.5, "D2: Original groundRaw preserved untouched")
+
+        // D3 & D4: Flat long network exceeding 8 m depth cap -> 0 adverse conduits, <= 8.0 m depth, infeasible reach recorded & NEVER upsized
+        var flatLong = SWMMModel()
+        flatLong.options.flowUnits = .lps
+        flatLong.elevationSource = "Open-Meteo Copernicus GLO-90"
+        flatLong.elevationResolutionMeters = 90.0
+        for i in 1...12 {
+            flatLong.junctions.append(SWMMJunction(
+                id: "J-\(i)", x: Double(i * 200), y: 0,
+                invertElev: 97.5, maxDepth: 2.5, baseInflow: 15.0, groundRaw: 100.0
+            ))
+        }
+        flatLong.outfalls = [SWMMOutfall(id: "OF-1", x: 2600, y: 0, invertElev: 97.0, outfallType: .free, groundRaw: 100.0)]
+        for i in 1...11 {
+            flatLong.conduits.append(SWMMConduit(id: "C-\(i)", fromNode: "J-\(i)", toNode: "J-\(i + 1)", length: 200, roughness: 0.013, geom1: 0.2))
+        }
+        flatLong.conduits.append(SWMMConduit(id: "C-OUT", fromNode: "J-12", toNode: "OF-1", length: 20, roughness: 0.013, geom1: 0.3))
+        let d3Res = designer.autoDesignSWMM(model: flatLong, standard: .ilbank)
+        let d3Comp = NetworkReviewer().reviewSWMMCompliance(model: d3Res.model, results: d3Res.results, standard: .ilbank, designResult: d3Res)
+        check(d3Res.results.succeeded, "D3: Flat long depth-capped network converged cleanly")
+        check(d3Comp.adverseSlopeConduitIDs.isEmpty, "D3: 0 adverse conduits even when 8 m depth cap is hit (got \(d3Comp.adverseSlopeConduitIDs.count))")
+        check(d3Res.model.junctions.allSatisfy { $0.maxDepth <= 8.01 }, "D3: All manholes strictly <= 8.0 m depth cap")
+        check(!d3Res.infeasibleReaches.isEmpty, "D3: Recorded infeasible reaches when depth cap exceeded (\(d3Res.infeasibleReaches.count) reach(es))")
+        let infIDs = d3Res.infeasibleConduitIDs
+        check(d3Res.upsizeLog.allSatisfy { !infIDs.contains($0.conduitID) || $0.rule.contains("Minimum diameter") },
+              "D4: Infeasible reaches were never hydraulically upsized")
+        check(d3Res.upsizeLog.allSatisfy { $0.slope >= 0 }, "D4: No adverse reach ever appeared in upsizeLog")
+
+        // D5 & D6: Single source of truth (popup == CSV == BOQ == JSON) & MaxDepth == groundDesign - invert
+        let d5Bundle = try! packager.packageSWMM(model: d3Res.model, results: d3Res.results, options: aiOpts, designResult: d3Res)
+        let boqText = String(data: d5Bundle.zipData, encoding: .isoLatin1) ?? ""
+        check(boqText.contains("Recomputed from exported model at"), "D6: 04_STANDARDS_AND_BOQ.md includes recomputed timestamp header")
+        check(d3Res.model.junctions.allSatisfy { abs(($0.invertElev + $0.maxDepth) - $0.effectiveGroundDesign) <= 0.02 },
+              "D6: Every manhole satisfies InvertElev + MaxDepth == GroundDesign (no stale MaxDepth)")
+        let expectedCost = PipeUnitCostCatalog().estimateSWMMCost(model: d3Res.model).totalCostUSD
+        check(abs(d3Res.estimatedCostUSD - expectedCost) < 1.0, "D5: Auto-Design cost matches freshly recomputed BOQ cost")
+        check(d3Comp.upsizeLog.count == d3Res.conduitsUpsized, "D5: Compliance JSON upsizeLog count matches Auto-Design popup count")
+
+        // D7: SWMM report WARNING lines merged into NetworkReviewReport
+        let fakeWarnResults = SWMMSimulationResults(
+            periodCount: 1, reportStepSeconds: 900,
+            nodeIDs: ["J-1"], linkIDs: ["C-1"],
+            nodeDepth: [[0.5]], nodeHead: [[100.5]], nodeInflow: [[1.0]], nodeFlooding: [[0.0]],
+            linkFlow: [[1.0]], linkDepth: [[0.2]], linkVelocity: [[0.8]], linkCapacity: [[0.3]],
+            flowRoutingErrorPct: 0.1,
+            statusReport: "  WARNING 08: elevation drop exceeds length for Conduit C-37\n  WARNING 04: minimum elevation drop used for Conduit C-12",
+            warningsCount: 2, errorMessage: nil, succeeded: true
+        )
+        let warnReview = NetworkReviewer().review(swmmModel: d2Res.model, results: fakeWarnResults, standard: .ilbank)
+        check(warnReview.issues.contains { $0.detail.contains("WARNING 08") }, "D7: SWMM WARNING 08 merged into NetworkReviewReport")
+        check(warnReview.issues.contains { $0.detail.contains("WARNING 04") }, "D7: SWMM WARNING 04 merged into NetworkReviewReport")
+
+        // D8: Whole-metre resolution flag evaluates GROUND LEVELS, not inverts
+        var wholeGroundModel = SWMMModel()
+        wholeGroundModel.junctions = [
+            SWMMJunction(id: "J-1", invertElev: 97.53, maxDepth: 2.47, groundRaw: 100.0),
+            SWMMJunction(id: "J-2", invertElev: 96.21, maxDepth: 2.79, groundRaw: 99.0)
+        ]
+        let wholeCheck = NetworkReviewer().reviewSWMMCompliance(model: wholeGroundModel, results: nil)
+        check(wholeCheck.isWholeMeterElevationResolution, "D8: Whole-metre ground with fractional inverts is flagged TRUE")
+        wholeGroundModel.junctions[0].groundRaw = 100.37
+        let fracCheck = NetworkReviewer().reviewSWMMCompliance(model: wholeGroundModel, results: nil)
+        check(!fracCheck.isWholeMeterElevationResolution, "D8: Sub-metre ground is flagged FALSE")
+
+        // D9: Peak-over-run CSV columns, ReverseFlowFlag, and trimmed 02_SIMULATION_REPORT.md
+        check(boqText.contains("GroundRaw,GroundDesign,RimElev,ElevSource"), "D9: CSV includes GroundRaw, GroundDesign, RimElev, ElevSource")
+        check(boqText.contains("PeakDepth,SimHead,SimFlooding,PeakFlooding,FloodVolume"), "D9: CSV includes PeakDepth, PeakFlooding, FloodVolume")
+        check(boqText.contains("PeakVelocity,MinVelocity,SimFullness,PeakFullness,ReverseFlowFlag"), "D9: CSV includes PeakVelocity, MinVelocity, PeakFullness, ReverseFlowFlag")
+        check(!boqText.contains("<<< Node "), "D9: 02_SIMULATION_REPORT.md omits per-period node tables")
+
+        // Synthetic Before/After Fixture Benchmark
+        let beforeSim = SWMMEngine().run(model: flatLong)
+        let beforeComp = NetworkReviewer().reviewSWMMCompliance(model: flatLong, results: beforeSim, standard: .ilbank)
+        let beforeCost = PipeUnitCostCatalog().estimateSWMMCost(model: flatLong)
+        print(String(format: "   -> Benchmark Before: %d MH, %d conduits, %d adverse, %d uphill, maxDepth=%.2fm, Est=$%.0f",
+                     beforeComp.manholeCount, beforeComp.conduitCount, beforeComp.adverseSlopeConduitIDs.count,
+                     beforeComp.uphillConduitIDs.count, beforeComp.maxManholeDepthMeters, beforeCost.totalCostUSD))
+        print(String(format: "   -> Benchmark After:  %d MH, %d conduits, %d adverse, %d uphill(design), %d infeasible, maxDepth=%.2fm, Vmax=%.2fm/s, max d/D=%.2f, Est=$%.0f",
+                     d3Comp.manholeCount, d3Comp.conduitCount, d3Comp.adverseSlopeConduitIDs.count,
+                     d3Comp.uphillByDesignGroundConduitIDs.count, d3Res.infeasibleReaches.count,
+                     d3Comp.maxManholeDepthMeters, d3Res.maxVelocity, d3Res.maxFullness, d3Res.estimatedCostUSD))
+        print("   -> Idempotency, Healing, Part D (1–9), AI Export .zip & Map API Settings OK")
     }
 }

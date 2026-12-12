@@ -69,20 +69,30 @@ public struct ElevationService: Sendable {
         for coords: [GeoCoordinate],
         config: MapAPIConfiguration = MapAPISettingsStore.current
     ) async throws -> [Double] {
-        guard !coords.isEmpty else { return [] }
+        let res = try await fetchElevationsWithMetadata(for: coords, config: config)
+        return res.meters
+    }
+
+    public func fetchElevationsWithMetadata(
+        for coords: [GeoCoordinate],
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async throws -> (meters: [Double], sourceName: String, resolutionMeters: Double) {
+        guard !coords.isEmpty else { return ([], "Unknown", 0.0) }
         if config.elevationMode == .googleMaps && !config.hasGoogleKey {
             throw ElevationServiceError.offline("Google Maps Elevation mode is selected, but no Google Maps API key is entered.")
         }
         if config.effectiveUsesGoogleElevation {
             do {
-                return try await fetchViaGoogleMaps(coords: coords, apiKey: config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines))
+                let vals = try await fetchViaGoogleMaps(coords: coords, apiKey: config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines))
+                return (vals, "Google Maps Elevation API", 10.0)
             } catch {
                 if config.elevationMode == .googleMaps {
                     throw error
                 }
             }
         }
-        return try await fetchViaOpenMeteo(coords: coords)
+        let vals = try await fetchViaOpenMeteo(coords: coords)
+        return (vals, "Open-Meteo Copernicus GLO-90", 90.0)
     }
 
     private func fetchViaGoogleMaps(coords: [GeoCoordinate], apiKey: String) async throws -> [Double] {
@@ -192,7 +202,7 @@ public struct ElevationService: Sendable {
         return updated
     }
 
-    /// Populates ground/invert elevations on all nodes in a SWMM model using `crs`.
+    /// Populates ground/invert elevations and raw ground provenance on all nodes in a SWMM model using `crs`.
     public func populateNodeElevations(swmmModel model: SWMMModel, crs: CRSDefinition) async throws -> SWMMModel {
         let tf = CoordinateTransform(crs: crs)
         let isSI = model.options.flowUnits.isSI
@@ -204,19 +214,30 @@ public struct ElevationService: Sendable {
         for o in model.outfalls { coords.append(tf.toWGS84(Point2D(x: o.x, y: o.y))) }
         for s in model.storages { coords.append(tf.toWGS84(Point2D(x: s.x, y: s.y))) }
 
-        let meters = try await fetchElevationsMeters(for: coords)
+        let fetched = try await fetchElevationsWithMetadata(for: coords)
         var updated = model
+        updated.elevationSource = fetched.sourceName
+        updated.elevationResolutionMeters = fetched.resolutionMeters
         var offset = 0
         for i in updated.junctions.indices {
-            updated.junctions[i].invertElev = (meters[offset] * scale * 100).rounded() / 100.0
+            let g = (fetched.meters[offset] * scale * 100).rounded() / 100.0
+            updated.junctions[i].groundRaw = g
+            updated.junctions[i].groundDesign = nil
+            updated.junctions[i].invertElev = g
             offset += 1
         }
         for i in updated.outfalls.indices {
-            updated.outfalls[i].invertElev = (meters[offset] * scale * 100).rounded() / 100.0
+            let g = (fetched.meters[offset] * scale * 100).rounded() / 100.0
+            updated.outfalls[i].groundRaw = g
+            updated.outfalls[i].groundDesign = nil
+            updated.outfalls[i].invertElev = g
             offset += 1
         }
         for i in updated.storages.indices {
-            updated.storages[i].invertElev = (meters[offset] * scale * 100).rounded() / 100.0
+            let g = (fetched.meters[offset] * scale * 100).rounded() / 100.0
+            updated.storages[i].groundRaw = g
+            updated.storages[i].groundDesign = nil
+            updated.storages[i].invertElev = g
             offset += 1
         }
         return updated

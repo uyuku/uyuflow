@@ -289,7 +289,12 @@ public struct NetworkReviewer: Sendable {
 
     // MARK: - SWMM 5.2.4 Review
 
-    public func review(swmmModel model: SWMMModel, proximityTolerance: Double? = nil) -> NetworkReviewReport {
+    public func review(
+        swmmModel model: SWMMModel,
+        results: SWMMSimulationResults? = nil,
+        standard: DesignStandard = .ilbank,
+        proximityTolerance: Double? = nil
+    ) -> NetworkReviewReport {
         var issues: [NetworkReviewIssue] = []
 
         // 0. Duplicate node / link IDs (SWMM ERROR 207)
@@ -538,6 +543,78 @@ public struct NetworkReviewer: Sendable {
         let polySpecs = links.map { ($0.id, $0.from, $0.to, $0.polyline) }
         issues.append(contentsOf: findCrossingLinks(links: polySpecs))
 
+        // 5. Part A8: Merge SWMM compliance & raw report WARNING/ERROR findings so diagnostics never disagree with SWMM
+        let compliance = reviewSWMMCompliance(model: model, results: results, standard: standard)
+        for errLine in compliance.swmmReportErrors {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .attribute,
+                title: "SWMM Engine Error",
+                detail: errLine
+            ))
+        }
+        for warnLine in compliance.swmmReportWarnings {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "SWMM Engine Warning",
+                detail: warnLine
+            ))
+        }
+        if !compliance.uphillByDesignGroundConduitIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .topology,
+                title: "Uphill-by-design-ground conduits (\(compliance.uphillByDesignGroundConduitIDs.count))",
+                detail: "Downstream design ground exceeds upstream design ground by > 0.5 m on \(compliance.uphillByDesignGroundConduitIDs.prefix(10).joined(separator: ", ")).",
+                linkIDs: compliance.uphillByDesignGroundConduitIDs
+            ))
+        }
+        if !compliance.subSegmentGroundNoiseConduitIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .topology,
+                title: "Sub-segment ground noise (\(compliance.subSegmentGroundNoiseConduitIDs.count))",
+                detail: "Inserted manhole sub-segment(s) rise uphill instead of following monotone ground interpolation: \(compliance.subSegmentGroundNoiseConduitIDs.prefix(10).joined(separator: ", ")).",
+                linkIDs: compliance.subSegmentGroundNoiseConduitIDs
+            ))
+        }
+        if !compliance.depthCapClampedManholeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Depth-cap clamped manholes (\(compliance.depthCapClampedManholeIDs.count))",
+                detail: "Manhole(s) reached the \(String(format: "%.1f", standard.criteria.maxManholeDepthM)) m depth cap: \(compliance.depthCapClampedManholeIDs.prefix(10).joined(separator: ", ")). Review infeasible reaches for cap raise, lift station, or reroute.",
+                nodeIDs: compliance.depthCapClampedManholeIDs
+            ))
+        }
+        if !compliance.oversizedDiameterConduitIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .info,
+                category: .attribute,
+                title: "Oversized-for-flow conduits (\(compliance.oversizedDiameterConduitIDs.count))",
+                detail: "Conduit(s) above minimum standard diameter operate at very low fullness (d/D < 0.20): \(compliance.oversizedDiameterConduitIDs.prefix(10).joined(separator: ", ")).",
+                linkIDs: compliance.oversizedDiameterConduitIDs
+            ))
+        }
+        if !compliance.reverseFlowConduitIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .topology,
+                title: "Reverse-flow conduits (\(compliance.reverseFlowConduitIDs.count))",
+                detail: "Negative (reverse) flow occurred during simulation on: \(compliance.reverseFlowConduitIDs.prefix(10).joined(separator: ", ")).",
+                linkIDs: compliance.reverseFlowConduitIDs
+            ))
+        }
+        if compliance.belowElevationResolutionWarning {
+            issues.append(NetworkReviewIssue(
+                severity: .info,
+                category: .attribute,
+                title: "Conduit lengths below DEM resolution (\(String(format: "%.0f", compliance.elevationResolutionMeters)) m)",
+                detail: "Elevation source '\(compliance.elevationSource)' has ~\(String(format: "%.0f", compliance.elevationResolutionMeters)) m grid spacing; shorter conduits may exhibit sub-grid elevation noise."
+            ))
+        }
+
         return NetworkReviewReport(
             issues: sortIssues(issues),
             subnetworkCount: subnetworkCount,
@@ -680,7 +757,8 @@ public struct NetworkReviewer: Sendable {
         model: SWMMModel,
         results: SWMMSimulationResults?,
         standard: DesignStandard = .ilbank,
-        period: Int = 0
+        period: Int = 0,
+        designResult: SWMMAutoDesignResult? = nil
     ) -> SWMMComplianceReport {
         let criteria = standard.criteria
         let isSI = model.options.flowUnits.isSI
@@ -689,38 +767,52 @@ public struct NetworkReviewer: Sendable {
 
         var invMap: [String: Double] = [:]
         var rimMap: [String: Double] = [:]
+        var rawGroundMap: [String: Double] = [:]
+        var designGroundMap: [String: Double] = [:]
         var depthMap: [String: Double] = [:]
         for j in model.junctions {
             invMap[j.id] = j.invertElev * lenToM
             depthMap[j.id] = j.maxDepth * lenToM
             rimMap[j.id] = (j.invertElev + j.maxDepth) * lenToM
+            rawGroundMap[j.id] = j.effectiveGroundRaw * lenToM
+            designGroundMap[j.id] = j.effectiveGroundDesign * lenToM
         }
         for o in model.outfalls {
             invMap[o.id] = o.invertElev * lenToM
             depthMap[o.id] = 2.5
             rimMap[o.id] = o.invertElev * lenToM + 2.5
+            rawGroundMap[o.id] = o.effectiveGroundRaw * lenToM
+            designGroundMap[o.id] = o.effectiveGroundDesign * lenToM
         }
         for s in model.storages {
             invMap[s.id] = s.invertElev * lenToM
             depthMap[s.id] = s.maxDepth * lenToM
             rimMap[s.id] = (s.invertElev + s.maxDepth) * lenToM
+            rawGroundMap[s.id] = s.effectiveGroundRaw * lenToM
+            designGroundMap[s.id] = s.effectiveGroundDesign * lenToM
         }
 
-        // Check whole-meter DEM elevation resolution
+        // Part A8: Check whole-meter elevation resolution on GROUND LEVELS (groundRaw ?? rimElev), NOT inverts
         let isWholeMeterResolution: Bool = !model.junctions.isEmpty && model.junctions.allSatisfy { j in
-            let invM = j.invertElev * lenToM
-            return abs(invM - invM.rounded()) < 1e-3
+            let gM = j.effectiveGroundRaw * lenToM
+            return abs(gM - gM.rounded()) < 1e-3
         }
 
         var uphillConduits: [String] = []
+        var uphillByDesignGround: [String] = []
+        var subSegmentGroundNoise: [String] = []
         var uphillLengthM = 0.0
         var terrainJumpConduits: [String] = []
         var lowVelocityIDs: [String] = []
+        var lowVelocityFindings: [SWMMLowVelocityFinding] = []
         var highVelocityIDs: [String] = []
         var highFullnessIDs: [String] = []
         var shallowCoverIDs: [String] = []
         var deepManholeIDs: [String] = []
+        var depthCapClampedIDs: [String] = []
         var undersizedDiamIDs: [String] = []
+        var oversizedDiamIDs: [String] = []
+        var reverseFlowIDs: [String] = []
         var adverseSlopeIDs: [String] = []
         var flatSlopeIDs: [String] = []
         var steepSlopeIDs: [String] = []
@@ -734,14 +826,23 @@ public struct NetworkReviewer: Sendable {
             if dM > criteria.maxManholeDepthM + 0.05 {
                 deepManholeIDs.append(j.id)
             }
+            if dM >= criteria.maxManholeDepthM - 0.02 {
+                depthCapClampedIDs.append(j.id)
+            }
             if dM > 0 && dM < criteria.minCoverDepthM - 0.05 {
                 shallowCoverIDs.append(j.id)
             }
         }
 
+        let resM = model.elevationResolutionMeters
+        var hasBelowResConduit = false
+
         for c in model.conduits {
             let lenM = c.length * lenToM
             totalLengthM += lenM
+            if resM > 0 && lenM > 0 && lenM < resM {
+                hasBelowResConduit = true
+            }
             let diamM = c.geom1 * lenToM
             let diamMM = diamM * 1000.0
             let isLateral = c.id.hasPrefix("L-")
@@ -760,7 +861,17 @@ public struct NetworkReviewer: Sendable {
                     uphillConduits.append(c.id)
                     uphillLengthM += lenM
                 }
-                if abs(g2 - g1) > 3.0 {
+            }
+            if let gd1 = designGroundMap[c.fromNode], let gd2 = designGroundMap[c.toNode] {
+                if gd2 > gd1 + 0.5 {
+                    uphillByDesignGround.append(c.id)
+                }
+                if (c.fromNode.hasPrefix("MH-") || c.toNode.hasPrefix("MH-")) && gd2 > gd1 + 0.05 {
+                    subSegmentGroundNoise.append(c.id)
+                }
+            }
+            if let r1 = rawGroundMap[c.fromNode], let r2 = rawGroundMap[c.toNode] {
+                if abs(r2 - r1) > 3.0 {
                     terrainJumpConduits.append(c.id)
                 }
             }
@@ -784,13 +895,31 @@ public struct NetworkReviewer: Sendable {
                 var peakV = 0.0
                 var peakCap = 0.0
                 var peakQ = 0.0
+                var flowAtPeakV = 0.0
+                var hasReverse = false
                 for p in 0..<pCount {
-                    if let v = sim.linkValue(id: c.id, parameter: .velocity, period: p) { peakV = max(peakV, abs(v) * velToMS) }
+                    let vRaw = sim.linkValue(id: c.id, parameter: .velocity, period: p) ?? 0
+                    let vMS = abs(vRaw) * velToMS
+                    let qRaw = sim.linkValue(id: c.id, parameter: .flow, period: p) ?? 0
+                    if vMS >= peakV {
+                        peakV = vMS
+                        flowAtPeakV = qRaw
+                    }
                     if let cap = sim.linkValue(id: c.id, parameter: .capacity, period: p) { peakCap = max(peakCap, cap) }
-                    if let q = sim.linkValue(id: c.id, parameter: .flow, period: p) { peakQ = max(peakQ, abs(q)) }
+                    peakQ = max(peakQ, abs(qRaw))
+                    if qRaw < -1e-4 { hasReverse = true }
+                }
+                if hasReverse {
+                    reverseFlowIDs.append(c.id)
                 }
                 if peakQ > 1e-4 && peakV < criteria.minSewerVelocityMS - 1e-3 {
                     lowVelocityIDs.append(c.id)
+                    lowVelocityFindings.append(SWMMLowVelocityFinding(
+                        conduitID: c.id,
+                        peakVelocityMS: (peakV * 1000.0).rounded() / 1000.0,
+                        flowAtPeak: (flowAtPeakV * 1000.0).rounded() / 1000.0,
+                        flowUnits: model.options.flowUnits.flowLabel
+                    ))
                 }
                 if peakV > criteria.maxSewerVelocityMS + 1e-3 {
                     highVelocityIDs.append(c.id)
@@ -798,20 +927,77 @@ public struct NetworkReviewer: Sendable {
                 if peakCap > criteria.maxSewerFullness + 1e-3 {
                     highFullnessIDs.append(c.id)
                 }
+                if !isLateral && diamMM > criteria.minSewerMainMM + 1.0 && peakCap < 0.20 {
+                    oversizedDiamIDs.append(c.id)
+                }
             }
         }
 
-        // Parse WARNING / ERROR lines directly from the raw SWMM status report so diagnostics never contradict it
+        // Parse WARNING / ERROR lines, continuity shares, and worst continuity nodes directly from raw SWMM status report
         var reportWarnings: [String] = []
         var reportErrors: [String] = []
+        var floodSharePct: Double? = nil
+        var outfallSharePct: Double? = nil
+        var worstNodes: [SWMMNodeContinuityError] = []
+
         if let raw = results?.statusReport {
-            for line in raw.components(separatedBy: .newlines) {
+            let lines = raw.components(separatedBy: .newlines)
+            var inFlowRouting = false
+            var inHighestContinuity = false
+            var totalInflowVol = 0.0
+            var floodingVol = 0.0
+            var outfallVol = 0.0
+
+            for line in lines {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasPrefix("WARNING ") || trimmed.contains("WARNING 0") || trimmed.contains("WARNING 1") {
                     reportWarnings.append(trimmed)
                 } else if trimmed.hasPrefix("ERROR ") {
                     reportErrors.append(trimmed)
                 }
+
+                if trimmed.contains("Flow Routing Continuity") {
+                    inFlowRouting = true
+                    inHighestContinuity = false
+                    continue
+                }
+                if trimmed.contains("Highest Continuity Errors") {
+                    inHighestContinuity = true
+                    inFlowRouting = false
+                    continue
+                }
+                if trimmed.hasPrefix("***") || trimmed.hasPrefix("Time-Step") || trimmed.hasPrefix("Routing Time") || trimmed.hasPrefix("Node Depth") {
+                    if inFlowRouting && !trimmed.contains("Flow Routing Continuity") { inFlowRouting = false }
+                    if inHighestContinuity && !trimmed.contains("Highest Continuity Errors") { inHighestContinuity = false }
+                }
+
+                if inFlowRouting {
+                    let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    if let val = parts.last.flatMap(Double.init) {
+                        if trimmed.hasPrefix("Dry Weather Inflow") || trimmed.hasPrefix("Wet Weather Inflow") || trimmed.hasPrefix("External Inflow") || trimmed.hasPrefix("Groundwater Inflow") || trimmed.hasPrefix("RDII Inflow") {
+                            totalInflowVol += max(0.0, val)
+                        } else if trimmed.hasPrefix("Flooding Loss") {
+                            floodingVol = max(0.0, val)
+                        } else if trimmed.hasPrefix("External Outflow") {
+                            outfallVol = max(0.0, val)
+                        }
+                    }
+                } else if inHighestContinuity {
+                    if trimmed.hasPrefix("Node ") {
+                        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                        if tokens.count >= 3 {
+                            let nid = tokens[1]
+                            let pctStr = tokens[2].replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "").replacingOccurrences(of: "%", with: "")
+                            if let pct = Double(pctStr) {
+                                worstNodes.append(SWMMNodeContinuityError(nodeID: nid, errorPct: pct))
+                            }
+                        }
+                    }
+                }
+            }
+            if totalInflowVol > 1e-6 {
+                floodSharePct = ((floodingVol / totalInflowVol) * 1000.0).rounded() / 10.0
+                outfallSharePct = ((outfallVol / totalInflowVol) * 1000.0).rounded() / 10.0
             }
         }
 
@@ -823,22 +1009,49 @@ public struct NetworkReviewer: Sendable {
             maxManholeDepthMeters: (maxManholeDepthM * 100).rounded() / 100.0,
             isWholeMeterElevationResolution: isWholeMeterResolution,
             uphillConduitIDs: uphillConduits,
+            uphillByDesignGroundConduitIDs: uphillByDesignGround,
+            subSegmentGroundNoiseConduitIDs: subSegmentGroundNoise,
             uphillLengthMeters: (uphillLengthM * 10).rounded() / 10.0,
             terrainJumpConduitIDs: terrainJumpConduits,
             lowVelocityConduitIDs: lowVelocityIDs,
+            lowVelocityFindings: lowVelocityFindings,
             highVelocityConduitIDs: highVelocityIDs,
             highFullnessConduitIDs: highFullnessIDs,
             shallowCoverManholeIDs: shallowCoverIDs,
             deepManholeIDs: deepManholeIDs,
+            depthCapClampedManholeIDs: depthCapClampedIDs,
             undersizedDiameterConduitIDs: undersizedDiamIDs,
+            oversizedDiameterConduitIDs: oversizedDiamIDs,
+            reverseFlowConduitIDs: reverseFlowIDs,
             adverseSlopeConduitIDs: adverseSlopeIDs,
             flatSlopeConduitIDs: flatSlopeIDs,
             steepSlopeConduitIDs: steepSlopeIDs,
             excessSpacingConduitIDs: excessSpacingIDs,
             swmmReportWarnings: reportWarnings,
-            swmmReportErrors: reportErrors
+            swmmReportErrors: reportErrors,
+            floodVolumeShareOfInflow: floodSharePct,
+            outfallShareOfInflow: outfallSharePct,
+            continuityErrorWorstNodes: worstNodes,
+            elevationSource: model.elevationSource,
+            elevationResolutionMeters: model.elevationResolutionMeters,
+            belowElevationResolutionWarning: hasBelowResConduit,
+            infeasibleReaches: designResult?.infeasibleReaches ?? [],
+            upsizeLog: designResult?.upsizeLog ?? [],
+            groundFitDeviations: designResult?.groundFitDeviations ?? []
         )
     }
+}
+
+public struct SWMMNodeContinuityError: Codable, Sendable, Hashable {
+    public let nodeID: String
+    public let errorPct: Double
+}
+
+public struct SWMMLowVelocityFinding: Codable, Sendable, Hashable {
+    public let conduitID: String
+    public let peakVelocityMS: Double
+    public let flowAtPeak: Double
+    public let flowUnits: String
 }
 
 public struct SWMMComplianceReport: Codable, Sendable {
@@ -849,20 +1062,35 @@ public struct SWMMComplianceReport: Codable, Sendable {
     public let maxManholeDepthMeters: Double
     public let isWholeMeterElevationResolution: Bool
     public let uphillConduitIDs: [String]
+    public let uphillByDesignGroundConduitIDs: [String]
+    public let subSegmentGroundNoiseConduitIDs: [String]
     public let uphillLengthMeters: Double
     public let terrainJumpConduitIDs: [String]
     public let lowVelocityConduitIDs: [String]
+    public let lowVelocityFindings: [SWMMLowVelocityFinding]
     public let highVelocityConduitIDs: [String]
     public let highFullnessConduitIDs: [String]
     public let shallowCoverManholeIDs: [String]
     public let deepManholeIDs: [String]
+    public let depthCapClampedManholeIDs: [String]
     public let undersizedDiameterConduitIDs: [String]
+    public let oversizedDiameterConduitIDs: [String]
+    public let reverseFlowConduitIDs: [String]
     public let adverseSlopeConduitIDs: [String]
     public let flatSlopeConduitIDs: [String]
     public let steepSlopeConduitIDs: [String]
     public let excessSpacingConduitIDs: [String]
     public let swmmReportWarnings: [String]
     public let swmmReportErrors: [String]
+    public let floodVolumeShareOfInflow: Double?
+    public let outfallShareOfInflow: Double?
+    public let continuityErrorWorstNodes: [SWMMNodeContinuityError]
+    public let elevationSource: String
+    public let elevationResolutionMeters: Double
+    public let belowElevationResolutionWarning: Bool
+    public let infeasibleReaches: [SWMMInfeasibleReach]
+    public let upsizeLog: [SWMMUpsizeLogEntry]
+    public let groundFitDeviations: [SWMMGroundFitDeviation]
 
     public var totalViolationCount: Int {
         uphillConduitIDs.count + lowVelocityConduitIDs.count + highVelocityConduitIDs.count

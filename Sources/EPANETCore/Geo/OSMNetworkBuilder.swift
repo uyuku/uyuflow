@@ -578,14 +578,19 @@ public struct OSMNetworkBuilder: Sendable {
         }
         if let elevated = try? await ElevationService().populateNodeElevations(swmmModel: result.model, crs: result.crs) {
             var updated = elevated
-            // Convert terrain ground elevation to realistic buried sewer invert (2.5 m cover) so rim sits at terrain.
+            // Convert terrain ground elevation to realistic buried sewer invert (2.5 m cover) while preserving raw ground.
             let buryDepth = updated.options.flowUnits.isSI ? 2.5 : 8.0
             for i in updated.junctions.indices {
-                updated.junctions[i].invertElev = ((updated.junctions[i].invertElev - buryDepth) * 100).rounded() / 100.0
-                updated.junctions[i].maxDepth = max(updated.junctions[i].maxDepth, buryDepth)
+                let rawGround = updated.junctions[i].groundRaw ?? updated.junctions[i].invertElev
+                updated.junctions[i].groundRaw = (rawGround * 100).rounded() / 100.0
+                updated.junctions[i].invertElev = ((rawGround - buryDepth) * 100).rounded() / 100.0
+                updated.junctions[i].maxDepth = max(0.5, ((rawGround - updated.junctions[i].invertElev) * 100).rounded() / 100.0)
             }
             for i in updated.storages.indices {
-                updated.storages[i].invertElev = ((updated.storages[i].invertElev - buryDepth) * 100).rounded() / 100.0
+                let rawGround = updated.storages[i].groundRaw ?? updated.storages[i].invertElev
+                updated.storages[i].groundRaw = (rawGround * 100).rounded() / 100.0
+                updated.storages[i].invertElev = ((rawGround - buryDepth) * 100).rounded() / 100.0
+                updated.storages[i].maxDepth = max(0.5, ((rawGround - updated.storages[i].invertElev) * 100).rounded() / 100.0)
             }
             if options.autoPlaceBoundaryNode {
                 Self.reanchorSWMMOutfallToLowestManhole(&updated)
@@ -595,7 +600,18 @@ public struct OSMNetworkBuilder: Sendable {
                 Self.attachStormwaterHydrology(to: &updated, osmData: data, crs: result.crs, returnPeriodYears: options.designStormReturnPeriodYears)
             }
             var notes = result.notes
-            notes.append("Populated Copernicus DEM invert elevations (2.5 m cover), anchored Outfall OF-1 at lowest manhole, and oriented conduits downhill.")
+            let resText = updated.elevationResolutionMeters > 0
+                ? String(format: " (~%.0f m resolution)", updated.elevationResolutionMeters)
+                : ""
+            notes.append("Populated terrain elevations from \(updated.elevationSource)\(resText) (2.5 m cover), anchored Outfall OF-1 at lowest manhole, and oriented conduits downhill.")
+            if updated.elevationResolutionMeters > 0 {
+                let isSI = updated.options.flowUnits.isSI
+                let resInModelUnits = isSI ? updated.elevationResolutionMeters : (updated.elevationResolutionMeters * 3.28084)
+                let shortConduitCount = updated.conduits.filter { $0.length > 0 && $0.length < resInModelUnits }.count
+                if shortConduitCount > 0 {
+                    notes.append("Warning: \(shortConduitCount) conduit(s) are shorter than the \(updated.elevationSource) grid resolution (\(String(format: "%.0f", updated.elevationResolutionMeters)) m); sub-grid elevation noise is expected until a finer DEM or survey is imported.")
+                }
+            }
             result = OSMSWMMBuildResult(
                 model: updated,
                 crs: result.crs,

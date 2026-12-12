@@ -197,6 +197,11 @@ public final class AppState: ObservableObject {
     @Published public var swmmLinkParam: SWMMLinkParameter = .capacity
     @Published public var swmmUndoStack: [SWMMModel] = []
     @Published public var swmmRedoStack: [SWMMModel] = []
+    @Published public var lastSWMMAutoDesignResult: SWMMAutoDesignResult? = nil
+
+    public var infeasibleSWMMConduitIDs: Set<String> {
+        lastSWMMAutoDesignResult?.infeasibleConduitIDs ?? []
+    }
 
     // Undo / Redo
     @Published public var undoStack: [NetworkModel] = []
@@ -401,6 +406,7 @@ public final class AppState: ObservableObject {
         currentFileURL = nil
         results = nil
         swmmResults = nil
+        lastSWMMAutoDesignResult = nil
         selectedElement = nil
         swmmSelection = nil
         regionSelectedNodes.removeAll()
@@ -430,6 +436,7 @@ public final class AppState: ObservableObject {
         engineMode = .swmm
         swmmModel = SWMMModel.sampleGravitySewer()
         swmmResults = nil
+        lastSWMMAutoDesignResult = nil
         swmmSelection = nil
         activeTrace = nil
         lastReviewReport = nil
@@ -475,6 +482,7 @@ public final class AppState: ObservableObject {
                 swmmModel = parsed
                 currentFileURL = url
                 swmmResults = nil
+                lastSWMMAutoDesignResult = nil
                 swmmSelection = nil
                 activeTrace = nil
                 lastReviewReport = nil
@@ -842,6 +850,7 @@ public final class AppState: ObservableObject {
                     self.swmmRedoStack.removeAll()
                     self.swmmModel = res.model
                     self.swmmResults = res.results
+                    self.lastSWMMAutoDesignResult = res
                     self.currentPeriod = 0
                     self.activeTrace = nil
                     self.regionSelectedNodes.removeAll()
@@ -853,10 +862,25 @@ public final class AppState: ObservableObject {
                     self.isDirty = true
                     self.lastRunMessage = res.results.succeeded ? res.summary : "Auto-Design finished with solver error"
                     if showPopup {
+                        var detailMsg = res.summary
+                        if !res.infeasibleReaches.isEmpty {
+                            let unit = res.model.options.flowUnits.lengthLabel
+                            let ids = res.infeasibleReaches.prefix(8).map(\.conduitID).joined(separator: ", ")
+                            let extraCount = res.infeasibleReaches.count - 8
+                            let more = extraCount > 0 ? " (+\(extraCount) more)" : ""
+                            detailMsg += String(
+                                format: "\n\nInfeasible Reaches Highlighted on Map: %d reach(es), %.1f %@ total [%@%@].\nOptions for engineer review:\n• Raise manhole depth cap (with shoring warning)\n• Insert lift station / pump\n• Reroute alignment",
+                                res.infeasibleReaches.count,
+                                res.infeasibleTotalLength,
+                                unit,
+                                ids,
+                                more
+                            )
+                        }
                         if res.results.succeeded {
-                            self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Complete", message: res.summary)
+                            self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Complete", message: detailMsg)
                         } else {
-                            self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Warning", message: "\(res.summary)\n\nSolver error: \(res.results.errorMessage ?? "Check Report -> Status")")
+                            self.presentAlert(title: "\(chosen.shortName) Sewer Auto-Design Warning", message: "\(detailMsg)\n\nSolver error: \(res.results.errorMessage ?? "Check Report -> Status")")
                         }
                     }
                     onComplete?()
@@ -1071,7 +1095,7 @@ public final class AppState: ObservableObject {
     public func runNetworkReview() -> NetworkReviewReport {
         let reviewer = NetworkReviewer()
         let report = engineMode == .swmm
-            ? reviewer.review(swmmModel: swmmModel)
+            ? reviewer.review(swmmModel: swmmModel, results: swmmResults, standard: designStandard)
             : reviewer.review(model: model)
         lastReviewReport = report
         return report
@@ -1334,24 +1358,32 @@ public final class AppState: ObservableObject {
                 do {
                     let updated = try await ElevationService().populateNodeElevations(swmmModel: swmmSnap, crs: crs)
                     await MainActor.run {
-                        let jMap = Dictionary(updated.junctions.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
-                        let oMap = Dictionary(updated.outfalls.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
-                        let sMap = Dictionary(updated.storages.map { ($0.id, $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        let jMap = Dictionary(updated.junctions.map { ($0.id, $0.groundRaw ?? $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        let oMap = Dictionary(updated.outfalls.map { ($0.id, $0.groundRaw ?? $0.invertElev) }, uniquingKeysWith: { first, _ in first })
+                        let sMap = Dictionary(updated.storages.map { ($0.id, $0.groundRaw ?? $0.invertElev) }, uniquingKeysWith: { first, _ in first })
                         let cover = updated.options.flowUnits.isSI ? 2.5 : 8.0
                         self.mutateSWMM { m in
+                            m.elevationSource = updated.elevationSource
+                            m.elevationResolutionMeters = updated.elevationResolutionMeters
                             for i in m.junctions.indices {
                                 if let ground = jMap[m.junctions[i].id] {
+                                    m.junctions[i].groundRaw = (ground * 100).rounded() / 100.0
+                                    m.junctions[i].groundDesign = nil
                                     m.junctions[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
                                     m.junctions[i].maxDepth = cover
                                 }
                             }
                             for i in m.outfalls.indices {
                                 if let ground = oMap[m.outfalls[i].id] {
+                                    m.outfalls[i].groundRaw = (ground * 100).rounded() / 100.0
+                                    m.outfalls[i].groundDesign = nil
                                     m.outfalls[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
                                 }
                             }
                             for i in m.storages.indices {
                                 if let ground = sMap[m.storages[i].id] {
+                                    m.storages[i].groundRaw = (ground * 100).rounded() / 100.0
+                                    m.storages[i].groundDesign = nil
                                     m.storages[i].invertElev = ((ground - cover) * 100).rounded() / 100.0
                                     m.storages[i].maxDepth = max(cover, 3.0)
                                 }
@@ -1363,8 +1395,9 @@ public final class AppState: ObservableObject {
                             }
                             OSMNetworkBuilder.orientSWMMConduitsDownhill(&m)
                         }
+                        self.lastSWMMAutoDesignResult = nil
                         self.isFetchingElevations = false
-                        self.lastRunMessage = "Updated SWMM terrain elevations (\(String(format: "%.1f", cover)) \(updated.options.flowUnits.isSI ? "m" : "ft") cover), cleared stale offsets & oriented downhill"
+                        self.lastRunMessage = "Updated SWMM terrain elevations from \(updated.elevationSource) (\(String(format: "%.1f", cover)) \(updated.options.flowUnits.isSI ? "m" : "ft") cover), cleared stale offsets & oriented downhill"
                     }
                 } catch {
                     await MainActor.run {

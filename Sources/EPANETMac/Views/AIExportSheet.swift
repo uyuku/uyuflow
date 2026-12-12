@@ -69,8 +69,14 @@ struct AIExportSheet: View {
                         .font(.caption)
                     Toggle("03_ELEMENTS_AND_RESULTS.csv — All nodes, links, geometry & computed results", isOn: $includeElementsCSV)
                         .font(.caption)
-                    Label("04_STANDARDS_AND_BOQ.md — Active standard limits & pipe/conduit BOQ", systemImage: "list.bullet.rectangle")
+                    Label("04_STANDARDS_AND_BOQ.md — Active standard limits & recomputed BOQ", systemImage: "list.bullet.rectangle")
                         .font(.caption)
+                    if state.engineMode == .swmm {
+                        Label("05_COMPLIANCE_SUMMARY.json — Machine-readable compliance, continuity & infeasible reaches", systemImage: "curlybraces")
+                            .font(.caption)
+                        Label("06_DESIGN_LOG.md — Conduit upsize log, infeasible reaches & ground-fit table", systemImage: "doc.plaintext")
+                            .font(.caption)
+                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -127,7 +133,8 @@ struct AIExportSheet: View {
                 model: state.swmmModel,
                 results: state.swmmResults,
                 period: state.currentPeriod,
-                options: opts
+                options: opts,
+                designResult: state.lastSWMMAutoDesignResult
             )
         } else {
             return try packager.packageEPANET(
