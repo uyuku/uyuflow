@@ -68,12 +68,60 @@ public enum SWMMOutfallType: String, CaseIterable, Identifiable, Codable, Sendab
 
 public enum SWMMConduitShape: String, CaseIterable, Identifiable, Codable, Sendable {
     case circular = "CIRCULAR"
+    case forceMain = "FORCE_MAIN"
     case rectClosed = "RECT_CLOSED"
     case rectOpen = "RECT_OPEN"
     case trapezoidal = "TRAPEZOIDAL"
     case egg = "EGG"
 
     public var id: String { rawValue }
+}
+
+public enum SWMMForceMainEquation: String, CaseIterable, Identifiable, Codable, Sendable {
+    case hw = "H-W"
+    case dw = "D-W"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .hw: return "Hazen-Williams (H-W)"
+        case .dw: return "Darcy-Weisbach (D-W)"
+        }
+    }
+}
+
+public enum SWMMCurveType: String, CaseIterable, Identifiable, Codable, Sendable {
+    case pump1 = "PUMP1"
+    case pump2 = "PUMP2"
+    case pump3 = "PUMP3"
+    case pump4 = "PUMP4"
+    case storage = "STORAGE"
+    case rating = "RATING"
+    case control = "CONTROL"
+
+    public var id: String { rawValue }
+}
+
+public struct SWMMCurvePoint: Hashable, Codable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct SWMMCurve: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var type: SWMMCurveType
+    public var points: [SWMMCurvePoint]
+
+    public init(id: String, type: SWMMCurveType = .pump3, points: [SWMMCurvePoint] = []) {
+        self.id = id
+        self.type = type
+        self.points = points
+    }
 }
 
 public enum SWMMElementKind: String, CaseIterable, Hashable, Codable, Sendable {
@@ -208,6 +256,8 @@ public struct SWMMStorage: Identifiable, Hashable, Codable, Sendable {
     public var constC: Double
     public var groundRaw: Double?
     public var groundDesign: Double?
+    public var baseInflow: Double
+    public var inflowTimeSeries: String
 
     public var rimElev: Double { invertElev + maxDepth }
     public var effectiveGroundRaw: Double { groundRaw ?? rimElev }
@@ -224,7 +274,9 @@ public struct SWMMStorage: Identifiable, Hashable, Codable, Sendable {
         expB: Double = 0.0,
         constC: Double = 0.0,
         groundRaw: Double? = nil,
-        groundDesign: Double? = nil
+        groundDesign: Double? = nil,
+        baseInflow: Double = 0,
+        inflowTimeSeries: String = ""
     ) {
         self.id = id
         self.x = x
@@ -237,6 +289,8 @@ public struct SWMMStorage: Identifiable, Hashable, Codable, Sendable {
         self.constC = constC
         self.groundRaw = groundRaw
         self.groundDesign = groundDesign
+        self.baseInflow = baseInflow
+        self.inflowTimeSeries = inflowTimeSeries
     }
 }
 
@@ -402,6 +456,7 @@ public struct SWMMTimeSeries: Identifiable, Hashable, Codable, Sendable {
 public struct SWMMOptions: Hashable, Codable, Sendable {
     public var flowUnits: SWMMFlowUnits = .lps
     public var routingModel: SWMMRoutingModel = .dynwave
+    public var forceMainEquation: SWMMForceMainEquation = .hw
     public var startDate: String = "01/01/2026"
     public var startTime: String = "00:00:00"
     public var reportStartDate: String = "01/01/2026"
@@ -604,13 +659,17 @@ public struct SWMMModel: Hashable, Codable, Sendable {
     public var pumps: [SWMMPump] = []
     public var orifices: [SWMMOrifice] = []
     public var weirs: [SWMMWeir] = []
+    public var curves: [SWMMCurve] = []
     public var timeSeries: [SWMMTimeSeries] = []
+    public var liftStations: [SWMMLiftStationRecord] = []
     public var surfaceMesh: SWMMSurfaceMesh = SWMMSurfaceMesh()
     public var extraSections: [String: [String]] = [:]
 
-    // Elevation provenance (Part A9)
+    // Elevation provenance & metadata (Part A9 + T2/T4/T6/T7/T9)
     public var elevationSource: String = "Unknown"
     public var elevationResolutionMeters: Double = 0.0
+    public var elevationMetadata: ElevationProjectMetadata = ElevationProjectMetadata()
+    public var elevationProvenance: [String: ElevationProvenance] = [:]
 
     // Defaults for new elements
     public var defaultDiameter: Double = 0.4
@@ -767,14 +826,17 @@ public struct SWMMModel: Hashable, Codable, Sendable {
         switch sel.kind {
         case .junction:
             junctions.removeAll { $0.id == sel.id }
+            elevationProvenance.removeValue(forKey: sel.id)
             removeConnectedLinks(nodeID: sel.id)
             reassignOrphanedSubcatchments(deletedNodeID: sel.id)
         case .outfall:
             outfalls.removeAll { $0.id == sel.id }
+            elevationProvenance.removeValue(forKey: sel.id)
             removeConnectedLinks(nodeID: sel.id)
             reassignOrphanedSubcatchments(deletedNodeID: sel.id)
         case .storage:
             storages.removeAll { $0.id == sel.id }
+            elevationProvenance.removeValue(forKey: sel.id)
             removeConnectedLinks(nodeID: sel.id)
             reassignOrphanedSubcatchments(deletedNodeID: sel.id)
         case .conduit:

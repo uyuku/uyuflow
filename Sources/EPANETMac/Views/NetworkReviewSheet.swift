@@ -111,6 +111,16 @@ struct NetworkReviewSheet: View {
 
                     Spacer()
 
+                    if state.engineMode == .swmm {
+                        Button {
+                            state.activeSheet = .liftStation(targetID: nil, targetKind: "manual")
+                        } label: {
+                            Label("Lift Stations (\(state.swmmModel.liftStations.count))", systemImage: "arrow.up.circle.fill")
+                        }
+                        .controlSize(.small)
+                        .tint(.orange)
+                    }
+
                     Picker("Category", selection: $selectedCategory) {
                         Text("All Categories").tag(ReviewCategory?.none)
                         ForEach(ReviewCategory.allCases) { cat in
@@ -178,6 +188,15 @@ struct NetworkReviewSheet: View {
                                 .help("Add high-resistance micro-bleed bypass pipes across closed isolating valves to eliminate EPANET disconnected/negative-pressure warnings")
                             }
 
+                            if state.engineMode == .swmm && isLiftStationCandidate(issue) {
+                                Button("Lift Station...") {
+                                    openLiftStation(for: issue)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+
                             if issue.primaryNodeID != nil || issue.primaryLinkID != nil {
                                 Button("Locate") {
                                     locate(issue)
@@ -209,6 +228,20 @@ struct NetworkReviewSheet: View {
             if let sev = selectedSeverity, issue.severity != sev { return false }
             if let cat = selectedCategory, issue.category != cat { return false }
             return true
+        }
+    }
+
+    private func isLiftStationCandidate(_ issue: NetworkReviewIssue) -> Bool {
+        let lower = (issue.title + " " + issue.detail).lowercased()
+        return lower.contains("basin") || lower.contains("infeasible") || lower.contains("lift station") || lower.contains("uphill")
+    }
+
+    private func openLiftStation(for issue: NetworkReviewIssue) {
+        let lower = issue.title.lowercased()
+        if lower.contains("infeasible") || (issue.primaryLinkID != nil && !lower.contains("basin")) {
+            state.activeSheet = .liftStation(targetID: issue.primaryLinkID ?? issue.primaryNodeID, targetKind: "infeasible_reach")
+        } else {
+            state.activeSheet = .liftStation(targetID: issue.primaryNodeID ?? issue.primaryLinkID, targetKind: "basin")
         }
     }
 

@@ -1324,6 +1324,11 @@ public struct NetworkAutoDesigner: Sendable {
             criteria.standard.shortName, pipesUpsized, pipesDownsized, extraStr, minP, maxP, unitP, maxV, unitV, finalCost / 1000.0
         )
 
+        if !rolledBack {
+            model.elevationMetadata.derivedDataStatus = .recomputed
+            model.elevationMetadata.derivedDataTimestamp = ElevationTimestamp.nowISO8601()
+        }
+
         return EPANETAutoDesignResult(
             standard: criteria.standard,
             model: model,
@@ -1812,6 +1817,16 @@ public struct NetworkAutoDesigner: Sendable {
                         groundRaw: mhGD,
                         groundDesign: mhGD
                     ))
+                    model.elevationProvenance[mhID] = ElevationProvenance(
+                        value: mhGD,
+                        rawFetchedValue: nil,
+                        origin: .derived,
+                        sourceName: "Linear interpolation along chainage",
+                        sourceResolutionMeters: 0,
+                        verticalReference: model.elevationMetadata.verticalReference,
+                        units: isSI ? "m" : "ft",
+                        timestamp: ElevationTimestamp.nowISO8601()
+                    )
                     manholesInserted += 1
                     nextNode = mhID
                 } else {
@@ -2289,6 +2304,11 @@ public struct NetworkAutoDesigner: Sendable {
             format: "%@ Sewer Auto-Design: %d upsized, %d downsized, %d inverts graded%@ • max d/D: %.2f, Vmax: %.2f %@ • Est. $%.0fk",
             criteria.standard.shortName, conduitsUpsized, conduitsDownsized, invertsGraded, extraStr, maxCap, maxV, isSI ? "m/s" : "ft/s", finalCost / 1000.0
         )
+
+        if !rolledBack {
+            model.elevationMetadata.derivedDataStatus = .recomputed
+            model.elevationMetadata.derivedDataTimestamp = ElevationTimestamp.nowISO8601()
+        }
 
         return SWMMAutoDesignResult(
             standard: criteria.standard,

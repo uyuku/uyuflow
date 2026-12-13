@@ -372,6 +372,12 @@ public struct INPWriter {
             out.append("")
         }
 
+        // Lossless elevation provenance & metadata comments (chunked <= 160 chars/line, ignored by EPANET C solver)
+        if model.elevationMetadata != ElevationProjectMetadata() {
+            out.append(contentsOf: ElevationCommentCodec.encodeMetadataLines(model.elevationMetadata))
+        }
+        out.append(contentsOf: ElevationCommentCodec.encodeProvenanceLines(model.elevationProvenance))
+
         out.append("[END]")
         return out.joined(separator: "\n") + "\n"
     }

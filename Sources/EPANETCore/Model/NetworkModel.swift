@@ -731,6 +731,10 @@ public struct NetworkModel: Hashable, Codable, Sendable {
     public var backdrop: BackdropOptions = BackdropOptions()
     public var defaults: ProjectDefaults = ProjectDefaults()
 
+    // Elevation provenance and project-level source metadata (T2, T4, T6, T7, T9)
+    public var elevationMetadata: ElevationProjectMetadata = ElevationProjectMetadata()
+    public var elevationProvenance: [String: ElevationProvenance] = [:]
+
     // Preserved raw sections not explicitly modeled (e.g., [LEAKAGE]) for lossless round-trip
     public var extraSections: [String: [String]] = [:]
 
@@ -858,12 +862,15 @@ public struct NetworkModel: Hashable, Codable, Sendable {
         switch selection.kind {
         case .junction:
             junctions.removeAll { $0.id == selection.id }
+            elevationProvenance.removeValue(forKey: selection.id)
             removeConnectedLinks(nodeID: selection.id)
         case .reservoir:
             reservoirs.removeAll { $0.id == selection.id }
+            elevationProvenance.removeValue(forKey: selection.id)
             removeConnectedLinks(nodeID: selection.id)
         case .tank:
             tanks.removeAll { $0.id == selection.id }
+            elevationProvenance.removeValue(forKey: selection.id)
             removeConnectedLinks(nodeID: selection.id)
         case .pipe:
             pipes.removeAll { $0.id == selection.id }
@@ -974,6 +981,9 @@ public struct NetworkModel: Hashable, Codable, Sendable {
             if valves[i].endNode == oldID { valves[i].endNode = trimmed }
         }
         renameControlReferences(from: oldID, to: trimmed)
+        if let prov = elevationProvenance.removeValue(forKey: oldID) {
+            elevationProvenance[trimmed] = prov
+        }
         if quality.traceNode == oldID { quality.traceNode = trimmed }
         for i in labels.indices where labels[i].anchorNode == oldID { labels[i].anchorNode = trimmed }
         return true

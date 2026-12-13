@@ -401,6 +401,42 @@ public struct NetworkReviewer: Sendable {
                 linkIDs: compliance.lowVelocityPipeIDs
             ))
         }
+        // T9: Elevation subsystem findings
+        if compliance.belowElevationResolutionWarning {
+            let medStr = compliance.medianNodeSpacingMeters.map { String(format: "%.1f m", $0) } ?? "n/a"
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Elevation below source resolution (\(String(format: "%.0f", compliance.elevationResolutionMeters)) m)",
+                detail: "Median node spacing (\(medStr)) is below elevation source '\(compliance.elevationSource)' resolution (\(String(format: "%.0f", compliance.elevationResolutionMeters)) m). Slopes, grades, and pressures derived from these elevations are below data resolution."
+            ))
+        }
+        if !compliance.manualOverwrittenNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .attribute,
+                title: "Manual elevation values overwritten (\(compliance.manualOverwrittenNodeIDs.count))",
+                detail: "Manual elevations were unexpectedly overwritten on: \(compliance.manualOverwrittenNodeIDs.prefix(10).joined(separator: ", ")).",
+                nodeIDs: compliance.manualOverwrittenNodeIDs
+            ))
+        }
+        if compliance.derivedDataStatus == .stale {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Stale derived data",
+                detail: "Ground elevations changed after the last design/analysis pass (stale since \(compliance.derivedDataTimestamp)). Re-run hydraulic analysis or Auto-Design before exporting BOQ/design logs."
+            ))
+        }
+        if !compliance.failedFetchNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Nodes with null or failed elevation fetch (\(compliance.failedFetchNodeIDs.count))",
+                detail: "Elevation fetch failed or returned invalid/sentinel data (existing values kept unchanged) for: \(compliance.failedFetchNodeIDs.prefix(10).joined(separator: ", ")).",
+                nodeIDs: compliance.failedFetchNodeIDs
+            ))
+        }
 
         return NetworkReviewReport(
             issues: sortIssues(issues),
@@ -571,6 +607,10 @@ public struct NetworkReviewer: Sendable {
             }
         }
 
+        let spatial = ElevationSpatialAnalysis.analyze(epanet: model)
+        let elevMeta = model.elevationMetadata
+        let failedFetchIDs = elevMeta.failedFetches.map(\.nodeID)
+
         return EPANETComplianceReport(
             standard: standard.rawValue,
             flowUnits: model.hydraulics.flowUnits.rawValue,
@@ -606,7 +646,20 @@ public struct NetworkReviewer: Sendable {
             upsizeLog: designResult?.upsizeLog ?? [],
             downsizeLog: designResult?.downsizeLog ?? [],
             appurtenancesAdded: designResult?.appurtenancesAdded ?? [],
-            residualViolations: designResult?.residualViolations ?? []
+            residualViolations: designResult?.residualViolations ?? [],
+            elevationSource: elevMeta.sourceName,
+            elevationResolutionMeters: elevMeta.sourceResolutionMeters,
+            elevationVerticalReference: elevMeta.verticalReference ?? "Unknown",
+            elevationIsSurfaceModel: elevMeta.isSurfaceModel,
+            medianNodeSpacingMeters: spatial.medianSpacingMeters.map { ($0 * 10.0).rounded() / 10.0 },
+            belowElevationResolutionWarning: spatial.isBelowSourceResolution,
+            isWholeMeterElevationResolution: spatial.isWholeMeterFetched,
+            elevationOriginCounts: spatial.originCounts,
+            failedFetchNodeIDs: failedFetchIDs,
+            fetchFailures: elevMeta.failedFetches,
+            manualOverwrittenNodeIDs: elevMeta.manualOverwrittenNodeIDs,
+            derivedDataStatus: elevMeta.derivedDataStatus,
+            derivedDataTimestamp: elevMeta.derivedDataTimestamp ?? ""
         )
     }
 
@@ -953,7 +1006,7 @@ public struct NetworkReviewer: Sendable {
             if c.roughness <= 0 {
                 issues.append(NetworkReviewIssue(severity: .error, category: .attribute, title: "Non-positive Manning n on conduit \(c.id)", detail: "Manning roughness is \(c.roughness); must be > 0.", linkIDs: [c.id]))
             }
-            if let z1 = nodeInvert[c.fromNode], let z2 = nodeInvert[c.toNode] {
+            if c.shape != .forceMain, let z1 = nodeInvert[c.fromNode], let z2 = nodeInvert[c.toNode] {
                 let inElev = z1 + c.inOffset
                 let outElev = z2 + c.outOffset
                 if outElev > inElev + 1e-6 {
@@ -1144,12 +1197,45 @@ public struct NetworkReviewer: Sendable {
             ))
         }
         if compliance.belowElevationResolutionWarning {
+            let medStr = compliance.medianNodeSpacingMeters.map { String(format: "%.1f m", $0) } ?? "n/a"
             issues.append(NetworkReviewIssue(
-                severity: .info,
+                severity: .warning,
                 category: .attribute,
-                title: "Conduit lengths below DEM resolution (\(String(format: "%.0f", compliance.elevationResolutionMeters)) m)",
-                detail: "Elevation source '\(compliance.elevationSource)' has ~\(String(format: "%.0f", compliance.elevationResolutionMeters)) m grid spacing; shorter conduits may exhibit sub-grid elevation noise."
+                title: "Elevation below source resolution (\(String(format: "%.0f", compliance.elevationResolutionMeters)) m)",
+                detail: "Median node spacing (\(medStr)) is below elevation source '\(compliance.elevationSource)' resolution (\(String(format: "%.0f", compliance.elevationResolutionMeters)) m). Slopes, grades, and pressures derived from these elevations are below data resolution."
             ))
+        }
+        if !compliance.manualOverwrittenNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .error,
+                category: .attribute,
+                title: "Manual elevation values overwritten (\(compliance.manualOverwrittenNodeIDs.count))",
+                detail: "Manual elevations were unexpectedly overwritten on: \(compliance.manualOverwrittenNodeIDs.prefix(10).joined(separator: ", ")).",
+                nodeIDs: compliance.manualOverwrittenNodeIDs
+            ))
+        }
+        if compliance.derivedDataStatus == .stale {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Stale derived data",
+                detail: "Ground elevations changed after the last SWMM grading/design pass (stale since \(compliance.derivedDataTimestamp)). Re-run Auto-Design before exporting BOQ, inverts, or compliance summary as current."
+            ))
+        }
+        if !compliance.failedFetchNodeIDs.isEmpty {
+            issues.append(NetworkReviewIssue(
+                severity: .warning,
+                category: .attribute,
+                title: "Nodes with null or failed elevation fetch (\(compliance.failedFetchNodeIDs.count))",
+                detail: "Elevation fetch failed or returned invalid/sentinel data (existing values kept unchanged) for: \(compliance.failedFetchNodeIDs.prefix(10).joined(separator: ", ")).",
+                nodeIDs: compliance.failedFetchNodeIDs
+            ))
+        }
+
+        // T5: Lift station review findings (cycle time, starts/hr, velocity, operating point, missing inputs)
+        for station in model.liftStations {
+            let audit = SWMMLiftStationEngine.reviewStation(record: station, in: model, standard: standard)
+            issues.append(contentsOf: audit.issues)
         }
 
         return NetworkReviewReport(
@@ -1316,6 +1402,7 @@ public struct NetworkReviewer: Sendable {
         for c in model.conduits {
             neighbors[c.fromNode, default: []].insert(c.toNode)
             neighbors[c.toNode, default: []].insert(c.fromNode)
+            if c.shape == .forceMain { continue }
             if let g1 = rawG[c.fromNode], let g2 = rawG[c.toNode], g2 > g1 + 0.5 {
                 let lm = c.length * lenToM
                 climbingIDs.append(c.id)
@@ -1484,6 +1571,9 @@ public struct NetworkReviewer: Sendable {
         for c in model.conduits {
             let lenM = c.length * lenToM
             totalLengthM += lenM
+            if c.shape == .forceMain {
+                continue // Pressurized force mains are audited under Lift Stations (T5)
+            }
             if resM > 0 && lenM > 0 && lenM < resM {
                 hasBelowResConduit = true
             }
@@ -1657,6 +1747,12 @@ public struct NetworkReviewer: Sendable {
         let fitDevs = designResult?.groundFitDeviations ?? []
         let reviewNodes = fitDevs.filter(\.reviewRequired).map(\.nodeID)
         let aboveRawNodes = fitDevs.filter(\.pipeAboveRawTerrain).map(\.nodeID)
+        let spatial = ElevationSpatialAnalysis.analyze(swmm: model)
+        let elevMeta = model.elevationMetadata
+        let effectiveWholeMeter = model.elevationProvenance.isEmpty ? isWholeMeterResolution : spatial.isWholeMeterFetched
+        let effectiveBelowRes = spatial.isBelowSourceResolution
+        let effectiveSource = elevMeta.sourceName != "Unknown" ? elevMeta.sourceName : model.elevationSource
+        let effectiveRes = elevMeta.sourceResolutionMeters > 0 ? elevMeta.sourceResolutionMeters : model.elevationResolutionMeters
 
         return SWMMComplianceReport(
             standard: standard.rawValue,
@@ -1664,7 +1760,7 @@ public struct NetworkReviewer: Sendable {
             manholeCount: model.junctions.count,
             totalLengthMeters: (totalLengthM * 10).rounded() / 10.0,
             maxManholeDepthMeters: (maxManholeDepthM * 100).rounded() / 100.0,
-            isWholeMeterElevationResolution: isWholeMeterResolution,
+            isWholeMeterElevationResolution: effectiveWholeMeter,
             uphillConduitIDs: uphillConduits,
             uphillByDesignGroundConduitIDs: uphillByDesignGround,
             subSegmentGroundNoiseConduitIDs: subSegmentGroundNoise,
@@ -1694,9 +1790,18 @@ public struct NetworkReviewer: Sendable {
             floodVolumeShareOfInflow: floodSharePct,
             outfallShareOfInflow: outfallSharePct,
             continuityErrorWorstNodes: worstNodes,
-            elevationSource: model.elevationSource,
-            elevationResolutionMeters: model.elevationResolutionMeters,
-            belowElevationResolutionWarning: hasBelowResConduit,
+            elevationSource: effectiveSource,
+            elevationResolutionMeters: effectiveRes,
+            elevationVerticalReference: elevMeta.verticalReference ?? "Unknown",
+            elevationIsSurfaceModel: elevMeta.isSurfaceModel,
+            medianNodeSpacingMeters: spatial.medianSpacingMeters.map { ($0 * 10.0).rounded() / 10.0 },
+            belowElevationResolutionWarning: effectiveBelowRes,
+            elevationOriginCounts: spatial.originCounts,
+            failedFetchNodeIDs: elevMeta.failedFetches.map(\.nodeID),
+            fetchFailures: elevMeta.failedFetches,
+            manualOverwrittenNodeIDs: elevMeta.manualOverwrittenNodeIDs,
+            derivedDataStatus: elevMeta.derivedDataStatus,
+            derivedDataTimestamp: elevMeta.derivedDataTimestamp ?? "",
             infeasibleReaches: designResult?.infeasibleReaches ?? [],
             upsizeLog: designResult?.upsizeLog ?? [],
             downsizeLog: designResult?.downsizeLog ?? [],
@@ -1705,7 +1810,8 @@ public struct NetworkReviewer: Sendable {
             groundFitReviewRequiredCount: reviewNodes.count,
             groundFitReviewRequiredNodeIDs: reviewNodes,
             pipeAboveRawTerrainCount: aboveRawNodes.count,
-            pipeAboveRawTerrainNodeIDs: aboveRawNodes
+            pipeAboveRawTerrainNodeIDs: aboveRawNodes,
+            liftStations: model.liftStations.map { SWMMLiftStationEngine.reviewStation(record: $0, in: model, standard: standard).compliance }
         )
     }
 }
@@ -1760,7 +1866,16 @@ public struct SWMMComplianceReport: Codable, Sendable {
     public let continuityErrorWorstNodes: [SWMMNodeContinuityError]
     public let elevationSource: String
     public let elevationResolutionMeters: Double
+    public let elevationVerticalReference: String
+    public let elevationIsSurfaceModel: Bool?
+    public let medianNodeSpacingMeters: Double?
     public let belowElevationResolutionWarning: Bool
+    public let elevationOriginCounts: [String: Int]
+    public let failedFetchNodeIDs: [String]
+    public let fetchFailures: [ElevationFetchFailure]
+    public let manualOverwrittenNodeIDs: [String]
+    public let derivedDataStatus: DerivedDataStatus
+    public let derivedDataTimestamp: String
     public let infeasibleReaches: [SWMMInfeasibleReach]
     public let upsizeLog: [SWMMUpsizeLogEntry]
     public let downsizeLog: [SWMMUpsizeLogEntry]
@@ -1770,6 +1885,7 @@ public struct SWMMComplianceReport: Codable, Sendable {
     public let groundFitReviewRequiredNodeIDs: [String]
     public let pipeAboveRawTerrainCount: Int
     public let pipeAboveRawTerrainNodeIDs: [String]
+    public let liftStations: [SWMMLiftStationComplianceEntry]
 
     public var totalViolationCount: Int {
         uphillConduitIDs.count + lowVelocityConduitIDs.count + highVelocityConduitIDs.count
@@ -1815,6 +1931,19 @@ public struct EPANETComplianceReport: Codable, Sendable {
     public let downsizeLog: [EPANETPipeSizingLogEntry]
     public let appurtenancesAdded: [EPANETAppurtenanceLogEntry]
     public let residualViolations: [EPANETPressureViolation]
+    public let elevationSource: String
+    public let elevationResolutionMeters: Double
+    public let elevationVerticalReference: String
+    public let elevationIsSurfaceModel: Bool?
+    public let medianNodeSpacingMeters: Double?
+    public let belowElevationResolutionWarning: Bool
+    public let isWholeMeterElevationResolution: Bool
+    public let elevationOriginCounts: [String: Int]
+    public let failedFetchNodeIDs: [String]
+    public let fetchFailures: [ElevationFetchFailure]
+    public let manualOverwrittenNodeIDs: [String]
+    public let derivedDataStatus: DerivedDataStatus
+    public let derivedDataTimestamp: String
 
     public var totalViolationCount: Int {
         negativePressureNodeIDs.count + lowPressureNodeIDs.count + highPressureNodeIDs.count

@@ -208,6 +208,39 @@ struct SWMMCanvasView: View {
                     .padding(12)
                     .allowsHitTesting(false)
                 }
+
+                // Lift station decision chip shown on BOTH Schematic and Apple Maps for selected/detected basins & infeasible reaches
+                if let liftTarget = activeLiftStationOverlayTarget() {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(liftTarget.title)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("Options: raise cap • reroute • deep trench • lift station")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button("Lift Station...") {
+                                    state.activeSheet = .liftStation(targetID: liftTarget.id, targetKind: liftTarget.kind)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, state.showTimeLegend && state.swmmResults?.succeeded == true ? 62 : 12)
+                    .padding(.trailing, 12)
+                }
             }
             .clipped()
             .onAppear {
@@ -1487,13 +1520,36 @@ struct SWMMCanvasView: View {
             state.mutateSWMM { $0.junctions.append(SWMMJunction(id: id, x: worldPt.x, y: worldPt.y)) }
             state.swmmSelection = SWMMSelection(kind: .junction, id: id)
             if let geo, state.autoFetchElevationOnMap {
-                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
+                // T1/T8: Auto-Alt writes SWMM manhole ground (never invert/rim/depth) with origin .fetched.
+                let isSI = state.swmmModel.options.flowUnits.isSI
+                let factor = isSI ? 1.0 : 3.280839895
+                let units = isSI ? "m" : "ft"
                 Task {
-                    if let m = try? await ElevationService().fetchElevationMeters(for: geo) {
+                    let result = await ElevationService().fetchValidatedElevations(
+                        nodes: [(id: id, coord: geo)],
+                        sourceID: ElevationService().resolvedSourceID(for: MapAPISettingsStore.current)
+                    )
+                    if let m = result.validMetersByNode[id] {
+                        let ground = (m * factor * 100).rounded() / 100.0
                         await MainActor.run {
                             if let idx = state.swmmModel.junctions.firstIndex(where: { $0.id == id }) {
-                                state.swmmModel.junctions[idx].invertElev = (m * factor * 100).rounded() / 100.0
+                                state.swmmModel.junctions[idx].groundRaw = ground
+                                state.swmmModel.elevationProvenance[id] = ElevationProvenance(
+                                    value: ground,
+                                    rawFetchedValue: ground,
+                                    origin: .fetched,
+                                    sourceName: result.source.name,
+                                    sourceResolutionMeters: result.source.resolutionMeters,
+                                    verticalReference: result.source.verticalReference,
+                                    units: units,
+                                    timestamp: ElevationTimestamp.nowISO8601()
+                                )
+                                state.lastRunMessage = String(format: "Auto-Alt set %@ ground to %.2f %@ (origin: fetched; invert unchanged)", id, ground, units)
                             }
+                        }
+                    } else if let failure = result.failures.first {
+                        await MainActor.run {
+                            state.lastRunMessage = "Auto-Alt failed for \(id): \(failure.reason) — enter ground manually"
                         }
                     }
                 }
@@ -1502,33 +1558,17 @@ struct SWMMCanvasView: View {
             let id = state.swmmModel.nextID(for: .outfall)
             state.mutateSWMM { $0.outfalls.append(SWMMOutfall(id: id, x: worldPt.x, y: worldPt.y)) }
             state.swmmSelection = SWMMSelection(kind: .outfall, id: id)
-            if let geo, state.autoFetchElevationOnMap {
-                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
-                Task {
-                    if let m = try? await ElevationService().fetchElevationMeters(for: geo) {
-                        await MainActor.run {
-                            if let idx = state.swmmModel.outfalls.firstIndex(where: { $0.id == id }) {
-                                state.swmmModel.outfalls[idx].invertElev = (m * factor * 100).rounded() / 100.0
-                            }
-                        }
-                    }
-                }
+            if state.autoFetchElevationOnMap {
+                // T1/T8: Outfall invert is never written by Auto-Alt; leave for manual entry with visible prompt.
+                state.lastRunMessage = "Manual entry required: Auto-Alt does not set outfall invert for \(id). Enter outfall invert in the Inspector."
             }
         case .addTank:
             let id = state.swmmModel.nextID(for: .storage)
             state.mutateSWMM { $0.storages.append(SWMMStorage(id: id, x: worldPt.x, y: worldPt.y)) }
             state.swmmSelection = SWMMSelection(kind: .storage, id: id)
-            if let geo, state.autoFetchElevationOnMap {
-                let factor = state.swmmModel.options.flowUnits.isSI ? 1.0 : 3.280839895
-                Task {
-                    if let m = try? await ElevationService().fetchElevationMeters(for: geo) {
-                        await MainActor.run {
-                            if let idx = state.swmmModel.storages.firstIndex(where: { $0.id == id }) {
-                                state.swmmModel.storages[idx].invertElev = (m * factor * 100).rounded() / 100.0
-                            }
-                        }
-                    }
-                }
+            if state.autoFetchElevationOnMap {
+                // T1/T8: Storage invert/depth is never written by Auto-Alt; leave for manual entry with visible prompt.
+                state.lastRunMessage = "Manual entry required: Auto-Alt does not set storage invert for \(id). Enter storage elevation in the Inspector."
             }
         case .addPipe, .addPump, .addValve:
             if let hit = hitTestNode(at: loc, size: size, geoProjector: geoProjector) {
@@ -1752,6 +1792,26 @@ struct SWMMCanvasView: View {
         return nil
     }
 
+    private func activeLiftStationOverlayTarget() -> (id: String, kind: String, title: String)? {
+        let basins = state.rawTerrainBasinSWMMNodeIDs
+        let infeasible = state.infeasibleSWMMConduitIDs
+        if let sel = state.swmmSelection {
+            if sel.kind.isNode && basins.contains(sel.id) {
+                return (sel.id, "basin", "Basin \(sel.id)")
+            }
+            if sel.kind == .conduit && infeasible.contains(sel.id) {
+                return (sel.id, "infeasible_reach", "Infeasible Reach \(sel.id)")
+            }
+        }
+        if let firstInf = infeasible.sorted().first {
+            return (firstInf, "infeasible_reach", "\(infeasible.count) Infeasible Reach(es)")
+        }
+        if let firstBasin = basins.sorted().first {
+            return (firstBasin, "basin", "\(basins.count) Raw-Terrain Basin(s)")
+        }
+        return nil
+    }
+
     private func registerSnapshotCapture(size: CGSize) {
         state.captureCanvasPNG = {
             let isOSM = state.mapUnderlayMode == .openStreetMap
@@ -1952,6 +2012,11 @@ struct SWMMBrowserAndInspectorView: View {
 
                         Button("Options") { state.activeSheet = .analysisOptions(initialTab: 0) }
                             .controlSize(.mini)
+                        Button("Lift Station...") {
+                            state.activeSheet = .liftStation(targetID: state.swmmSelection?.id, targetKind: "manual")
+                        }
+                        .controlSize(.mini)
+                        .tint(.orange)
                         Spacer()
                     }
                     .padding(.horizontal, 8)
@@ -2015,6 +2080,53 @@ struct SWMMBrowserAndInspectorView: View {
                             }
                         }
                         Divider()
+                        // Inline Lift Station Decision Card for basins, infeasible reaches, or existing lift-station elements
+                        if (sel.kind.isNode && state.rawTerrainBasinSWMMNodeIDs.contains(sel.id))
+                            || (sel.kind == .conduit && state.infeasibleSWMMConduitIDs.contains(sel.id)) {
+                            let isReach = (sel.kind == .conduit)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Label(isReach ? "Infeasible Gravity Reach" : "Raw-Terrain Basin Detected", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.orange)
+                                Text("Alternatives: raise depth cap, reroute, accept deep trench, or add an engineer-confirmed lift station.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Button("Open Lift Station Decision Card...") {
+                                    state.activeSheet = .liftStation(targetID: sel.id, targetKind: isReach ? "infeasible_reach" : "basin")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.orange.opacity(0.4), lineWidth: 1))
+                        }
+                        if let rec = state.swmmModel.liftStations.first(where: {
+                            $0.storageNodeID == sel.id || $0.manifoldNodeID == sel.id || $0.pumpLinkID == sel.id || $0.forceMainConduitID == sel.id
+                        }) {
+                            let rev = SWMMLiftStationEngine.reviewStation(record: rec, in: state.swmmModel, standard: state.designStandard)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("Lift Station \(rec.spec.stationID)", systemImage: "arrow.up.circle.fill")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.teal)
+                                if let h = rev.compliance.hydraulicResult, let opQ = h.operatingFlowLPS, let opH = h.operatingHeadMeters {
+                                    Text(String(format: "Operating pt: %.2f L/s @ %.2f m • v = %.2f m/s", opQ, opH, h.forceMainVelocityMS ?? 0))
+                                        .font(.caption2.monospaced())
+                                }
+                                Text(rev.issues.isEmpty ? "All lift-station checks passed." : "\(rev.issues.count) review finding(s)")
+                                    .font(.caption2)
+                                    .foregroundStyle(rev.issues.isEmpty ? .green : .orange)
+                                Button("Inspect Lift Station...") {
+                                    state.activeSheet = .liftStation(targetID: rec.storageNodeID, targetKind: "basin")
+                                }
+                                .controlSize(.mini)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+                        }
                         if sel.kind == .junction, state.swmmModel.junctions.contains(where: { $0.id == sel.id }) {
                             swmmNum("X-Coord", value: swmmJunctionBinding(sel.id, \.x, default: 0))
                             swmmNum("Y-Coord", value: swmmJunctionBinding(sel.id, \.y, default: 0))

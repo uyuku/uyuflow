@@ -33,6 +33,11 @@ public struct SWMMINPCodec {
         var wIdx: [String: Int] = [:]
         var tsIdx: [String: Int] = [:]
         var scIdx: [String: Int] = [:]
+        var crvIdx: [String: Int] = [:]
+        var elevMetaB64 = ""
+        var elevProvB64 = ""
+        var swmmGroundB64 = ""
+        var liftStationsB64 = ""
 
         let cleanedText = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         let lines = cleanedText.replacingOccurrences(of: "\r\n", with: "\n")
@@ -49,7 +54,19 @@ public struct SWMMINPCodec {
                 }
                 continue
             }
-            if trimmed.isEmpty || trimmed.hasPrefix(";") { continue }
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix(";") {
+                if let chunk = ElevationCommentCodec.extractPayload(prefix: ElevationCommentCodec.metaPrefix, from: trimmed) {
+                    elevMetaB64 += chunk
+                } else if let chunk = ElevationCommentCodec.extractPayload(prefix: ElevationCommentCodec.provPrefix, from: trimmed) {
+                    elevProvB64 += chunk
+                } else if let chunk = ElevationCommentCodec.extractPayload(prefix: ElevationCommentCodec.swmmGroundPrefix, from: trimmed) {
+                    swmmGroundB64 += chunk
+                } else if let chunk = SWMMLiftStationCommentCodec.extractPayload(from: trimmed) {
+                    liftStationsB64 += chunk
+                }
+                continue
+            }
             if section == "TITLE" {
                 model.title.append(trimmed)
                 continue
@@ -66,6 +83,7 @@ public struct SWMMINPCodec {
                 switch key {
                 case "FLOW_UNITS": model.options.flowUnits = SWMMFlowUnits(rawValue: val.uppercased()) ?? .lps
                 case "FLOW_ROUTING": model.options.routingModel = SWMMRoutingModel(rawValue: val.uppercased()) ?? .dynwave
+                case "FORCE_MAIN_EQUATION": model.options.forceMainEquation = SWMMForceMainEquation(rawValue: val.uppercased()) ?? .hw
                 case "START_DATE": model.options.startDate = val
                 case "START_TIME": model.options.startTime = val
                 case "REPORT_START_DATE": model.options.reportStartDate = val
@@ -238,6 +256,27 @@ public struct SWMMINPCodec {
                     model.weirs[i].geom2 = g2
                 }
 
+            case "CURVES":
+                guard tokens.count >= 3 else { continue }
+                let id = tokens[0]
+                if tokens.count >= 4, let cType = SWMMCurveType(rawValue: tokens[1].uppercased()),
+                   let x = Double(tokens[2]), let y = Double(tokens[3]) {
+                    if let i = crvIdx[id] {
+                        model.curves[i].type = cType
+                        model.curves[i].points.append(SWMMCurvePoint(x: x, y: y))
+                    } else {
+                        crvIdx[id] = model.curves.count
+                        model.curves.append(SWMMCurve(id: id, type: cType, points: [SWMMCurvePoint(x: x, y: y)]))
+                    }
+                } else if let x = Double(tokens[1]), let y = Double(tokens[2]) {
+                    if let i = crvIdx[id] {
+                        model.curves[i].points.append(SWMMCurvePoint(x: x, y: y))
+                    } else {
+                        crvIdx[id] = model.curves.count
+                        model.curves.append(SWMMCurve(id: id, type: .pump3, points: [SWMMCurvePoint(x: x, y: y)]))
+                    }
+                }
+
             case "INFLOWS":
                 guard tokens.count >= 3 else { continue }
                 let id = tokens[0]
@@ -250,6 +289,15 @@ public struct SWMMINPCodec {
                     } else if let base = Double(tokens[2]) {
                         model.junctions[i].baseInflow = base
                         model.junctions[i].inflowTimeSeries = ""
+                    }
+                } else if param == "FLOW", let i = sIdx[id] {
+                    let ts = tokens[2]
+                    if ts != "\"\"" { model.storages[i].inflowTimeSeries = ts }
+                    if tokens.count >= 7, let base = Double(tokens[6]) {
+                        model.storages[i].baseInflow = base
+                    } else if let base = Double(tokens[2]) {
+                        model.storages[i].baseInflow = base
+                        model.storages[i].inflowTimeSeries = ""
                     }
                 } else {
                     model.extraSections["INFLOWS", default: []].append(rawLine)
@@ -323,6 +371,43 @@ public struct SWMMINPCodec {
                 }
             }
         }
+        if let meta = ElevationCommentCodec.decodeMetadata(fromBase64: elevMetaB64) {
+            model.elevationMetadata = meta
+            if meta.sourceName != "Unknown" { model.elevationSource = meta.sourceName }
+            if meta.sourceResolutionMeters > 0 { model.elevationResolutionMeters = meta.sourceResolutionMeters }
+        }
+        if let prov = ElevationCommentCodec.decodeProvenance(fromBase64: elevProvB64) {
+            model.elevationProvenance = prov
+        }
+        if let grounds = ElevationCommentCodec.decodeSWMMGround(fromBase64: swmmGroundB64) {
+            for (id, rec) in grounds {
+                if let i = jIdx[id] {
+                    model.junctions[i].groundRaw = rec.groundRaw
+                    model.junctions[i].groundDesign = rec.groundDesign
+                } else if let i = oIdx[id] {
+                    model.outfalls[i].groundRaw = rec.groundRaw
+                    model.outfalls[i].groundDesign = rec.groundDesign
+                } else if let i = sIdx[id] {
+                    model.storages[i].groundRaw = rec.groundRaw
+                    model.storages[i].groundDesign = rec.groundDesign
+                }
+            }
+        }
+        if !liftStationsB64.isEmpty {
+            model.liftStations = SWMMLiftStationCommentCodec.decode(fromBase64: liftStationsB64)
+        }
+        // Legacy SWMM files loaded without provenance tags receive origin `.unknown` on every untagged node.
+        let units = model.options.flowUnits.isSI ? "m" : "ft"
+        let parseTS = ElevationTimestamp.nowISO8601()
+        for j in model.junctions where model.elevationProvenance[j.id] == nil {
+            model.elevationProvenance[j.id] = ElevationProvenance(value: j.effectiveGroundRaw, origin: .unknown, units: units, timestamp: parseTS)
+        }
+        for o in model.outfalls where model.elevationProvenance[o.id] == nil {
+            model.elevationProvenance[o.id] = ElevationProvenance(value: o.effectiveGroundRaw, origin: .unknown, units: units, timestamp: parseTS)
+        }
+        for s in model.storages where model.elevationProvenance[s.id] == nil {
+            model.elevationProvenance[s.id] = ElevationProvenance(value: s.effectiveGroundRaw, origin: .unknown, units: units, timestamp: parseTS)
+        }
         return model
     }
 
@@ -341,6 +426,7 @@ public struct SWMMINPCodec {
         out.append("FLOW_UNITS\t\(model.options.flowUnits.rawValue)")
         out.append("INFILTRATION\tHORTON")
         out.append("FLOW_ROUTING\t\(model.options.routingModel.rawValue)")
+        out.append("FORCE_MAIN_EQUATION\t\(model.options.forceMainEquation.rawValue)")
         out.append("LINK_OFFSETS\tDEPTH")
         out.append("MIN_SLOPE\t\(fmt(model.options.minSlope))")
         out.append("ALLOW_PONDING\tYES")
@@ -475,16 +561,36 @@ public struct SWMMINPCodec {
             out.append("")
         }
 
-        let inflowNodes = model.junctions.filter { $0.baseInflow != 0 || !$0.inflowTimeSeries.isEmpty }
+        let inflowJunctions = model.junctions.filter { $0.baseInflow != 0 || !$0.inflowTimeSeries.isEmpty }
+        let inflowStorages = model.storages.filter { $0.baseInflow != 0 || !$0.inflowTimeSeries.isEmpty }
         let extraInflowLines = model.extraSections["INFLOWS"] ?? []
-        if !inflowNodes.isEmpty || !extraInflowLines.isEmpty {
+        if !inflowJunctions.isEmpty || !inflowStorages.isEmpty || !extraInflowLines.isEmpty {
             out.append("[INFLOWS]")
             out.append(";;Node\tConstituent\tTimeSeries\tType\tMfactor\tSfactor\tBaseline")
-            for j in inflowNodes {
+            for j in inflowJunctions {
                 let ts = j.inflowTimeSeries.isEmpty ? "\"\"" : j.inflowTimeSeries
                 out.append("\(j.id)\tFLOW\t\(ts)\tFLOW\t1.0\t1.0\t\(fmt(j.baseInflow))")
             }
+            for s in inflowStorages {
+                let ts = s.inflowTimeSeries.isEmpty ? "\"\"" : s.inflowTimeSeries
+                out.append("\(s.id)\tFLOW\t\(ts)\tFLOW\t1.0\t1.0\t\(fmt(s.baseInflow))")
+            }
             out.append(contentsOf: extraInflowLines)
+            out.append("")
+        }
+
+        if !model.curves.isEmpty {
+            out.append("[CURVES]")
+            out.append(";;Name\tType\tX-Value\tY-Value")
+            for crv in model.curves {
+                for (idx, pt) in crv.points.enumerated() {
+                    if idx == 0 {
+                        out.append("\(crv.id)\t\(crv.type.rawValue)\t\(fmt(pt.x))\t\(fmt(pt.y))")
+                    } else {
+                        out.append("\(crv.id)\t\t\(fmt(pt.x))\t\(fmt(pt.y))")
+                    }
+                }
+            }
             out.append("")
         }
 
@@ -572,6 +678,14 @@ public struct SWMMINPCodec {
             out.append(contentsOf: secLines)
             out.append("")
         }
+
+        // Lossless elevation metadata, per-node provenance, SWMM raw/design ground, and lift-station metadata comments (chunked <= 160 chars/line)
+        if model.elevationMetadata != ElevationProjectMetadata() {
+            out.append(contentsOf: ElevationCommentCodec.encodeMetadataLines(model.elevationMetadata))
+        }
+        out.append(contentsOf: ElevationCommentCodec.encodeProvenanceLines(model.elevationProvenance))
+        out.append(contentsOf: ElevationCommentCodec.encodeSWMMGroundLines(model))
+        out.append(contentsOf: SWMMLiftStationCommentCodec.encodeLines(model.liftStations))
 
         return out.joined(separator: "\n") + "\n"
     }

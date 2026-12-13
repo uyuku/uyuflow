@@ -1036,6 +1036,8 @@ struct EPANETSelfTest {
         }
 
         Section18Tests.run { cond, msg in check(cond, msg) }
+        await Section19ElevationTests.run { cond, msg in check(cond, msg) }
+        Section20LiftStationTests.run { cond, msg in check(cond, msg) }
 
         print("\n=== Summary: \(passed) passed, \(failures) failed ===")
         if failures > 0 { exit(1) }

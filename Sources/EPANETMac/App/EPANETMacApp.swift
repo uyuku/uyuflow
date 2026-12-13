@@ -377,6 +377,8 @@ struct MainWorkspaceView: View {
             KMLExportSheet(state: state)
         case .dxfExport:
             DXFExportSheet(state: state)
+        case .elevationFetch:
+            ElevationFetchSheet(state: state)
         case .dxfImport:
             DXFImportSheet(state: state)
         case .mapAreaAutoBuild:
@@ -387,6 +389,8 @@ struct MainWorkspaceView: View {
             FireFlowComplianceSheet(state: state)
         case .networkReview:
             NetworkReviewSheet(state: state)
+        case .liftStation(let targetID, let targetKind):
+            LiftStationSheet(state: state, initialTargetID: targetID, initialTargetKind: targetKind)
         case .aiExport:
             AIExportSheet(state: state)
         case .mapAPISettings:

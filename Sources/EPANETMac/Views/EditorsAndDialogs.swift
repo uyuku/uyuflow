@@ -1412,15 +1412,44 @@ struct KMLImportSheet: View {
                     var finalSWMM = imported.model
                     var altNote = ""
                     if wantAltitudes && !finalSWMM.allNodeIDs.isEmpty {
+                        // T1/T2: KML SWMM altitude fetch writes groundRaw + .fetched provenance only (never invertElev or outfall invert).
                         let tf = CoordinateTransform(crs: imported.crs)
-                        let coords = (finalSWMM.junctions.map { tf.toWGS84(Point2D(x: $0.x, y: $0.y)) })
-                            + (finalSWMM.outfalls.map { tf.toWGS84(Point2D(x: $0.x, y: $0.y)) })
-                        if let elevs = try? await ElevationService().fetchElevationsMeters(for: coords) {
-                            var idx = 0
-                            for i in finalSWMM.junctions.indices { finalSWMM.junctions[i].invertElev = (elevs[idx] * 100).rounded() / 100.0; idx += 1 }
-                            for i in finalSWMM.outfalls.indices { finalSWMM.outfalls[i].invertElev = (elevs[idx] * 100).rounded() / 100.0; idx += 1 }
-                            altNote = " + terrain altitudes"
+                        let items = finalSWMM.junctions.map { (id: $0.id, coord: tf.toWGS84(Point2D(x: $0.x, y: $0.y))) }
+                        let fetchRes = await ElevationService().fetchValidatedElevations(
+                            nodes: items,
+                            sourceID: ElevationService().resolvedSourceID(for: MapAPISettingsStore.current)
+                        )
+                        let isSI = finalSWMM.options.flowUnits.isSI
+                        let factor = isSI ? 1.0 : 3.280839895
+                        let units = isSI ? "m" : "ft"
+                        let ts = ElevationTimestamp.nowISO8601()
+                        for i in finalSWMM.junctions.indices {
+                            let id = finalSWMM.junctions[i].id
+                            if let m = fetchRes.validMetersByNode[id] {
+                                let g = (m * factor * 100).rounded() / 100.0
+                                finalSWMM.junctions[i].groundRaw = g
+                                finalSWMM.elevationProvenance[id] = ElevationProvenance(
+                                    value: g,
+                                    rawFetchedValue: g,
+                                    origin: .fetched,
+                                    sourceName: fetchRes.source.name,
+                                    sourceResolutionMeters: fetchRes.source.resolutionMeters,
+                                    verticalReference: fetchRes.source.verticalReference,
+                                    units: units,
+                                    timestamp: ts
+                                )
+                            }
                         }
+                        finalSWMM.elevationSource = fetchRes.source.name
+                        finalSWMM.elevationResolutionMeters = fetchRes.source.resolutionMeters
+                        finalSWMM.elevationMetadata.sourceName = fetchRes.source.name
+                        finalSWMM.elevationMetadata.sourceResolutionMeters = fetchRes.source.resolutionMeters
+                        finalSWMM.elevationMetadata.verticalReference = fetchRes.source.verticalReference
+                        finalSWMM.elevationMetadata.isSurfaceModel = fetchRes.source.isSurfaceModel
+                        finalSWMM.elevationMetadata.elevationUnits = units
+                        finalSWMM.elevationMetadata.lastFetchTimestamp = ts
+                        finalSWMM.elevationMetadata.failedFetches = fetchRes.failures
+                        altNote = " + terrain ground altitudes (inverts preserved)"
                     }
                     let resSWMM = finalSWMM
                     let finalSwmmAltNote = altNote

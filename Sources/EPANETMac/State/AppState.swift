@@ -150,10 +150,12 @@ public enum ActiveSheet: Identifiable {
     case kmlExport
     case dxfImport
     case dxfExport
+    case elevationFetch
     case mapAreaAutoBuild
     case resilienceAnalyzer
     case fireFlowCompliance
     case networkReview
+    case liftStation(targetID: String?, targetKind: String)
     case aiExport
     case mapAPISettings
     case helpReference
@@ -181,10 +183,12 @@ public enum ActiveSheet: Identifiable {
         case .kmlExport: return "kml"
         case .dxfImport: return "dxf-import"
         case .dxfExport: return "dxf"
+        case .elevationFetch: return "elevation-fetch"
         case .mapAreaAutoBuild: return "map-area-auto-build"
         case .resilienceAnalyzer: return "resilience"
         case .fireFlowCompliance: return "fire-flow"
         case .networkReview: return "network-review"
+        case .liftStation(let id, let kind): return "lift-station-\(kind)-\(id ?? "new")"
         case .aiExport: return "ai-export"
         case .mapAPISettings: return "map-api-settings"
         case .helpReference: return "help"
@@ -297,6 +301,8 @@ public final class AppState: ObservableObject {
     @Published public var lastExtractedOSMData: OSMExtractedData? = nil
     @Published public var autoFetchElevationOnMap: Bool = true
     @Published public var isFetchingElevations: Bool = false
+    @Published public var lastEPANETElevationUndo: EPANETElevationUndoSnapshot? = nil
+    @Published public var lastSWMMElevationUndo: SWMMElevationUndoSnapshot? = nil
 
     // Active Sheet & Alerts
     @Published public var activeSheet: ActiveSheet? = nil
@@ -1517,44 +1523,70 @@ public final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Terrain Elevation (Open-Meteo Copernicus DEM)
+    // MARK: - Terrain Elevation Hardening (T1–T8)
 
+    public func undoLastElevationApply() {
+        if engineMode == .swmm {
+            guard let snap = lastSWMMElevationUndo else { return }
+            mutateSWMM { m in snap.restore(into: &m) }
+            lastSWMMElevationUndo = nil
+            lastRunMessage = "Undid last SWMM elevation apply (values and provenance restored)."
+        } else {
+            guard let snap = lastEPANETElevationUndo else { return }
+            mutateModel { m in snap.restore(into: &m) }
+            lastEPANETElevationUndo = nil
+            lastRunMessage = "Undid last EPANET elevation apply (values and provenance restored)."
+        }
+    }
+
+    /// T8: Auto-Alt fetches ground elevation with origin `.fetched` for writable junctions.
+    /// Reservoirs, tanks, and pump-station nodes are left for manual entry with a visible prompt.
     public func fetchElevationForNode(kind: ElementKind, id: String, geo: GeoCoordinate) {
         guard autoFetchElevationOnMap else { return }
+        let isPumpNode = id.hasPrefix("J-PMP-") || model.pumps.contains { $0.startNode == id || $0.endNode == id }
+        switch ElevationSemanticsTable.autoAltDisposition(epanetKind: kind, isPumpStationNode: isPumpNode) {
+        case .requireManualEntry(let prompt):
+            lastRunMessage = "\(id): \(prompt)"
+            return
+        case .fetchGround:
+            break
+        }
+
         let isSI = model.hydraulics.flowUnits.isSI
         let scale = isSI ? 1.0 : 3.280839895
+        let units = isSI ? "m" : "ft"
         Task {
-            do {
-                let meters = try await ElevationService().fetchElevationMeters(for: geo)
-                let elev = (meters * scale * 100).rounded() / 100.0
-                await MainActor.run {
-                    switch kind {
-                    case .junction:
-                        if let i = self.model.junctions.firstIndex(where: { $0.id == id }) {
-                            self.model.junctions[i].elevation = elev
-                        }
-                    case .tank:
-                        if let i = self.model.tanks.firstIndex(where: { $0.id == id }) {
-                            self.model.tanks[i].elevation = elev
-                        }
-                    case .reservoir:
-                        if let i = self.model.reservoirs.firstIndex(where: { $0.id == id }) {
-                            self.model.reservoirs[i].totalHead = elev + (isSI ? 30.0 : 30.0 * 3.280839895)
-                        }
-                    default:
-                        break
+            let result = await ElevationService().fetchValidatedElevations(
+                nodes: [(id: id, coord: geo)],
+                sourceID: ElevationService().resolvedSourceID(for: MapAPISettingsStore.current)
+            )
+            await MainActor.run {
+                if let meters = result.validMetersByNode[id] {
+                    let elev = (meters * scale * 100).rounded() / 100.0
+                    if let i = self.model.junctions.firstIndex(where: { $0.id == id }) {
+                        self.model.junctions[i].elevation = elev
+                        self.model.elevationProvenance[id] = ElevationProvenance(
+                            value: elev,
+                            rawFetchedValue: elev,
+                            origin: .fetched,
+                            sourceName: result.source.name,
+                            sourceResolutionMeters: result.source.resolutionMeters,
+                            verticalReference: result.source.verticalReference,
+                            units: units,
+                            timestamp: ElevationTimestamp.nowISO8601()
+                        )
+                        self.isDirty = true
+                        self.lastRunMessage = String(format: "Auto-Alt set %@ elevation to %.2f %@ (origin: fetched)", id, elev, units)
                     }
-                    self.isDirty = true
-                    self.lastRunMessage = String(format: "Set %@ elevation to %.1f %@", id, elev, isSI ? "m" : "ft")
+                } else if let failure = result.failures.first {
+                    self.lastRunMessage = "Auto-Alt failed for \(id): \(failure.reason) — enter elevation manually"
                 }
-            } catch {
-                // Silent fallback if offline; user keeps default elevation
             }
         }
     }
 
+    /// T3/T4/T6/T7: Opens the interactive Elevation Preview & Diff dialog instead of blindly overwriting values.
     public func fetchAllElevationsFromMap() {
-        guard !isFetchingElevations else { return }
         guard hasAnyNodes else {
             presentAlert(title: "No Nodes", message: "Place or import nodes first before fetching terrain elevations.")
             return
@@ -1564,141 +1596,14 @@ public final class AppState: ObservableObject {
            abs(lat - 39.9208) < 1e-4 && abs(lon - 32.8541) < 1e-4 {
             let alert = NSAlert()
             alert.messageText = "Network Is Not Georeferenced"
-            alert.informativeText = "This project is in Schematic Only mode with the default fallback anchor. Fetching terrain elevations will overwrite your current node elevations. Set a real CRS or switch to an Apple Maps backdrop first, or continue anyway."
+            alert.informativeText = "This project is in Schematic Only mode with the default fallback anchor. Set a real CRS or switch to an Apple Maps backdrop first, or continue to preview elevations anyway."
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Overwrite Elevations")
+            alert.addButton(withTitle: "Open Preview Anyway")
             if alert.runModal() == .alertFirstButtonReturn {
                 return
             }
         }
-        isFetchingElevations = true
-        lastRunMessage = "Fetching terrain elevations..."
-        let crs = projectCRS
-        if engineMode == .swmm {
-            let isDesigned = ElevationService.isDesignedSWMMModel(swmmModel, hasDesignResult: lastSWMMAutoDesignResult != nil)
-            var chosenPolicy: SWMMPostDesignElevationPolicy = .resetAndRedesign
-            if isDesigned {
-                // T1: Block Get Altitudes after Auto-Design with a clear warning and safe alternatives.
-                let alert = NSAlert()
-                alert.messageText = "Sewer Auto-Design Already Applied"
-                alert.informativeText = "This sewer network has graded inverts, drop offsets, and/or inserted spacing manholes from Auto-Design. Fetching raw terrain elevations directly would overwrite graded inverts and wipe the design."
-                alert.alertStyle = .warning
-                alert.addButton(withTitle: "Cancel (Keep Design)")
-                alert.addButton(withTitle: "Update Original Ground & Re-Run Auto-Design")
-                alert.addButton(withTitle: "Update Original Ground Only (Keep Graded Inverts)")
-                let response = alert.runModal()
-                switch response {
-                case .alertFirstButtonReturn:
-                    isFetchingElevations = false
-                    lastRunMessage = "Cancelled Get Altitudes — existing Auto-Design preserved"
-                    return
-                case .alertSecondButtonReturn:
-                    chosenPolicy = .resetAndRedesign
-                default:
-                    chosenPolicy = .updateOriginalAndInterpolate
-                }
-            }
-            let swmmSnap = swmmModel
-            let policy = chosenPolicy
-            let standard = designStandard
-            Task.detached {
-                do {
-                    let updated = try await ElevationService().populateNodeElevations(swmmModel: swmmSnap, crs: crs)
-                    var fetchedGround: [String: Double] = [:]
-                    for j in updated.junctions { fetchedGround[j.id] = j.groundRaw ?? j.invertElev }
-                    for o in updated.outfalls { fetchedGround[o.id] = o.groundRaw ?? o.invertElev }
-                    for s in updated.storages { fetchedGround[s.id] = s.groundRaw ?? s.invertElev }
-
-                    let outcome = ElevationService.applyFetchedSWMMElevations(
-                        to: swmmSnap,
-                        fetchedGroundByNode: fetchedGround,
-                        sourceName: updated.elevationSource,
-                        resolutionMeters: updated.elevationResolutionMeters,
-                        hasDesignResult: isDesigned,
-                        policy: policy,
-                        standard: standard
-                    )
-                    await MainActor.run {
-                        self.mutateSWMM { m in
-                            m = outcome.model
-                        }
-                        if let redesign = outcome.designResult {
-                            self.swmmResults = redesign.results
-                            self.lastSWMMAutoDesignResult = redesign
-                        } else if !isDesigned {
-                            self.lastSWMMAutoDesignResult = nil
-                        }
-                        self.isFetchingElevations = false
-                        self.lastRunMessage = outcome.message
-                    }
-                } catch {
-                    await MainActor.run {
-                        self.isFetchingElevations = false
-                        self.lastRunMessage = "Elevation fetch failed"
-                        self.presentAlert(title: "Elevation Fetch Failed", message: error.localizedDescription)
-                    }
-                }
-            }
-            return
-        }
-        let isDesignedEP = ElevationService.isDesignedEPANETModel(model, hasDesignResult: lastEPANETAutoDesignResult != nil)
-        var epPolicy: EPANETPostDesignElevationPolicy = .updateJunctionsPreserveHGL
-        if isDesignedEP {
-            let alert = NSAlert()
-            alert.messageText = "Water Auto-Design Already Applied"
-            alert.informativeText = "This pressurized water network has calibrated Reservoir HGL, elevated tanks, and/or auto-placed PRVs/boosters. How should fetched terrain elevations be applied?"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Cancel (Keep Design)")
-            alert.addButton(withTitle: "Update Junctions Only (Preserve HGL & Vaults)")
-            alert.addButton(withTitle: "Update Ground & Re-Run Auto-Design")
-            let response = alert.runModal()
-            switch response {
-            case .alertFirstButtonReturn:
-                isFetchingElevations = false
-                lastRunMessage = "Cancelled Get Altitudes — existing Water Auto-Design preserved"
-                return
-            case .alertSecondButtonReturn:
-                epPolicy = .updateJunctionsPreserveHGL
-            default:
-                epPolicy = .resetAndRedesign
-            }
-        }
-        let snapshot = model
-        let chosenPolicy = epPolicy
-        let standard = designStandard
-        Task.detached {
-            do {
-                let fetched = try await ElevationService().fetchNodeGroundElevations(model: snapshot, crs: crs)
-                let outcome = ElevationService.applyFetchedEPANETElevations(
-                    to: snapshot,
-                    fetchedGroundByNode: fetched.groundByNode,
-                    sourceName: fetched.sourceName,
-                    resolutionMeters: fetched.resolutionMeters,
-                    hasDesignResult: isDesignedEP,
-                    policy: chosenPolicy,
-                    standard: standard
-                )
-                await MainActor.run {
-                    self.mutateModel { m in
-                        m = outcome.model
-                    }
-                    if let redesign = outcome.designResult {
-                        self.results = redesign.results
-                        self.lastEPANETAutoDesignResult = redesign
-                    } else if !isDesignedEP {
-                        self.lastEPANETAutoDesignResult = nil
-                    }
-                    self.isFetchingElevations = false
-                    self.lastRunMessage = outcome.message
-                }
-            } catch {
-                await MainActor.run {
-                    self.isFetchingElevations = false
-                    self.lastRunMessage = "Elevation fetch failed"
-                    self.presentAlert(title: "Elevation Fetch Failed", message: error.localizedDescription)
-                }
-            }
-        }
+        activeSheet = .elevationFetch
     }
 }

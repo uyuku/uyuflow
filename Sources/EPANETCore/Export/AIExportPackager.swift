@@ -99,11 +99,13 @@ public struct AIExportPackager: Sendable {
             entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
         }
 
-        let boq = formatEPANETStandardsAndBOQ(model: model, criteria: criteria, cost: cost, timestamp: exportTimestamp)
+        let boq = formatEPANETStandardsAndBOQ(model: model, criteria: criteria, cost: cost, compliance: compliance, timestamp: exportTimestamp)
         entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
 
         // E5: Export consistency check — fail if upsizeLog/downsizeLog disagrees with final model, CSV, or BOQ
-        try validateEPANETDesignLogConsistency(compliance: compliance, model: model, results: results, csv: csv, boq: boq)
+        if compliance.derivedDataStatus != .stale {
+            try validateEPANETDesignLogConsistency(compliance: compliance, model: model, results: results, csv: csv, boq: boq)
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -172,11 +174,13 @@ public struct AIExportPackager: Sendable {
             entries.append(("03_ELEMENTS_AND_RESULTS.csv", Data(csv.utf8)))
         }
 
-        let boq = formatSWMMStandardsAndBOQ(model: model, criteria: criteria, cost: cost, timestamp: exportTimestamp)
+        let boq = formatSWMMStandardsAndBOQ(model: model, criteria: criteria, cost: cost, compliance: compliance, timestamp: exportTimestamp)
         entries.append(("04_STANDARDS_AND_BOQ.md", Data(boq.utf8)))
 
         // T4: Export consistency check — fail the export if upsizeLog/downsizeLog disagrees with final model, CSV, or BOQ.
-        try validateSWMMDesignLogConsistency(compliance: compliance, model: model, results: results, csv: csv, boq: boq)
+        if compliance.derivedDataStatus != .stale {
+            try validateSWMMDesignLogConsistency(compliance: compliance, model: model, results: results, csv: csv, boq: boq)
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -231,6 +235,8 @@ public struct AIExportPackager: Sendable {
         ## Project Snapshot
         - **Engine**: OWA-EPANET 2.3 (Pressurized Water Distribution)
         - **Network File**: `\(inpName)` (`\(model.hydraulics.flowUnits.rawValue)` | `\(model.hydraulics.headlossFormula.rawValue)` | `\(model.hydraulics.demandModel.rawValue)`)
+        - **Derived Data Status**: \(Self.derivedStatusHeader(status: compliance.derivedDataStatus, timestamp: compliance.derivedDataTimestamp))
+        - **Elevation Metadata**: \(Self.formatElevationSummaryLine(source: compliance.elevationSource, resM: compliance.elevationResolutionMeters, vref: compliance.elevationVerticalReference, isSurface: compliance.elevationIsSurfaceModel, belowRes: compliance.belowElevationResolutionWarning, medianM: compliance.medianNodeSpacingMeters, originCounts: compliance.elevationOriginCounts, failures: compliance.fetchFailures))
         - **Elements**: \(model.junctions.count) junctions, \(model.reservoirs.count) reservoirs, \(model.tanks.count) tanks, \(model.pipes.count) pipes, \(model.pumps.count) pumps, \(model.valves.count) valves
         - **Simulation Status**: \(simStatus) | Observed P: \(pRangeDesc) | Vmax: \(String(format: "%.2f", compliance.maxObservedVelocity)) \(compliance.velocityUnit)
         - **Active Standard**: \(criteria.standard.rawValue) (P: \(String(format: "%.1f–%.1f", compliance.minOperatingPressureLimit, compliance.maxStaticPressureLimit)) \(compliance.pressureUnit), V: \(String(format: "%.2f–%.2f", compliance.minVelocityLimit, compliance.maxVelocityLimit)) \(compliance.velocityUnit), Jmax: \(String(format: "%.1f", criteria.maxUnitHeadlossMPerKm)) m/km, Dmin: \(String(format: "%.0f", criteria.minWaterMainMM)) mm)
@@ -282,8 +288,9 @@ public struct AIExportPackager: Sendable {
         \(engineerSection)
         # Project Snapshot
         - Network File: `\(inpName)` (`\(model.options.flowUnits.rawValue)`, `\(model.options.routingModel.rawValue)`)
+        - Derived Data Status: \(Self.derivedStatusHeader(status: compliance.derivedDataStatus, timestamp: compliance.derivedDataTimestamp))
         - Elements: \(model.junctions.count) manholes, \(model.outfalls.count) outfalls, \(model.storages.count) storages, \(model.conduits.count) conduits, \(model.subcatchments.count) subcatchments
-        - Elevation Source: \(compliance.elevationSource) (\(compliance.elevationResolutionMeters > 0 ? String(format: "%.0f m", compliance.elevationResolutionMeters) : "unknown resolution"))
+        - Elevation Metadata: \(Self.formatElevationSummaryLine(source: compliance.elevationSource, resM: compliance.elevationResolutionMeters, vref: compliance.elevationVerticalReference, isSurface: compliance.elevationIsSurfaceModel, belowRes: compliance.belowElevationResolutionWarning, medianM: compliance.medianNodeSpacingMeters, originCounts: compliance.elevationOriginCounts, failures: compliance.fetchFailures))
         - Simulation: \(simStatus)
         - Active Standard: \(criteria.standard.rawValue) (Dmin \(Int(criteria.minSewerMainMM)) mm, max d/D \(String(format: "%.2f", criteria.maxSewerFullness)), V \(String(format: "%.2f–%.2f", criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS)) m/s, cover ≥ \(String(format: "%.2f", criteria.minCoverDepthM)) m, depth cap ≤ \(String(format: "%.1f", criteria.maxManholeDepthM)) m)
         - Pre-Audit Summary: \(review.errorCount) topology error(s), \(compliance.uphillByDesignGroundConduitIDs.count) uphill-by-design-ground conduit(s), \(compliance.infeasibleReaches.count) infeasible reach(es), \(compliance.deepManholeIDs.count) manhole(s) > \(Int(criteria.maxManholeDepthM)) m (max \(String(format: "%.2f", compliance.maxManholeDepthMeters)) m), \(compliance.terrainJumpConduitIDs.count) terrain-jump suspect(s), Est. $\(Int(cost.totalCostUSD))
@@ -587,11 +594,22 @@ public struct AIExportPackager: Sendable {
     }
 
     private func formatSWMMElementsCSV(model: SWMMModel, results: SWMMSimulationResults?, period: Int) -> String {
-        var lines = ["Kind,ID,FromNode,ToNode,GroundRaw,GroundDesign,RimElev,ElevSource,InvertElev,MaxDepth,BaseInflow,Length,Diameter,Roughness,InOffset,OutOffset,SlopePct,SimDepth,PeakDepth,SimHead,SimFlooding,PeakFlooding,FloodVolume,SimFlow,SimVelocity,PeakVelocity,MinVelocity,SimFullness,PeakFullness,ReverseFlowFlag"]
+        var lines = ["Kind,ID,FromNode,ToNode,GroundRaw,GroundDesign,RimElev,ElevSource,InvertElev,MaxDepth,BaseInflow,Length,Diameter,Roughness,InOffset,OutOffset,SlopePct,SimDepth,PeakDepth,SimHead,SimFlooding,PeakFlooding,FloodVolume,SimFlow,SimVelocity,PeakVelocity,MinVelocity,SimFullness,PeakFullness,ReverseFlowFlag,ElementRole"]
         var invMap: [String: Double] = [:]
         for j in model.junctions { invMap[j.id] = j.invertElev }
         for o in model.outfalls { invMap[o.id] = o.invertElev }
         for s in model.storages { invMap[s.id] = s.invertElev }
+
+        var liftStationElementIDs = Set<String>()
+        for ls in model.liftStations {
+            liftStationElementIDs.insert(ls.storageNodeID)
+            liftStationElementIDs.insert(ls.manifoldNodeID)
+            liftStationElementIDs.insert(ls.pumpLinkID)
+            liftStationElementIDs.insert(ls.forceMainConduitID)
+        }
+        func roleTag(_ id: String) -> String {
+            liftStationElementIDs.contains(id) ? "lift station" : ""
+        }
 
         let elevSrc = model.elevationSource.replacingOccurrences(of: ",", with: " ")
         let pCount = max(1, results?.periodCount ?? 0)
@@ -625,19 +643,19 @@ public struct AIExportPackager: Sendable {
             let h = results?.nodeValue(id: j.id, parameter: .head, period: period)
             let f = results?.nodeValue(id: j.id, parameter: .flooding, period: period)
             let pk = nodePeaks(id: j.id)
-            lines.append("Manhole,\(j.id),,,\(fmt(j.effectiveGroundRaw)),\(fmt(j.effectiveGroundDesign)),\(fmt(j.rimElev)),\(elevSrc),\(fmt(j.invertElev)),\(fmt(j.maxDepth)),\(fmt(j.baseInflow)),,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),\(fmtOpt(f)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,")
+            lines.append("Manhole,\(j.id),,,\(fmt(j.effectiveGroundRaw)),\(fmt(j.effectiveGroundDesign)),\(fmt(j.rimElev)),\(elevSrc),\(fmt(j.invertElev)),\(fmt(j.maxDepth)),\(fmt(j.baseInflow)),,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),\(fmtOpt(f)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,\(roleTag(j.id))")
         }
         for o in model.outfalls {
             let d = results?.nodeValue(id: o.id, parameter: .depth, period: period)
             let h = results?.nodeValue(id: o.id, parameter: .head, period: period)
             let pk = nodePeaks(id: o.id)
-            lines.append("Outfall,\(o.id),,,\(fmt(o.effectiveGroundRaw)),\(fmt(o.effectiveGroundDesign)),\(fmt(o.effectiveGroundDesign)),\(elevSrc),\(fmt(o.invertElev)),,,,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,")
+            lines.append("Outfall,\(o.id),,,\(fmt(o.effectiveGroundRaw)),\(fmt(o.effectiveGroundDesign)),\(fmt(o.effectiveGroundDesign)),\(elevSrc),\(fmt(o.invertElev)),,,,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,\(roleTag(o.id))")
         }
         for s in model.storages {
             let d = results?.nodeValue(id: s.id, parameter: .depth, period: period)
             let h = results?.nodeValue(id: s.id, parameter: .head, period: period)
             let pk = nodePeaks(id: s.id)
-            lines.append("Storage,\(s.id),,,\(fmt(s.effectiveGroundRaw)),\(fmt(s.effectiveGroundDesign)),\(fmt(s.rimElev)),\(elevSrc),\(fmt(s.invertElev)),\(fmt(s.maxDepth)),,,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),,\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,")
+            lines.append("Storage,\(s.id),,,\(fmt(s.effectiveGroundRaw)),\(fmt(s.effectiveGroundDesign)),\(fmt(s.rimElev)),\(elevSrc),\(fmt(s.invertElev)),\(fmt(s.maxDepth)),\(fmt(s.baseInflow)),,,,,,,\(fmtOpt(d)),\(fmtOpt(pk.peakD)),\(fmtOpt(h)),,\(fmtOpt(pk.peakF)),\(fmtOpt(pk.floodVolM3)),,,,,,,\(roleTag(s.id))")
         }
         for c in model.conduits {
             let z1 = (invMap[c.fromNode] ?? 0) + c.inOffset
@@ -664,15 +682,19 @@ public struct AIExportPackager: Sendable {
                 peakCap = hiC
                 revFlag = rev ? "YES" : "NO"
             }
-            lines.append("Conduit,\(c.id),\(c.fromNode),\(c.toNode),,,,,,,,\(fmt(c.length)),\(fmt(c.geom1)),\(fmt(c.roughness)),\(fmt(c.inOffset)),\(fmt(c.outOffset)),\(fmt(slopePct)),,,,,,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(peakV)),\(fmtOpt(minV)),\(fmtOpt(cap)),\(fmtOpt(peakCap)),\(revFlag)")
+            lines.append("Conduit,\(c.id),\(c.fromNode),\(c.toNode),,,,,,,,\(fmt(c.length)),\(fmt(c.geom1)),\(fmt(c.roughness)),\(fmt(c.inOffset)),\(fmt(c.outOffset)),\(fmt(slopePct)),,,,,,,\(fmtOpt(q)),\(fmtOpt(v)),\(fmtOpt(peakV)),\(fmtOpt(minV)),\(fmtOpt(cap)),\(fmtOpt(peakCap)),\(revFlag),\(roleTag(c.id))")
+        }
+        for pmp in model.pumps {
+            let q = results?.linkValue(id: pmp.id, parameter: .flow, period: period)
+            lines.append("Pump,\(pmp.id),\(pmp.fromNode),\(pmp.toNode),,,,,,,,,,,,,,,,,,,,\(fmtOpt(q)),,,,,,,\(roleTag(pmp.id))")
         }
         for sc in model.subcatchments {
-            lines.append("Subcatchment,\(sc.id),,\(sc.outlet),,,,,,,,\(fmt(sc.area)),\(fmt(sc.impervPct)),\(fmt(sc.width)),,,\(fmt(sc.slopePct)),,,,,,,,,,,,,")
+            lines.append("Subcatchment,\(sc.id),,\(sc.outlet),,,,,,,,\(fmt(sc.area)),\(fmt(sc.impervPct)),\(fmt(sc.width)),,,\(fmt(sc.slopePct)),,,,,,,,,,,,,,")
         }
         return lines.joined(separator: "\n")
     }
 
-    private func formatEPANETStandardsAndBOQ(model: NetworkModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate, timestamp: String) -> String {
+    private func formatEPANETStandardsAndBOQ(model: NetworkModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate, compliance: EPANETComplianceReport, timestamp: String) -> String {
         let isSI = model.hydraulics.flowUnits.isSI
         let diamUnit = isSI ? "mm" : "in"
         let lenUnit = isSI ? "m" : "ft"
@@ -682,7 +704,11 @@ public struct AIExportPackager: Sendable {
             byDiam[key, default: 0] += p.length
         }
         var out = "# Design Standard & Bill of Quantities\n\n"
-        out += "- **BOQ & Cost Status**: Recomputed from exported model at `\(timestamp)`\n"
+        let statusHeader = compliance.derivedDataStatus == .stale
+            ? "stale (since `\(compliance.derivedDataTimestamp.isEmpty ? timestamp : compliance.derivedDataTimestamp)`) — DO NOT treat derived BOQ/cost as current until hydraulic design is re-run"
+            : "Recomputed from exported model at `\(compliance.derivedDataTimestamp.isEmpty ? timestamp : compliance.derivedDataTimestamp)`"
+        out += "- **Derived Data / BOQ Status**: \(statusHeader)\n"
+        out += "- **Elevation Metadata**: \(Self.formatElevationSummaryLine(source: compliance.elevationSource, resM: compliance.elevationResolutionMeters, vref: compliance.elevationVerticalReference, isSurface: compliance.elevationIsSurfaceModel, belowRes: compliance.belowElevationResolutionWarning, medianM: compliance.medianNodeSpacingMeters, originCounts: compliance.elevationOriginCounts, failures: compliance.fetchFailures))\n"
         out += "- **Standard**: \(criteria.standard.rawValue)\n"
         out += String(format: "- **Operating Pressure**: %.1f – %.1f m\n", criteria.minOperatingPressureM, criteria.maxStaticPressureM)
         out += String(format: "- **Velocity**: %.2f – %.2f m/s | **Max Unit Headloss**: %.1f m/km\n\n", criteria.minWaterVelocityMS, criteria.maxWaterVelocityMS, criteria.maxUnitHeadlossMPerKm)
@@ -756,6 +782,8 @@ public struct AIExportPackager: Sendable {
         let velUnit = compliance.velocityUnit
 
         var out = "# EPANET Auto-Design Log\n\n"
+        out += "- **Derived Data Status**: \(Self.derivedStatusHeader(status: compliance.derivedDataStatus, timestamp: compliance.derivedDataTimestamp))\n"
+        out += "- **Elevation Metadata**: \(Self.formatElevationSummaryLine(source: compliance.elevationSource, resM: compliance.elevationResolutionMeters, vref: compliance.elevationVerticalReference, isSurface: compliance.elevationIsSurfaceModel, belowRes: compliance.belowElevationResolutionWarning, medianM: compliance.medianNodeSpacingMeters, originCounts: compliance.elevationOriginCounts, failures: compliance.fetchFailures))\n"
         out += "- **Standard**: \(compliance.standard) (`\(compliance.flowUnits)` / `\(compliance.headlossFormula)`)\n"
         out += "- **Upsized Pipes Logged**: \(compliance.upsizeLog.count) | **Downsized Pipes Logged**: \(compliance.downsizeLog.count)\n"
         out += "- **Appurtenances Added (PRVs/Boosters/Tanks)**: \(compliance.appurtenancesAdded.count)\n"
@@ -810,7 +838,7 @@ public struct AIExportPackager: Sendable {
         return out
     }
 
-    private func formatSWMMStandardsAndBOQ(model: SWMMModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate, timestamp: String) -> String {
+    private func formatSWMMStandardsAndBOQ(model: SWMMModel, criteria: HydraulicDesignCriteria, cost: NetworkCostEstimate, compliance: SWMMComplianceReport, timestamp: String) -> String {
         var byDiam: [Int: Double] = [:]
         let isSI = model.options.flowUnits.isSI
         for c in model.conduits {
@@ -818,7 +846,11 @@ public struct AIExportPackager: Sendable {
             byDiam[mm, default: 0] += c.length
         }
         var out = "# Design Standard & Bill of Quantities\n\n"
-        out += "- **BOQ & Cost Status**: Recomputed from exported model at `\(timestamp)`\n"
+        let statusHeader = compliance.derivedDataStatus == .stale
+            ? "stale (since `\(compliance.derivedDataTimestamp.isEmpty ? timestamp : compliance.derivedDataTimestamp)`) — DO NOT treat derived inverts, depth, BOQ, or cost as current until Auto-Design is re-run"
+            : "Recomputed from exported model at `\(compliance.derivedDataTimestamp.isEmpty ? timestamp : compliance.derivedDataTimestamp)`"
+        out += "- **Derived Data / BOQ Status**: \(statusHeader)\n"
+        out += "- **Elevation Metadata**: \(Self.formatElevationSummaryLine(source: compliance.elevationSource, resM: compliance.elevationResolutionMeters, vref: compliance.elevationVerticalReference, isSurface: compliance.elevationIsSurfaceModel, belowRes: compliance.belowElevationResolutionWarning, medianM: compliance.medianNodeSpacingMeters, originCounts: compliance.elevationOriginCounts, failures: compliance.fetchFailures))\n"
         out += "- **Standard**: \(criteria.standard.rawValue)\n"
         out += String(format: "- **Max Fullness (d/D)**: %.2f | **Velocity**: %.2f – %.2f m/s | **Min Cover**: %.2f m | **Depth Cap**: %.1f m\n\n", criteria.maxSewerFullness, criteria.minSewerVelocityMS, criteria.maxSewerVelocityMS, criteria.minCoverDepthM, criteria.maxManholeDepthM)
         out += "## Conduit Quantities\n| Diameter (mm) | Total Length |\n|---|---|\n"
@@ -894,7 +926,8 @@ public struct AIExportPackager: Sendable {
         let allMinSlopeSatisfied = compliance.infeasibleReaches.isEmpty && compliance.adverseSlopeConduitIDs.isEmpty && compliance.flatSlopeConduitIDs.isEmpty
 
         var out = "# SWMM Auto-Design Log\n\n"
-        out += "- **Elevation Source**: \(compliance.elevationSource) (resolution: \(compliance.elevationResolutionMeters > 0 ? String(format: "%.0f m", compliance.elevationResolutionMeters) : "unknown"))\n"
+        out += "- **Derived Data Status**: \(Self.derivedStatusHeader(status: compliance.derivedDataStatus, timestamp: compliance.derivedDataTimestamp))\n"
+        out += "- **Elevation Metadata**: \(Self.formatElevationSummaryLine(source: compliance.elevationSource, resM: compliance.elevationResolutionMeters, vref: compliance.elevationVerticalReference, isSurface: compliance.elevationIsSurfaceModel, belowRes: compliance.belowElevationResolutionWarning, medianM: compliance.medianNodeSpacingMeters, originCounts: compliance.elevationOriginCounts, failures: compliance.fetchFailures))\n"
         out += "- **Upsized Conduits Logged**: \(compliance.upsizeLog.count) | **Downsized Conduits Logged**: \(compliance.downsizeLog.count)\n"
         out += "- **Infeasible Reaches**: \(compliance.infeasibleReaches.count) | **All Reaches Satisfied Minimum Slope**: \(allMinSlopeSatisfied ? "YES" : "NO")\n"
         out += "- **Ground Profile Fit Deviations**: \(compliance.groundFitDeviations.count) (Review Required: \(compliance.groundFitReviewRequiredCount), Pipe Above Raw Terrain: \(compliance.pipeAboveRawTerrainCount), Max Silent Deviation: \(maxSilentDesc))\n"
@@ -966,15 +999,77 @@ public struct AIExportPackager: Sendable {
             out += "\n"
         }
         if compliance.rawTerrainBasins.isEmpty {
-            out += "No local raw-terrain basin nodes detected.\n"
+            out += "No local raw-terrain basin nodes detected.\n\n"
         } else {
             out += "| Basin Node | GroundRaw (m) | Lowest Neighbor | Neighbor GroundRaw (m) | Depth Below Neighbor (m) | Engineer Options |\n"
             out += "|---|---|---|---|---|---|\n"
             for b in compliance.rawTerrainBasins {
                 out += String(format: "| %@ | %.2f | %@ | %.2f | %.2f | %@ |\n", b.nodeID, b.groundRaw, b.lowestNeighborID, b.lowestNeighborGroundRaw, b.depthBelowLowestNeighbor, b.options.joined(separator: "; "))
             }
+            out += "\n"
+        }
+
+        out += "## 6. Lift Stations\n"
+        if compliance.liftStations.isEmpty {
+            out += "No lift stations configured.\n"
+        } else {
+            for ls in compliance.liftStations {
+                out += "### Station `\(ls.stationID)` (Role: `\(ls.roleTag)`)\n"
+                out += "- **Elements (`lift station`)**: Wet Well Storage `\(ls.storageNodeID)`, Manifold `\(ls.manifoldNodeID)`, Pump `\(ls.pumpLinkID)` (Curve `\(ls.curveID)`), Force Main `\(ls.forceMainConduitID)`\n"
+                out += "\n| Parameter | Value | Unit | Origin | Note |\n"
+                out += "|---|---|---|---|---|\n"
+                for inp in ls.inputs {
+                    out += "| \(inp.parameter) | \(inp.value) | \(inp.unit) | \(inp.origin.rawValue) | \(inp.note) |\n"
+                }
+                if !ls.findings.isEmpty {
+                    out += "\n**Findings**:\n"
+                    for f in ls.findings { out += "- \(f)\n" }
+                }
+                if !ls.missingInputs.isEmpty {
+                    out += "\n**Missing Inputs (Engineer Questions)**:\n"
+                    for q in ls.missingInputs { out += "- `\(q.field)` (\(q.expectedUnit)): \(q.question)\n" }
+                }
+                out += "\n"
+            }
         }
         return out
+    }
+
+    private static func derivedStatusHeader(status: DerivedDataStatus, timestamp: String) -> String {
+        let ts = timestamp.isEmpty ? ElevationTimestamp.nowISO8601() : timestamp
+        switch status {
+        case .stale:
+            return "stale (`\(ts)`) — derived data (inverts, depth, BOQ, cost, design log, compliance summary) is NOT current"
+        case .recomputed:
+            return "recomputed (`\(ts)`)"
+        case .none:
+            return "recomputed (`\(ts)`)"
+        }
+    }
+
+    private static func formatElevationSummaryLine(
+        source: String,
+        resM: Double,
+        vref: String,
+        isSurface: Bool?,
+        belowRes: Bool,
+        medianM: Double?,
+        originCounts: [String: Int],
+        failures: [ElevationFetchFailure]
+    ) -> String {
+        let resDesc = resM > 0 ? String(format: "%.0f m", resM) : "unknown resolution"
+        let modelType: String = {
+            guard let s = isSurface else { return "unknown surface/terrain model" }
+            return s ? "Surface model (DSM — includes buildings/vegetation)" : "Terrain model (DTM — bare earth)"
+        }()
+        let origins = originCounts.sorted(by: { $0.key < $1.key }).filter { $0.value > 0 }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+        let failDesc = failures.isEmpty ? "0 failures" : "\(failures.count) failure(s): " + failures.prefix(8).map { "\($0.nodeID) (\($0.reason))" }.joined(separator: ", ")
+        var line = "\(source) (\(resDesc), ref: \(vref), \(modelType)); origins: [\(origins.isEmpty ? "none" : origins)]; fetch: \(failDesc)"
+        if belowRes {
+            let medStr = medianM.map { String(format: "%.1f m", $0) } ?? "n/a"
+            line += " | WARNING: median node spacing (\(medStr)) < source resolution (\(resDesc)) — slopes, grades, and pressures derived from these elevations are below data resolution."
+        }
+        return line
     }
 
     private func fmt(_ v: Double) -> String { String(format: "%.3f", v) }

@@ -40,6 +40,8 @@ public struct INPParser {
         var valveIdx: [String: Int] = [:]
         var patternIdx: [String: Int] = [:]
         var curveIdx: [String: Int] = [:]
+        var elevMetaB64 = ""
+        var elevProvB64 = ""
 
         func flushRule() {
             if let r = currentRule {
@@ -85,8 +87,16 @@ public struct INPParser {
                 continue
             }
 
-            // Pure comment line
+            // Pure comment line (including lossless uyuflow elevation metadata/provenance tags)
             if trimmed.hasPrefix(";") {
+                if let chunk = ElevationCommentCodec.extractPayload(prefix: ElevationCommentCodec.metaPrefix, from: trimmed) {
+                    elevMetaB64 += chunk
+                    continue
+                }
+                if let chunk = ElevationCommentCodec.extractPayload(prefix: ElevationCommentCodec.provPrefix, from: trimmed) {
+                    elevProvB64 += chunk
+                    continue
+                }
                 let commentBody = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
                 if !commentBody.isEmpty && !commentBody.uppercased().hasPrefix("ID") && !commentBody.uppercased().hasPrefix("X-COORD") && !commentBody.uppercased().hasPrefix("NODE") && !commentBody.uppercased().hasPrefix("LINK") && !commentBody.uppercased().hasPrefix("JUNCTION") && !commentBody.uppercased().hasPrefix("TANK") && !commentBody.uppercased().hasPrefix("TYPE") {
                     pendingComment = commentBody
@@ -470,6 +480,24 @@ public struct INPParser {
         }
 
         flushRule()
+        if let meta = ElevationCommentCodec.decodeMetadata(fromBase64: elevMetaB64) {
+            model.elevationMetadata = meta
+        }
+        if let prov = ElevationCommentCodec.decodeProvenance(fromBase64: elevProvB64) {
+            model.elevationProvenance = prov
+        }
+        // Legacy files loaded without provenance tags receive origin `.unknown` on every untagged node.
+        let units = model.hydraulics.flowUnits.isSI ? "m" : "ft"
+        let parseTS = ElevationTimestamp.nowISO8601()
+        for j in model.junctions where model.elevationProvenance[j.id] == nil {
+            model.elevationProvenance[j.id] = ElevationProvenance(value: j.elevation, origin: .unknown, units: units, timestamp: parseTS)
+        }
+        for r in model.reservoirs where model.elevationProvenance[r.id] == nil {
+            model.elevationProvenance[r.id] = ElevationProvenance(value: r.totalHead, origin: .unknown, units: units, timestamp: parseTS)
+        }
+        for t in model.tanks where model.elevationProvenance[t.id] == nil {
+            model.elevationProvenance[t.id] = ElevationProvenance(value: t.elevation, origin: .unknown, units: units, timestamp: parseTS)
+        }
         return model
     }
 

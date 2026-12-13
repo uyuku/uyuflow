@@ -1,41 +1,312 @@
 import Foundation
 
-public enum ElevationServiceError: LocalizedError {
+public enum ElevationServiceError: LocalizedError, Sendable {
     case invalidResponse
     case httpError(Int)
+    case rateLimited
+    case timeout
     case offline(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidResponse: return "Invalid elevation data returned by the elevation provider."
         case .httpError(let code): return "Elevation service returned HTTP \(code)."
+        case .rateLimited: return "Elevation service rate limited the request (HTTP 429)."
+        case .timeout: return "Elevation service request timed out."
         case .offline(let msg): return "Could not reach elevation service: \(msg)"
         }
     }
 }
 
-/// Fetches real-world terrain elevations via Google Maps Elevation API (if configured) or free Open-Meteo Copernicus DEM.
-public struct ElevationService: Sendable {
-    public init() {}
+/// Injectable batch transport closure returning optional elevations (meters) aligned 1:1 with input coordinates.
+/// Returning `nil` or a sentinel value for an entry causes that node to be rejected and reported as failed (T7).
+public typealias ElevationBatchTransport = @Sendable (
+    ElevationSourceDescriptor,
+    [GeoCoordinate],
+    MapAPIConfiguration
+) async throws -> [Double?]
 
-    private struct ResponsePayload: Decodable {
-        let elevation: [Double]
+/// Fetches real-world terrain elevations with caching, batching, retry/backoff, sentinel rejection,
+/// data-driven element semantics (T1), per-value provenance (T2), diff preview & undo (T3),
+/// derived-data protection (T4), interpolated-node protection (T5), and resolution awareness (T6–T8).
+public struct ElevationService: Sendable {
+    private let cache: ElevationCache
+    private let transport: ElevationBatchTransport?
+    private let maxRetries: Int
+    private let retryBaseDelayNanoseconds: UInt64
+    private let batchSize: Int
+
+    public init(
+        cache: ElevationCache = .shared,
+        transport: ElevationBatchTransport? = nil,
+        maxRetries: Int = 3,
+        retryBaseDelayNanoseconds: UInt64 = 250_000_000,
+        batchSize: Int = 95
+    ) {
+        self.cache = cache
+        self.transport = transport
+        self.maxRetries = max(1, maxRetries)
+        self.retryBaseDelayNanoseconds = retryBaseDelayNanoseconds
+        self.batchSize = max(1, batchSize)
+    }
+
+    private struct OpenMeteoResponsePayload: Decodable {
+        let elevation: [Double?]
     }
 
     private struct GoogleElevationResult: Decodable {
-        let elevation: Double
+        let elevation: Double?
     }
+
     private struct GoogleElevationPayload: Decodable {
         let status: String
         let results: [GoogleElevationResult]?
+    }
+
+    // MARK: - Core Batched Fetch with Caching, Retry/Backoff & Strict Validation (T7)
+
+    public struct BatchFetchResult: Sendable {
+        public let source: ElevationSourceDescriptor
+        public let validMetersByNode: [String: Double]
+        public let failures: [ElevationFetchFailure]
+        public let timestamp: String
+    }
+
+    /// Fetches elevations in meters for named coordinates using `sourceID` with caching, batching,
+    /// exponential backoff on transient failures, and strict null/sentinel/partial-response validation (T7).
+    /// Affected nodes never receive a fabricated or sentinel elevation and are listed in `failures`.
+    public func fetchValidatedElevations(
+        nodes: [(id: String, coord: GeoCoordinate)],
+        sourceID: ElevationSourceID,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async -> BatchFetchResult {
+        let source = ElevationSourceDescriptor.descriptor(for: sourceID)
+        let ts = ElevationTimestamp.nowISO8601()
+        guard !nodes.isEmpty else {
+            return BatchFetchResult(source: source, validMetersByNode: [:], failures: [], timestamp: ts)
+        }
+
+        if source.requiresAPIKey && transport == nil && !config.hasGoogleKey {
+            let fails = nodes.map {
+                ElevationFetchFailure(
+                    nodeID: $0.id,
+                    reason: "API key required for \(source.name)",
+                    sourceName: source.name,
+                    timestamp: ts
+                )
+            }
+            return BatchFetchResult(source: source, validMetersByNode: [:], failures: fails, timestamp: ts)
+        }
+
+        var validByNode: [String: Double] = [:]
+        var failures: [ElevationFetchFailure] = []
+        var uncached: [(id: String, coord: GeoCoordinate)] = []
+
+        for item in nodes {
+            if let cached = await cache.value(for: sourceID, coord: item.coord) {
+                validByNode[item.id] = cached
+            } else {
+                uncached.append(item)
+            }
+        }
+
+        var idx = 0
+        while idx < uncached.count {
+            let end = min(idx + batchSize, uncached.count)
+            let batch = Array(uncached[idx..<end])
+            let batchCoords = batch.map(\.coord)
+
+            do {
+                let rawValues = try await executeBatchWithRetry(
+                    source: source,
+                    coords: batchCoords,
+                    config: config
+                )
+                for (offset, item) in batch.enumerated() {
+                    if offset >= rawValues.count {
+                        failures.append(ElevationFetchFailure(
+                            nodeID: item.id,
+                            reason: ElevationValueRejection.partialResponse.description,
+                            sourceName: source.name,
+                            timestamp: ts
+                        ))
+                        continue
+                    }
+                    switch ElevationValidation.validate(rawMeters: rawValues[offset], source: source) {
+                    case .success(let meters):
+                        validByNode[item.id] = meters
+                        await cache.setValue(meters, for: sourceID, coord: item.coord)
+                    case .failure(let rejection):
+                        failures.append(ElevationFetchFailure(
+                            nodeID: item.id,
+                            reason: rejection.description,
+                            sourceName: source.name,
+                            timestamp: ts
+                        ))
+                    }
+                }
+            } catch {
+                let reason = Self.describeError(error)
+                for item in batch {
+                    failures.append(ElevationFetchFailure(
+                        nodeID: item.id,
+                        reason: reason,
+                        sourceName: source.name,
+                        timestamp: ts
+                    ))
+                }
+            }
+
+            idx = end
+        }
+
+        return BatchFetchResult(
+            source: source,
+            validMetersByNode: validByNode,
+            failures: failures,
+            timestamp: ts
+        )
+    }
+
+    private func executeBatchWithRetry(
+        source: ElevationSourceDescriptor,
+        coords: [GeoCoordinate],
+        config: MapAPIConfiguration
+    ) async throws -> [Double?] {
+        var lastError: Error = ElevationServiceError.invalidResponse
+        for attempt in 0..<maxRetries {
+            do {
+                if let customTransport = transport {
+                    return try await customTransport(source, coords, config)
+                }
+                switch source.id {
+                case .openMeteoCopernicusGLO90:
+                    return try await fetchBatchOpenMeteo(coords: coords)
+                case .googleMapsElevation:
+                    let key = config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return try await fetchBatchGoogleMaps(coords: coords, apiKey: key)
+                }
+            } catch {
+                lastError = error
+                let retryable = Self.isRetryable(error)
+                if !retryable || attempt + 1 >= maxRetries {
+                    throw error
+                }
+                if retryBaseDelayNanoseconds > 0 {
+                    let shift = UInt64(1 << min(attempt, 4))
+                    try? await Task.sleep(nanoseconds: retryBaseDelayNanoseconds * shift)
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private static func isRetryable(_ error: Error) -> Bool {
+        if let e = error as? ElevationServiceError {
+            switch e {
+            case .timeout, .rateLimited: return true
+            case .httpError(let code): return code == 429 || (500...599).contains(code)
+            case .offline, .invalidResponse: return false
+            }
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
+            return true
+        }
+        return false
+    }
+
+    private static func describeError(_ error: Error) -> String {
+        if let e = error as? ElevationServiceError {
+            switch e {
+            case .timeout: return ElevationValueRejection.timeout.description
+            case .rateLimited: return ElevationValueRejection.rateLimited.description
+            case .httpError(let code): return ElevationValueRejection.httpError(code).description
+            case .invalidResponse: return ElevationValueRejection.partialResponse.description
+            case .offline(let msg): return ElevationValueRejection.networkError(msg).description
+            }
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
+            return ElevationValueRejection.timeout.description
+        }
+        return error.localizedDescription
+    }
+
+    private func fetchBatchGoogleMaps(coords: [GeoCoordinate], apiKey: String) async throws -> [Double?] {
+        let locs = coords.map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }.joined(separator: "|")
+        var comps = URLComponents(string: "https://maps.googleapis.com/maps/api/elevation/json")
+        comps?.queryItems = [
+            URLQueryItem(name: "locations", value: locs),
+            URLQueryItem(name: "key", value: apiKey)
+        ]
+        guard let url = comps?.url else { throw ElevationServiceError.invalidResponse }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: req)
+        } catch let err as NSError where err.domain == NSURLErrorDomain && err.code == NSURLErrorTimedOut {
+            throw ElevationServiceError.timeout
+        } catch {
+            throw ElevationServiceError.offline(error.localizedDescription)
+        }
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 429 { throw ElevationServiceError.rateLimited }
+            if !(200...299).contains(http.statusCode) { throw ElevationServiceError.httpError(http.statusCode) }
+        }
+        let decoded = try JSONDecoder().decode(GoogleElevationPayload.self, from: data)
+        if decoded.status == "OVER_QUERY_LIMIT" || decoded.status == "OVER_DAILY_LIMIT" {
+            throw ElevationServiceError.rateLimited
+        }
+        guard decoded.status == "OK", let results = decoded.results else {
+            throw ElevationServiceError.offline("Google Maps Elevation API status: \(decoded.status)")
+        }
+        return results.map(\.elevation)
+    }
+
+    private func fetchBatchOpenMeteo(coords: [GeoCoordinate]) async throws -> [Double?] {
+        let lats = coords.map { String(format: "%.6f", $0.latitude) }.joined(separator: ",")
+        let lons = coords.map { String(format: "%.6f", $0.longitude) }.joined(separator: ",")
+        guard let url = URL(string: "https://api.open-meteo.com/v1/elevation?latitude=\(lats)&longitude=\(lons)") else {
+            throw ElevationServiceError.invalidResponse
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: req)
+        } catch let err as NSError where err.domain == NSURLErrorDomain && err.code == NSURLErrorTimedOut {
+            throw ElevationServiceError.timeout
+        } catch {
+            throw ElevationServiceError.offline(error.localizedDescription)
+        }
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 429 { throw ElevationServiceError.rateLimited }
+            if !(200...299).contains(http.statusCode) { throw ElevationServiceError.httpError(http.statusCode) }
+        }
+        let decoded = try JSONDecoder().decode(OpenMeteoResponsePayload.self, from: data)
+        return decoded.elevation
+    }
+
+    // MARK: - Single-Coordinate & Legacy Helpers (Hardened with Validation + Cache)
+
+    public func resolvedSourceID(for config: MapAPIConfiguration) -> ElevationSourceID {
+        config.effectiveUsesGoogleElevation ? .googleMapsElevation : .openMeteoCopernicusGLO90
     }
 
     public func fetchElevationMeters(
         for coord: GeoCoordinate,
         config: MapAPIConfiguration = MapAPISettingsStore.current
     ) async throws -> Double {
-        let vals = try await fetchElevationsMeters(for: [coord], config: config)
-        return vals.first ?? 0.0
+        let sourceID = resolvedSourceID(for: config)
+        let batch = await fetchValidatedElevations(nodes: [("pt", coord)], sourceID: sourceID, config: config)
+        if let m = batch.validMetersByNode["pt"] { return m }
+        if sourceID == .googleMapsElevation && config.elevationMode == .auto {
+            let fb = await fetchValidatedElevations(nodes: [("pt", coord)], sourceID: .openMeteoCopernicusGLO90, config: config)
+            if let m = fb.validMetersByNode["pt"] { return m }
+        }
+        throw ElevationServiceError.offline(batch.failures.first?.reason ?? "No valid elevation returned.")
     }
 
     /// Tests a single coordinate against `config` without persisting settings, reporting the exact provider that responded.
@@ -47,22 +318,25 @@ public struct ElevationService: Sendable {
             throw ElevationServiceError.offline("Google Maps Elevation mode is selected, but no Google Maps API key is entered.")
         }
         if config.effectiveUsesGoogleElevation {
-            do {
-                let vals = try await fetchViaGoogleMaps(
-                    coords: [coord],
-                    apiKey: config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-                return (vals.first ?? 0.0, "Google Maps Elevation API", nil)
-            } catch {
-                if config.elevationMode == .googleMaps {
-                    throw error
-                }
-                let fallbackVals = try await fetchViaOpenMeteo(coords: [coord])
-                return (fallbackVals.first ?? 0.0, "Free Open-Meteo DEM (Fallback)", error.localizedDescription)
+            let res = await fetchValidatedElevations(nodes: [("pt", coord)], sourceID: .googleMapsElevation, config: config)
+            if let m = res.validMetersByNode["pt"] {
+                return (m, ElevationSourceDescriptor.googleMaps.name, nil)
             }
+            let errMsg = res.failures.first?.reason ?? "Google Maps Elevation failed"
+            if config.elevationMode == .googleMaps {
+                throw ElevationServiceError.offline(errMsg)
+            }
+            let fb = await fetchValidatedElevations(nodes: [("pt", coord)], sourceID: .openMeteoCopernicusGLO90, config: config)
+            if let m = fb.validMetersByNode["pt"] {
+                return (m, "Free Open-Meteo DEM (Fallback)", errMsg)
+            }
+            throw ElevationServiceError.offline(fb.failures.first?.reason ?? errMsg)
         }
-        let vals = try await fetchViaOpenMeteo(coords: [coord])
-        return (vals.first ?? 0.0, "Free Open-Meteo DEM", nil)
+        let res = await fetchValidatedElevations(nodes: [("pt", coord)], sourceID: .openMeteoCopernicusGLO90, config: config)
+        if let m = res.validMetersByNode["pt"] {
+            return (m, ElevationSourceDescriptor.openMeteoGLO90.name, nil)
+        }
+        throw ElevationServiceError.offline(res.failures.first?.reason ?? "Open-Meteo DEM failed")
     }
 
     public func fetchElevationsMeters(
@@ -81,189 +355,664 @@ public struct ElevationService: Sendable {
         if config.elevationMode == .googleMaps && !config.hasGoogleKey {
             throw ElevationServiceError.offline("Google Maps Elevation mode is selected, but no Google Maps API key is entered.")
         }
-        if config.effectiveUsesGoogleElevation {
-            do {
-                let vals = try await fetchViaGoogleMaps(coords: coords, apiKey: config.googleMapsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines))
-                return (vals, "Google Maps Elevation API", 10.0)
-            } catch {
-                if config.elevationMode == .googleMaps {
-                    throw error
+        let indexed = coords.enumerated().map { (id: "\($0.offset)", coord: $0.element) }
+        let primaryID = resolvedSourceID(for: config)
+        let primary = await fetchValidatedElevations(nodes: indexed, sourceID: primaryID, config: config)
+        if primary.failures.isEmpty {
+            let arr = indexed.compactMap { primary.validMetersByNode[$0.id] }
+            if arr.count == coords.count {
+                return (arr, primary.source.name, primary.source.resolutionMeters)
+            }
+        }
+        if primaryID == .googleMapsElevation && config.elevationMode == .auto {
+            let fallback = await fetchValidatedElevations(nodes: indexed, sourceID: .openMeteoCopernicusGLO90, config: config)
+            if fallback.failures.isEmpty {
+                let arr = indexed.compactMap { fallback.validMetersByNode[$0.id] }
+                if arr.count == coords.count {
+                    return (arr, fallback.source.name, fallback.source.resolutionMeters)
                 }
             }
         }
-        let vals = try await fetchViaOpenMeteo(coords: coords)
-        return (vals, "Open-Meteo Copernicus GLO-90", 90.0)
+        throw ElevationServiceError.offline(primary.failures.first?.reason ?? "Elevation fetch failed.")
     }
 
-    private func fetchViaGoogleMaps(coords: [GeoCoordinate], apiKey: String) async throws -> [Double] {
-        var all: [Double] = []
-        all.reserveCapacity(coords.count)
-        let batchSize = 95
-        var idx = 0
-        while idx < coords.count {
-            let end = min(idx + batchSize, coords.count)
-            let batch = Array(coords[idx..<end])
-            let locs = batch.map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }.joined(separator: "|")
-            var comps = URLComponents(string: "https://maps.googleapis.com/maps/api/elevation/json")
-            comps?.queryItems = [
-                URLQueryItem(name: "locations", value: locs),
-                URLQueryItem(name: "key", value: apiKey)
-            ]
-            guard let url = comps?.url else { throw ElevationServiceError.invalidResponse }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 12
-            let (data, response): (Data, URLResponse)
-            do {
-                (data, response) = try await URLSession.shared.data(for: req)
-            } catch {
-                throw ElevationServiceError.offline(error.localizedDescription)
-            }
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw ElevationServiceError.httpError(http.statusCode)
-            }
-            let decoded = try JSONDecoder().decode(GoogleElevationPayload.self, from: data)
-            guard decoded.status == "OK", let results = decoded.results, results.count == batch.count else {
-                throw ElevationServiceError.offline("Google Maps Elevation API status: \(decoded.status)")
-            }
-            all.append(contentsOf: results.map(\.elevation))
-            idx = end
-        }
-        return all
-    }
+    // MARK: - T3, T5, T6, T7: Preview Generation (Before Apply, Zero Mutation)
 
-    private func fetchViaOpenMeteo(coords: [GeoCoordinate]) async throws -> [Double] {
-        var all: [Double] = []
-        all.reserveCapacity(coords.count)
-
-        let batchSize = 95
-        var idx = 0
-        while idx < coords.count {
-            let end = min(idx + batchSize, coords.count)
-            let batch = Array(coords[idx..<end])
-            let lats = batch.map { String(format: "%.6f", $0.latitude) }.joined(separator: ",")
-            let lons = batch.map { String(format: "%.6f", $0.longitude) }.joined(separator: ",")
-
-            guard let url = URL(string: "https://api.open-meteo.com/v1/elevation?latitude=\(lats)&longitude=\(lons)") else {
-                throw ElevationServiceError.invalidResponse
-            }
-
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 12
-
-            let data: Data
-            let response: URLResponse
-            do {
-                (data, response) = try await URLSession.shared.data(for: req)
-            } catch {
-                throw ElevationServiceError.offline(error.localizedDescription)
-            }
-
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw ElevationServiceError.httpError(http.statusCode)
-            }
-
-            let decoded = try JSONDecoder().decode(ResponsePayload.self, from: data)
-            guard decoded.elevation.count == batch.count else {
-                throw ElevationServiceError.invalidResponse
-            }
-            all.append(contentsOf: decoded.elevation)
-            idx = end
-        }
-        return all
-    }
-
-    /// Fetches raw DEM ground elevations per node ID in the EPANET model's length units (`m` or `ft`).
-    public func fetchNodeGroundElevations(
+    /// Builds a full diff preview for an EPANET model without mutating it.
+    /// Reservoirs, tanks, derived/interpolated nodes, and non-fetched/non-empty manual origins are never sent to the source or marked writable.
+    public func previewEPANET(
         model: NetworkModel,
-        crs: CRSDefinition
-    ) async throws -> (groundByNode: [String: Double], sourceName: String, resolutionMeters: Double) {
+        crs: CRSDefinition,
+        sourceID: ElevationSourceID,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async -> ElevationFetchPreview {
         let tf = CoordinateTransform(crs: crs)
         let isSI = model.hydraulics.flowUnits.isSI
         let scale = isSI ? 1.0 : 3.280839895
+        let units = isSI ? "m" : "ft"
+        let source = ElevationSourceDescriptor.descriptor(for: sourceID)
 
-        var ids: [String] = []
-        var coords: [GeoCoordinate] = []
-        let total = model.junctions.count + model.tanks.count + model.reservoirs.count
-        ids.reserveCapacity(total)
-        coords.reserveCapacity(total)
-        for j in model.junctions { ids.append(j.id); coords.append(tf.toWGS84(Point2D(x: j.x, y: j.y))) }
-        for t in model.tanks { ids.append(t.id); coords.append(tf.toWGS84(Point2D(x: t.x, y: t.y))) }
-        for r in model.reservoirs { ids.append(r.id); coords.append(tf.toWGS84(Point2D(x: r.x, y: r.y))) }
-
-        let fetched = try await fetchElevationsWithMetadata(for: coords)
-        var map: [String: Double] = [:]
-        for (idx, id) in ids.enumerated() where idx < fetched.meters.count {
-            map[id] = (fetched.meters[idx] * scale * 100.0).rounded() / 100.0
+        // Fetch preview values for writable ground junctions (including legacy `.unknown` and overridable pump/valve junctions so they appear in the diff table).
+        // Never send reservoirs, tanks, derived/interpolated nodes, auto-vaults, or manual/imported/designed origins.
+        var nodesToFetch: [(id: String, coord: GeoCoordinate)] = []
+        for j in model.junctions {
+            let cat = ElevationSemanticsTable.epanetJunctionCategory(nodeID: j.id, in: model)
+            let origin = model.elevationProvenance[j.id]?.origin
+            if origin == .derived { continue } // T5: never send interpolated/derived nodes to elevation source
+            if Self.isAutoVaultJunction(j) { continue }
+            if ElevationSemanticsTable.canFetchWrite(element: cat, field: .groundElevation, existingOrigin: origin, allowUnknown: true, allowPumpOrValveOverride: true) {
+                nodesToFetch.append((j.id, tf.toWGS84(Point2D(x: j.x, y: j.y))))
+            }
         }
-        return (map, fetched.sourceName, fetched.resolutionMeters)
-    }
 
-    /// Populates ground elevations on all nodes in `model` using `crs`, safely preserving reservoir supply HGL
-    /// (never dropping totalHead to bare ground) and elevated tank tower height.
-    public func populateNodeElevations(model: NetworkModel, crs: CRSDefinition) async throws -> NetworkModel {
-        let fetched = try await fetchNodeGroundElevations(model: model, crs: crs)
-        let outcome = Self.applyFetchedEPANETElevations(
-            to: model,
-            fetchedGroundByNode: fetched.groundByNode,
-            sourceName: fetched.sourceName,
-            resolutionMeters: fetched.resolutionMeters,
-            hasDesignResult: false,
-            policy: .updateJunctionsPreserveHGL
+        let batch = await fetchValidatedElevations(nodes: nodesToFetch, sourceID: sourceID, config: config)
+        var fetchedUnitsByNode: [String: Double] = [:]
+        for (id, m) in batch.validMetersByNode {
+            fetchedUnitsByNode[id] = (m * scale * 100.0).rounded() / 100.0
+        }
+        let failureByNode = Dictionary(uniqueKeysWithValues: batch.failures.map { ($0.nodeID, $0) })
+
+        var rows: [ElevationDiffRow] = []
+        for j in model.junctions {
+            let cat = ElevationSemanticsTable.epanetJunctionCategory(nodeID: j.id, in: model)
+            let isPumpOrValve = (cat == .epanetPumpEndJunction || cat == .epanetValveEndJunction) || ElevationSemanticsTable.isPumpStationNode(j.id, in: model)
+            let pol: ElevationFieldPolicy = isPumpOrValve ? .nonWritableByDefaultOverridable : ElevationSemanticsTable.policy(for: cat, field: .groundElevation)
+            let origin = model.elevationProvenance[j.id]?.origin
+            let label = cat == .epanetPumpEndJunction ? "Pump End Junction" : (cat == .epanetValveEndJunction ? "Valve End Junction" : (isPumpOrValve ? "Pump Station Junction" : "Junction"))
+
+            if origin == .derived {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: derived interpolated node (not sent to source)"
+                ))
+            } else if Self.isAutoVaultJunction(j) {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: nil,
+                    oldOrigin: origin ?? .designed, policy: .neverOverwrite, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: calibrated PRV/booster vault node"
+                ))
+            } else if !ElevationSemanticsTable.canFetchWrite(element: cat, field: .groundElevation, existingOrigin: origin, allowUnknown: true, allowPumpOrValveOverride: true) {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: \(origin?.displayName.lowercased() ?? "manual") origin"
+                ))
+            } else if let fail = failureByNode[j.id] {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Fetch failed: \(fail.reason)"
+                ))
+            } else if let newVal = fetchedUnitsByNode[j.id] {
+                if isPumpOrValve {
+                    rows.append(ElevationDiffRow(
+                        nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: newVal,
+                        oldOrigin: origin, policy: .nonWritableByDefaultOverridable, canApply: false, selectedByDefault: false, isPumpOrValveOverrideable: true,
+                        skipReason: "Protected by default: pump/valve-connected junction (overridable per node with confirmation)"
+                    ))
+                } else if origin == .unknown {
+                    rows.append(ElevationDiffRow(
+                        nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: newVal,
+                        oldOrigin: origin, policy: pol, canApply: true, selectedByDefault: false,
+                        skipReason: "Unknown origin (legacy file) — unselected by default; requires explicit confirmation"
+                    ))
+                } else {
+                    rows.append(ElevationDiffRow(
+                        nodeID: j.id, elementLabel: label, oldValue: j.elevation, newValue: newVal,
+                        oldOrigin: origin, policy: pol, canApply: true, selectedByDefault: true, skipReason: nil
+                    ))
+                }
+            }
+        }
+
+        for r in model.reservoirs {
+            let origin = model.elevationProvenance[r.id]?.origin
+            rows.append(ElevationDiffRow(
+                nodeID: r.id, elementLabel: "Reservoir (Head)", oldValue: r.totalHead, newValue: nil,
+                oldOrigin: origin, policy: .neverOverwrite, canApply: false,
+                skipReason: "Protected: reservoir water level (never overwritten by fetch)"
+            ))
+        }
+        for t in model.tanks {
+            let origin = model.elevationProvenance[t.id]?.origin
+            rows.append(ElevationDiffRow(
+                nodeID: t.id, elementLabel: "Tank (Base Elev)", oldValue: t.elevation, newValue: nil,
+                oldOrigin: origin, policy: .neverOverwrite, canApply: false,
+                skipReason: "Protected: tank base elevation (never overwritten by fetch)"
+            ))
+        }
+
+        let scaleToM = isSI ? 1.0 : 0.3048
+        let spatial = ElevationSpatialAnalysis.analyze(
+            edgeLengthsMeters: model.pipes.map { $0.length * scaleToM },
+            allNodeIDs: model.allNodeIDs,
+            provenance: model.elevationProvenance,
+            sourceResolutionMeters: source.resolutionMeters
         )
-        return outcome.model
+        let prevSource = model.elevationMetadata.sourceName
+        let isSwitch = prevSource != "Unknown" && !prevSource.isEmpty && prevSource != source.name
+
+        return ElevationFetchPreview(
+            source: source,
+            units: units,
+            timestamp: batch.timestamp,
+            rows: rows,
+            failures: batch.failures,
+            medianNodeSpacingMeters: spatial.medianSpacingMeters,
+            spacingBelowSourceResolution: spatial.isBelowSourceResolution,
+            spacingWarning: spatial.warningMessage,
+            hasDerivedData: Self.isDesignedEPANETModel(model, hasDesignResult: model.elevationMetadata.derivedDataStatus != .none),
+            isSourceSwitch: isSwitch,
+            previousSourceName: isSwitch ? prevSource : nil,
+            fetchedValuesByNode: fetchedUnitsByNode
+        )
     }
 
-    /// Populates ground/invert elevations and raw ground provenance on all nodes in a SWMM model using `crs`.
-    public func populateNodeElevations(swmmModel model: SWMMModel, crs: CRSDefinition) async throws -> SWMMModel {
+    /// Builds a full diff preview for a SWMM model without mutating it.
+    /// Only ground (`groundRaw`) is ever considered writable; inverts, rims, depths, outfall inverts,
+    /// derived/interpolated nodes, and non-fetched/non-empty origins are strictly protected (T1, T2, T5).
+    public func previewSWMM(
+        model: SWMMModel,
+        crs: CRSDefinition,
+        sourceID: ElevationSourceID,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async -> ElevationFetchPreview {
         let tf = CoordinateTransform(crs: crs)
         let isSI = model.options.flowUnits.isSI
         let scale = isSI ? 1.0 : 3.280839895
+        let units = isSI ? "m" : "ft"
+        let source = ElevationSourceDescriptor.descriptor(for: sourceID)
+        let insertedIDs = Self.insertedSpacingManholeIDs(in: model)
 
-        var coords: [GeoCoordinate] = []
-        coords.reserveCapacity(model.junctions.count + model.outfalls.count + model.storages.count)
-        for j in model.junctions { coords.append(tf.toWGS84(Point2D(x: j.x, y: j.y))) }
-        for o in model.outfalls { coords.append(tf.toWGS84(Point2D(x: o.x, y: o.y))) }
-        for s in model.storages { coords.append(tf.toWGS84(Point2D(x: s.x, y: s.y))) }
+        var nodesToFetch: [(id: String, coord: GeoCoordinate)] = []
+        for j in model.junctions {
+            let origin = model.elevationProvenance[j.id]?.origin
+            if origin == .derived || insertedIDs.contains(j.id) { continue } // T5: never send interpolated nodes
+            if ElevationSemanticsTable.canFetchWrite(element: .swmmJunction, field: .swmmGround, existingOrigin: origin, allowUnknown: true) {
+                nodesToFetch.append((j.id, tf.toWGS84(Point2D(x: j.x, y: j.y))))
+            }
+        }
+        // Outfalls & storages: groundRaw is optional ground reference; invertElev is NEVER touched by a fetch.
+        for o in model.outfalls {
+            let origin = model.elevationProvenance[o.id]?.origin
+            if ElevationSemanticsTable.canFetchWrite(element: .swmmOutfall, field: .swmmGround, existingOrigin: origin, allowUnknown: true) {
+                nodesToFetch.append((o.id, tf.toWGS84(Point2D(x: o.x, y: o.y))))
+            }
+        }
+        for s in model.storages {
+            let origin = model.elevationProvenance[s.id]?.origin
+            if ElevationSemanticsTable.canFetchWrite(element: .swmmStorage, field: .swmmGround, existingOrigin: origin, allowUnknown: true) {
+                nodesToFetch.append((s.id, tf.toWGS84(Point2D(x: s.x, y: s.y))))
+            }
+        }
 
-        let fetched = try await fetchElevationsWithMetadata(for: coords)
-        var updated = model
-        updated.elevationSource = fetched.sourceName
-        updated.elevationResolutionMeters = fetched.resolutionMeters
-        var offset = 0
-        for i in updated.junctions.indices {
-            let g = (fetched.meters[offset] * scale * 100).rounded() / 100.0
-            updated.junctions[i].groundRaw = g
-            updated.junctions[i].groundDesign = nil
-            updated.junctions[i].invertElev = g
-            offset += 1
+        let batch = await fetchValidatedElevations(nodes: nodesToFetch, sourceID: sourceID, config: config)
+        var fetchedUnitsByNode: [String: Double] = [:]
+        for (id, m) in batch.validMetersByNode {
+            fetchedUnitsByNode[id] = (m * scale * 100.0).rounded() / 100.0
         }
-        for i in updated.outfalls.indices {
-            let g = (fetched.meters[offset] * scale * 100).rounded() / 100.0
-            updated.outfalls[i].groundRaw = g
-            updated.outfalls[i].groundDesign = nil
-            updated.outfalls[i].invertElev = g
-            offset += 1
+        let failureByNode = Dictionary(uniqueKeysWithValues: batch.failures.map { ($0.nodeID, $0) })
+
+        var rows: [ElevationDiffRow] = []
+        for j in model.junctions {
+            let origin = model.elevationProvenance[j.id]?.origin
+            let pol = ElevationSemanticsTable.policy(for: .swmmJunction, field: .swmmGround)
+            let oldVal = j.groundRaw ?? j.effectiveGroundRaw
+            if origin == .derived || insertedIDs.contains(j.id) {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: "Manhole (Ground)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin ?? .derived, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: derived interpolated node (not sent to source)"
+                ))
+            } else if !ElevationSemanticsTable.canFetchWrite(element: .swmmJunction, field: .swmmGround, existingOrigin: origin, allowUnknown: true) {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: "Manhole (Ground)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: \(origin?.displayName.lowercased() ?? "manual") origin"
+                ))
+            } else if let fail = failureByNode[j.id] {
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: "Manhole (Ground)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Fetch failed: \(fail.reason)"
+                ))
+            } else if let newVal = fetchedUnitsByNode[j.id] {
+                let isUnknown = (origin == .unknown)
+                rows.append(ElevationDiffRow(
+                    nodeID: j.id, elementLabel: "Manhole (Ground)", oldValue: oldVal, newValue: newVal,
+                    oldOrigin: origin, policy: pol, canApply: true, selectedByDefault: !isUnknown,
+                    skipReason: isUnknown ? "Unknown origin (legacy file) — unselected by default; requires explicit confirmation" : nil
+                ))
+            }
         }
-        for i in updated.storages.indices {
-            let g = (fetched.meters[offset] * scale * 100).rounded() / 100.0
-            updated.storages[i].groundRaw = g
-            updated.storages[i].groundDesign = nil
-            updated.storages[i].invertElev = g
-            offset += 1
+
+        for o in model.outfalls {
+            let origin = model.elevationProvenance[o.id]?.origin
+            let pol = ElevationSemanticsTable.policy(for: .swmmOutfall, field: .swmmGround)
+            let oldVal = o.groundRaw
+            if !ElevationSemanticsTable.canFetchWrite(element: .swmmOutfall, field: .swmmGround, existingOrigin: origin, allowUnknown: true) {
+                rows.append(ElevationDiffRow(
+                    nodeID: o.id, elementLabel: "Outfall (Ground; Invert Protected)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: \(origin?.displayName.lowercased() ?? "manual") origin"
+                ))
+            } else if let fail = failureByNode[o.id] {
+                rows.append(ElevationDiffRow(
+                    nodeID: o.id, elementLabel: "Outfall (Ground; Invert Protected)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Fetch failed: \(fail.reason)"
+                ))
+            } else if let newVal = fetchedUnitsByNode[o.id] {
+                let isUnknown = (origin == .unknown)
+                rows.append(ElevationDiffRow(
+                    nodeID: o.id, elementLabel: "Outfall (Ground; Invert Protected)", oldValue: oldVal, newValue: newVal,
+                    oldOrigin: origin, policy: pol, canApply: true, selectedByDefault: !isUnknown,
+                    skipReason: isUnknown ? "Unknown origin (legacy file) — unselected by default; requires explicit confirmation" : nil
+                ))
+            }
         }
-        return updated
+
+        for s in model.storages {
+            let origin = model.elevationProvenance[s.id]?.origin
+            let pol = ElevationSemanticsTable.policy(for: .swmmStorage, field: .swmmGround)
+            let oldVal = s.groundRaw
+            if !ElevationSemanticsTable.canFetchWrite(element: .swmmStorage, field: .swmmGround, existingOrigin: origin, allowUnknown: true) {
+                rows.append(ElevationDiffRow(
+                    nodeID: s.id, elementLabel: "Storage (Ground; Invert Protected)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Protected: \(origin?.displayName.lowercased() ?? "manual") origin"
+                ))
+            } else if let fail = failureByNode[s.id] {
+                rows.append(ElevationDiffRow(
+                    nodeID: s.id, elementLabel: "Storage (Ground; Invert Protected)", oldValue: oldVal, newValue: nil,
+                    oldOrigin: origin, policy: pol, canApply: false, selectedByDefault: false,
+                    skipReason: "Fetch failed: \(fail.reason)"
+                ))
+            } else if let newVal = fetchedUnitsByNode[s.id] {
+                let isUnknown = (origin == .unknown)
+                rows.append(ElevationDiffRow(
+                    nodeID: s.id, elementLabel: "Storage (Ground; Invert Protected)", oldValue: oldVal, newValue: newVal,
+                    oldOrigin: origin, policy: pol, canApply: true, selectedByDefault: !isUnknown,
+                    skipReason: isUnknown ? "Unknown origin (legacy file) — unselected by default; requires explicit confirmation" : nil
+                ))
+            }
+        }
+
+        let scaleToM = isSI ? 1.0 : 0.3048
+        let spatial = ElevationSpatialAnalysis.analyze(
+            edgeLengthsMeters: model.conduits.map { $0.length * scaleToM },
+            allNodeIDs: model.allNodeIDs,
+            provenance: model.elevationProvenance,
+            sourceResolutionMeters: source.resolutionMeters
+        )
+        let prevSource = model.elevationMetadata.sourceName != "Unknown" ? model.elevationMetadata.sourceName : model.elevationSource
+        let isSwitch = prevSource != "Unknown" && !prevSource.isEmpty && prevSource != source.name
+
+        return ElevationFetchPreview(
+            source: source,
+            units: units,
+            timestamp: batch.timestamp,
+            rows: rows,
+            failures: batch.failures,
+            medianNodeSpacingMeters: spatial.medianSpacingMeters,
+            spacingBelowSourceResolution: spatial.isBelowSourceResolution,
+            spacingWarning: spatial.warningMessage,
+            hasDerivedData: Self.isDesignedSWMMModel(model, hasDesignResult: model.elevationMetadata.derivedDataStatus != .none),
+            isSourceSwitch: isSwitch,
+            previousSourceName: isSwitch ? prevSource : nil,
+            fetchedValuesByNode: fetchedUnitsByNode
+        )
     }
 
-    // MARK: - T1: Post-Design Elevation Guard & Safe Update Policies
+    // MARK: - T3 & T4: Apply Preview with Explicit Outcome & One-Step Undo
+
+    public struct EPANETElevationApplyResult: Sendable {
+        public let model: NetworkModel
+        public let undoSnapshot: EPANETElevationUndoSnapshot
+        public let designResult: EPANETAutoDesignResult?
+        public let wasBlocked: Bool
+        public let appliedCount: Int
+        public let failures: [ElevationFetchFailure]
+        public let message: String
+    }
+
+    public struct SWMMElevationApplyResult: Sendable {
+        public let model: SWMMModel
+        public let undoSnapshot: SWMMElevationUndoSnapshot
+        public let designResult: SWMMAutoDesignResult?
+        public let wasBlocked: Bool
+        public let appliedCount: Int
+        public let failures: [ElevationFetchFailure]
+        public let message: String
+    }
+
+    /// Applies an `ElevationFetchPreview` to an EPANET model, honoring `selectedNodeIDs` (nil = Apply All),
+    /// explicit T4 `outcome`, `allowOverwriteUnknown` confirmation for legacy `.unknown`-origin nodes,
+    /// per-node `overridePumpOrValveNodeIDs`, and returning a one-step `undoSnapshot` (T1–T7).
+    public static func applyEPANETPreview(
+        _ preview: ElevationFetchPreview,
+        to current: NetworkModel,
+        selectedNodeIDs: Set<String>? = nil,
+        outcome: ElevationDerivedDataOutcome = .updateGroundMarkStale,
+        standard: DesignStandard = .ilbank,
+        allowOverwriteUnknown: Bool = false,
+        overridePumpOrValveNodeIDs: Set<String> = []
+    ) -> EPANETElevationApplyResult {
+        let undo = EPANETElevationUndoSnapshot(model: current)
+        if preview.hasDerivedData && outcome == .block {
+            return EPANETElevationApplyResult(
+                model: current,
+                undoSnapshot: undo,
+                designResult: nil,
+                wasBlocked: true,
+                appliedCount: 0,
+                failures: preview.failures,
+                message: "Elevation update blocked by engineer selection (existing derived data preserved)."
+            )
+        }
+
+        let defaultApplyAllIDs = (allowOverwriteUnknown ? preview.applicableNodeIDs : preview.defaultSelectedNodeIDs).union(overridePumpOrValveNodeIDs)
+        let targetIDs = selectedNodeIDs ?? defaultApplyAllIDs
+        let rowMap = Dictionary(uniqueKeysWithValues: preview.rows.filter { ($0.canApply || ($0.isPumpOrValveOverrideable && overridePumpOrValveNodeIDs.contains($0.nodeID))) && targetIDs.contains($0.nodeID) }.map { ($0.nodeID, $0) })
+
+        var updated = current
+        var applied = 0
+
+        for i in updated.junctions.indices {
+            let id = updated.junctions[i].id
+            guard let row = rowMap[id], let newVal = row.newValue else { continue }
+            let cat = ElevationSemanticsTable.epanetJunctionCategory(nodeID: id, in: updated)
+            let isPumpOrValve = (cat == .epanetPumpEndJunction || cat == .epanetValveEndJunction) || ElevationSemanticsTable.isPumpStationNode(id, in: updated)
+            let existingOrigin = updated.elevationProvenance[id]?.origin
+            let allowOverride = overridePumpOrValveNodeIDs.contains(id)
+            if isPumpOrValve && !allowOverride { continue }
+            guard ElevationSemanticsTable.canFetchWrite(
+                element: cat,
+                field: .groundElevation,
+                existingOrigin: existingOrigin,
+                allowUnknown: allowOverwriteUnknown,
+                allowPumpOrValveOverride: allowOverride
+            ) else {
+                continue
+            }
+            updated.junctions[i].elevation = newVal
+            updated.elevationProvenance[id] = ElevationProvenance(
+                value: newVal,
+                rawFetchedValue: newVal,
+                origin: .fetched,
+                sourceName: preview.source.name,
+                sourceResolutionMeters: preview.source.resolutionMeters,
+                verticalReference: preview.source.verticalReference,
+                units: preview.units,
+                timestamp: preview.timestamp
+            )
+            applied += 1
+        }
+
+        // Reservoirs & Tanks are NEVER modified by a fetch (T1).
+
+        // Update project metadata (T6, T7, T9)
+        updated.elevationMetadata.sourceID = preview.source.id.rawValue
+        updated.elevationMetadata.sourceName = preview.source.name
+        updated.elevationMetadata.sourceResolutionMeters = preview.source.resolutionMeters
+        updated.elevationMetadata.verticalReference = preview.source.verticalReference
+        updated.elevationMetadata.isSurfaceModel = preview.source.isSurfaceModel
+        updated.elevationMetadata.elevationUnits = preview.units
+        updated.elevationMetadata.lastFetchTimestamp = preview.timestamp
+        updated.elevationMetadata.failedFetches = preview.failures
+        updated.elevationMetadata.medianNodeSpacingMeters = preview.medianNodeSpacingMeters
+        updated.elevationMetadata.spacingBelowSourceResolution = preview.spacingBelowSourceResolution
+
+        if preview.hasDerivedData && applied > 0 {
+            switch outcome {
+            case .block:
+                break
+            case .updateGroundMarkStale:
+                updated.elevationMetadata.derivedDataStatus = .stale
+                updated.elevationMetadata.derivedDataTimestamp = preview.timestamp
+            case .applyAndRerun:
+                let redesigned = NetworkAutoDesigner().autoDesignEPANET(model: updated, standard: standard)
+                var finalModel = redesigned.model
+                finalModel.elevationMetadata.derivedDataStatus = .recomputed
+                finalModel.elevationMetadata.derivedDataTimestamp = ElevationTimestamp.nowISO8601()
+                return EPANETElevationApplyResult(
+                    model: finalModel,
+                    undoSnapshot: undo,
+                    designResult: redesigned,
+                    wasBlocked: false,
+                    appliedCount: applied,
+                    failures: preview.failures,
+                    message: "Applied \(applied) ground elevation(s) from \(preview.source.name) and re-ran \(standard.shortName) Auto-Design (recomputed)."
+                )
+            }
+        }
+
+        let staleNote = (updated.elevationMetadata.derivedDataStatus == .stale) ? " Derived data marked stale." : ""
+        return EPANETElevationApplyResult(
+            model: updated,
+            undoSnapshot: undo,
+            designResult: nil,
+            wasBlocked: false,
+            appliedCount: applied,
+            failures: preview.failures,
+            message: "Applied \(applied) junction ground elevation(s) from \(preview.source.name) (\(Int(preview.source.resolutionMeters)) m).\(staleNote)"
+        )
+    }
+
+    /// Applies an `ElevationFetchPreview` to a SWMM model, honoring `selectedNodeIDs`, explicit T4 `outcome`,
+    /// preserving all SWMM inverts/rims/depths/outfall inverts (T1), re-interpolating `.derived` nodes (T5),
+    /// and returning a one-step `undoSnapshot` (T3).
+    public static func applySWMMPreview(
+        _ preview: ElevationFetchPreview,
+        to current: SWMMModel,
+        selectedNodeIDs: Set<String>? = nil,
+        outcome: ElevationDerivedDataOutcome = .updateGroundMarkStale,
+        standard: DesignStandard = .ilbank,
+        allowOverwriteUnknown: Bool = false
+    ) -> SWMMElevationApplyResult {
+        let undo = SWMMElevationUndoSnapshot(model: current)
+        if preview.hasDerivedData && outcome == .block {
+            return SWMMElevationApplyResult(
+                model: current,
+                undoSnapshot: undo,
+                designResult: nil,
+                wasBlocked: true,
+                appliedCount: 0,
+                failures: preview.failures,
+                message: "Elevation update blocked by engineer selection (existing graded inverts and derived data preserved)."
+            )
+        }
+
+        let targetIDs = selectedNodeIDs ?? (allowOverwriteUnknown ? preview.applicableNodeIDs : preview.defaultSelectedNodeIDs)
+        let applicableMap = Dictionary(uniqueKeysWithValues: preview.rows.filter { $0.canApply && targetIDs.contains($0.nodeID) }.map { ($0.nodeID, $0) })
+
+        var updated = current
+        var applied = 0
+        var derivedIDs = Self.insertedSpacingManholeIDs(in: updated)
+        for (id, p) in updated.elevationProvenance where p.origin == .derived {
+            derivedIDs.insert(id)
+        }
+
+        var baseGround: [String: Double] = [:]
+
+        for i in updated.junctions.indices {
+            let id = updated.junctions[i].id
+            if derivedIDs.contains(id) {
+                baseGround[id] = updated.junctions[i].effectiveGroundRaw
+                continue
+            }
+            if let row = applicableMap[id], let newVal = row.newValue,
+               ElevationSemanticsTable.canFetchWrite(element: .swmmJunction, field: .swmmGround, existingOrigin: updated.elevationProvenance[id]?.origin, allowUnknown: allowOverwriteUnknown) {
+                updated.junctions[i].groundRaw = newVal
+                updated.elevationProvenance[id] = ElevationProvenance(
+                    value: newVal,
+                    rawFetchedValue: newVal,
+                    origin: .fetched,
+                    sourceName: preview.source.name,
+                    sourceResolutionMeters: preview.source.resolutionMeters,
+                    verticalReference: preview.source.verticalReference,
+                    units: preview.units,
+                    timestamp: preview.timestamp
+                )
+                baseGround[id] = newVal
+                applied += 1
+            } else {
+                baseGround[id] = updated.junctions[i].effectiveGroundRaw
+            }
+        }
+
+        // Outfalls & Storages: NEVER modify invertElev or maxDepth; only record groundRaw when allowed.
+        for i in updated.outfalls.indices {
+            let id = updated.outfalls[i].id
+            if let row = applicableMap[id], let newVal = row.newValue,
+               ElevationSemanticsTable.canFetchWrite(element: .swmmOutfall, field: .swmmGround, existingOrigin: updated.elevationProvenance[id]?.origin, allowUnknown: allowOverwriteUnknown) {
+                updated.outfalls[i].groundRaw = newVal
+                updated.elevationProvenance[id] = ElevationProvenance(
+                    value: newVal,
+                    rawFetchedValue: newVal,
+                    origin: .fetched,
+                    sourceName: preview.source.name,
+                    sourceResolutionMeters: preview.source.resolutionMeters,
+                    verticalReference: preview.source.verticalReference,
+                    units: preview.units,
+                    timestamp: preview.timestamp
+                )
+                baseGround[id] = newVal
+                applied += 1
+            } else {
+                baseGround[id] = updated.outfalls[i].effectiveGroundRaw
+            }
+        }
+
+        for i in updated.storages.indices {
+            let id = updated.storages[i].id
+            if let row = applicableMap[id], let newVal = row.newValue,
+               ElevationSemanticsTable.canFetchWrite(element: .swmmStorage, field: .swmmGround, existingOrigin: updated.elevationProvenance[id]?.origin, allowUnknown: allowOverwriteUnknown) {
+                updated.storages[i].groundRaw = newVal
+                updated.elevationProvenance[id] = ElevationProvenance(
+                    value: newVal,
+                    rawFetchedValue: newVal,
+                    origin: .fetched,
+                    sourceName: preview.source.name,
+                    sourceResolutionMeters: preview.source.resolutionMeters,
+                    verticalReference: preview.source.verticalReference,
+                    units: preview.units,
+                    timestamp: preview.timestamp
+                )
+                baseGround[id] = newVal
+                applied += 1
+            } else {
+                baseGround[id] = updated.storages[i].effectiveGroundRaw
+            }
+        }
+
+        // T5: Re-interpolate derived/subdivided nodes along chainage without ever sending them to the elevation source.
+        if !derivedIDs.isEmpty {
+            interpolateInsertedNodesGroundRaw(&updated, insertedIDs: derivedIDs, baseGround: baseGround, units: preview.units, timestamp: preview.timestamp)
+        }
+
+        // Update project metadata
+        updated.elevationSource = preview.source.name
+        updated.elevationResolutionMeters = preview.source.resolutionMeters
+        updated.elevationMetadata.sourceID = preview.source.id.rawValue
+        updated.elevationMetadata.sourceName = preview.source.name
+        updated.elevationMetadata.sourceResolutionMeters = preview.source.resolutionMeters
+        updated.elevationMetadata.verticalReference = preview.source.verticalReference
+        updated.elevationMetadata.isSurfaceModel = preview.source.isSurfaceModel
+        updated.elevationMetadata.elevationUnits = preview.units
+        updated.elevationMetadata.lastFetchTimestamp = preview.timestamp
+        updated.elevationMetadata.failedFetches = preview.failures
+        updated.elevationMetadata.medianNodeSpacingMeters = preview.medianNodeSpacingMeters
+        updated.elevationMetadata.spacingBelowSourceResolution = preview.spacingBelowSourceResolution
+
+        if preview.hasDerivedData && applied > 0 {
+            switch outcome {
+            case .block:
+                break
+            case .updateGroundMarkStale:
+                updated.elevationMetadata.derivedDataStatus = .stale
+                updated.elevationMetadata.derivedDataTimestamp = preview.timestamp
+            case .applyAndRerun:
+                let redesigned = NetworkAutoDesigner().autoDesignSWMM(model: updated, standard: standard)
+                var finalModel = redesigned.model
+                finalModel.elevationMetadata.derivedDataStatus = .recomputed
+                finalModel.elevationMetadata.derivedDataTimestamp = ElevationTimestamp.nowISO8601()
+                return SWMMElevationApplyResult(
+                    model: finalModel,
+                    undoSnapshot: undo,
+                    designResult: redesigned,
+                    wasBlocked: false,
+                    appliedCount: applied,
+                    failures: preview.failures,
+                    message: "Applied \(applied) ground elevation(s) from \(preview.source.name) and re-ran \(standard.shortName) SWMM Auto-Design (recomputed)."
+                )
+            }
+        }
+
+        let staleNote = (updated.elevationMetadata.derivedDataStatus == .stale) ? " Derived data marked stale." : ""
+        return SWMMElevationApplyResult(
+            model: updated,
+            undoSnapshot: undo,
+            designResult: nil,
+            wasBlocked: false,
+            appliedCount: applied,
+            failures: preview.failures,
+            message: "Applied \(applied) SWMM ground elevation(s) from \(preview.source.name) without modifying inverts/rims/depths.\(staleNote)"
+        )
+    }
+
+    // MARK: - Hardened Convenience Population Methods (OSM Builder / Imports)
+
+    /// Fetches raw DEM ground elevations per writable EPANET junction in model units (`m` or `ft`).
+    public func fetchNodeGroundElevations(
+        model: NetworkModel,
+        crs: CRSDefinition,
+        sourceID: ElevationSourceID? = nil,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async throws -> (groundByNode: [String: Double], sourceName: String, resolutionMeters: Double) {
+        let sid = sourceID ?? resolvedSourceID(for: config)
+        let preview = await previewEPANET(model: model, crs: crs, sourceID: sid, config: config)
+        return (preview.fetchedValuesByNode, preview.source.name, preview.source.resolutionMeters)
+    }
+
+    /// Populates ground elevations on writable junctions in `model` using `crs` (T1, T2, T5, T7).
+    /// Never overwrites reservoir totalHead, tank elevation/levels, or manual/derived elevations.
+    public func populateNodeElevations(
+        model: NetworkModel,
+        crs: CRSDefinition,
+        sourceID: ElevationSourceID? = nil,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async throws -> NetworkModel {
+        let sid = sourceID ?? resolvedSourceID(for: config)
+        let preview = await previewEPANET(model: model, crs: crs, sourceID: sid, config: config)
+        return Self.applyEPANETPreview(preview, to: model, outcome: .updateGroundMarkStale).model
+    }
+
+    /// Populates ground elevations (`groundRaw`) and provenance on writable SWMM nodes using `crs` (T1, T2, T5, T7).
+    /// Never overwrites SWMM invertElev, rimElev, maxDepth, or outfall invert.
+    public func populateNodeElevations(
+        swmmModel model: SWMMModel,
+        crs: CRSDefinition,
+        sourceID: ElevationSourceID? = nil,
+        config: MapAPIConfiguration = MapAPISettingsStore.current
+    ) async throws -> SWMMModel {
+        let sid = sourceID ?? resolvedSourceID(for: config)
+        let preview = await previewSWMM(model: model, crs: crs, sourceID: sid, config: config)
+        return Self.applySWMMPreview(preview, to: model, outcome: .updateGroundMarkStale).model
+    }
+
+    // MARK: - Post-Design Detection & Legacy-Compatible Static Helpers
 
     public static func isDesignedSWMMModel(_ model: SWMMModel, hasDesignResult: Bool = false) -> Bool {
         if hasDesignResult { return true }
+        if model.elevationMetadata.derivedDataStatus != .none { return true }
         if model.junctions.contains(where: { $0.groundDesign != nil }) { return true }
         if model.conduits.contains(where: { $0.outOffset > 0.05 || $0.inOffset > 0.05 }) { return true }
         return false
     }
 
-    /// Identifies spacing-inserted intermediate manholes (degree-2 MH-* nodes with zero inflow).
+    /// Identifies spacing-inserted intermediate manholes (degree-2 MH-* nodes with zero inflow, or origin == .derived).
     public static func insertedSpacingManholeIDs(in model: SWMMModel) -> Set<String> {
         var deg: [String: Int] = [:]
         for c in model.conduits {
@@ -271,13 +1020,18 @@ public struct ElevationService: Sendable {
             deg[c.toNode, default: 0] += 1
         }
         var out: Set<String> = []
-        for j in model.junctions where j.id.hasPrefix("MH-") && abs(j.baseInflow) < 1e-6 && (deg[j.id] ?? 0) == 2 {
-            out.insert(j.id)
+        for j in model.junctions {
+            if model.elevationProvenance[j.id]?.origin == .derived {
+                out.insert(j.id)
+            } else if j.id.hasPrefix("MH-") && abs(j.baseInflow) < 1e-6 && (deg[j.id] ?? 0) == 2 {
+                out.insert(j.id)
+            }
         }
         return out
     }
 
-    /// Applies fetched DEM ground elevations to a SWMM model safely under the chosen post-design policy (T1).
+    /// Applies fetched DEM ground elevations to a SWMM model safely under the chosen post-design policy.
+    /// Enforces T1 (never overwrites inverts on updateGroundOnly), T2 (origin protection), T4 (stale/recomputed), T5 (interpolated nodes).
     public static func applyFetchedSWMMElevations(
         to current: SWMMModel,
         fetchedGroundByNode: [String: Double],
@@ -297,63 +1051,35 @@ public struct ElevationService: Sendable {
             )
         }
 
+        let ts = ElevationTimestamp.nowISO8601()
+        let units = current.options.flowUnits.isSI ? "m" : "ft"
+        let desc = ElevationSourceDescriptor.descriptor(matchingName: sourceName)
         let insertedIDs = insertedSpacingManholeIDs(in: current)
         var updated = current
         updated.elevationSource = sourceName
         updated.elevationResolutionMeters = resolutionMeters
+        updated.elevationMetadata.sourceName = sourceName
+        updated.elevationMetadata.sourceResolutionMeters = resolutionMeters
+        updated.elevationMetadata.verticalReference = desc?.verticalReference
+        updated.elevationMetadata.isSurfaceModel = desc?.isSurfaceModel
+        updated.elevationMetadata.elevationUnits = units
+        updated.elevationMetadata.lastFetchTimestamp = ts
 
-        if designed && policy == .updateOriginalAndInterpolate {
-            var origGround: [String: Double] = [:]
-            for i in updated.junctions.indices {
-                let id = updated.junctions[i].id
-                if !insertedIDs.contains(id), let g = fetchedGroundByNode[id] {
-                    let rg = (g * 100.0).rounded() / 100.0
-                    updated.junctions[i].groundRaw = rg
-                    origGround[id] = rg
-                } else {
-                    origGround[id] = updated.junctions[i].effectiveGroundRaw
-                }
-            }
-            for i in updated.outfalls.indices {
-                let id = updated.outfalls[i].id
-                if let g = fetchedGroundByNode[id] {
-                    let rg = (g * 100.0).rounded() / 100.0
-                    updated.outfalls[i].groundRaw = rg
-                    origGround[id] = rg
-                } else {
-                    origGround[id] = updated.outfalls[i].effectiveGroundRaw
-                }
-            }
-            for i in updated.storages.indices {
-                let id = updated.storages[i].id
-                if let g = fetchedGroundByNode[id] {
-                    let rg = (g * 100.0).rounded() / 100.0
-                    updated.storages[i].groundRaw = rg
-                    origGround[id] = rg
-                } else {
-                    origGround[id] = updated.storages[i].effectiveGroundRaw
-                }
-            }
-            interpolateInsertedNodesGroundRaw(&updated, insertedIDs: insertedIDs, baseGround: origGround)
-            return SWMMPostDesignElevationResult(
-                model: updated,
-                designResult: nil,
-                wasBlocked: false,
-                message: "Updated raw ground on original nodes from \(sourceName) while preserving graded inverts and interpolated MH-* nodes."
-            )
-        }
-
-        // Either ungraded model OR explicit .resetAndRedesign
-        let cover = updated.options.flowUnits.isSI ? 2.5 : 8.0
         var origGround: [String: Double] = [:]
         for i in updated.junctions.indices {
             let id = updated.junctions[i].id
-            if (!designed || !insertedIDs.contains(id)), let g = fetchedGroundByNode[id] {
+            let origin = updated.elevationProvenance[id]?.origin
+            if !insertedIDs.contains(id),
+               ElevationSemanticsTable.canFetchWrite(element: .swmmJunction, field: .swmmGround, existingOrigin: origin),
+               let g = fetchedGroundByNode[id],
+               case .success = ElevationValidation.validate(rawMeters: g, source: desc ?? .openMeteoGLO90) {
                 let rg = (g * 100.0).rounded() / 100.0
                 updated.junctions[i].groundRaw = rg
-                updated.junctions[i].groundDesign = nil
-                updated.junctions[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
-                updated.junctions[i].maxDepth = cover
+                updated.elevationProvenance[id] = ElevationProvenance(
+                    value: rg, rawFetchedValue: rg, origin: .fetched,
+                    sourceName: sourceName, sourceResolutionMeters: resolutionMeters,
+                    verticalReference: desc?.verticalReference, units: units, timestamp: ts
+                )
                 origGround[id] = rg
             } else {
                 origGround[id] = updated.junctions[i].effectiveGroundRaw
@@ -361,47 +1087,66 @@ public struct ElevationService: Sendable {
         }
         for i in updated.outfalls.indices {
             let id = updated.outfalls[i].id
-            if let g = fetchedGroundByNode[id] {
+            let origin = updated.elevationProvenance[id]?.origin
+            if ElevationSemanticsTable.canFetchWrite(element: .swmmOutfall, field: .swmmGround, existingOrigin: origin),
+               let g = fetchedGroundByNode[id],
+               case .success = ElevationValidation.validate(rawMeters: g, source: desc ?? .openMeteoGLO90) {
                 let rg = (g * 100.0).rounded() / 100.0
                 updated.outfalls[i].groundRaw = rg
-                updated.outfalls[i].groundDesign = nil
-                updated.outfalls[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
+                updated.elevationProvenance[id] = ElevationProvenance(
+                    value: rg, rawFetchedValue: rg, origin: .fetched,
+                    sourceName: sourceName, sourceResolutionMeters: resolutionMeters,
+                    verticalReference: desc?.verticalReference, units: units, timestamp: ts
+                )
                 origGround[id] = rg
+            } else {
+                origGround[id] = updated.outfalls[i].effectiveGroundRaw
             }
         }
         for i in updated.storages.indices {
             let id = updated.storages[i].id
-            if let g = fetchedGroundByNode[id] {
+            let origin = updated.elevationProvenance[id]?.origin
+            if ElevationSemanticsTable.canFetchWrite(element: .swmmStorage, field: .swmmGround, existingOrigin: origin),
+               let g = fetchedGroundByNode[id],
+               case .success = ElevationValidation.validate(rawMeters: g, source: desc ?? .openMeteoGLO90) {
                 let rg = (g * 100.0).rounded() / 100.0
                 updated.storages[i].groundRaw = rg
-                updated.storages[i].groundDesign = nil
-                updated.storages[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
-                updated.storages[i].maxDepth = max(cover, 3.0)
+                updated.elevationProvenance[id] = ElevationProvenance(
+                    value: rg, rawFetchedValue: rg, origin: .fetched,
+                    sourceName: sourceName, sourceResolutionMeters: resolutionMeters,
+                    verticalReference: desc?.verticalReference, units: units, timestamp: ts
+                )
                 origGround[id] = rg
+            } else {
+                origGround[id] = updated.storages[i].effectiveGroundRaw
             }
         }
-        if designed && !insertedIDs.isEmpty {
-            interpolateInsertedNodesGroundRaw(&updated, insertedIDs: insertedIDs, baseGround: origGround)
-            for i in updated.junctions.indices where insertedIDs.contains(updated.junctions[i].id) {
-                let rg = updated.junctions[i].effectiveGroundRaw
-                updated.junctions[i].groundDesign = nil
-                updated.junctions[i].invertElev = ((rg - cover) * 100.0).rounded() / 100.0
-                updated.junctions[i].maxDepth = cover
-            }
+
+        if !insertedIDs.isEmpty {
+            interpolateInsertedNodesGroundRaw(&updated, insertedIDs: insertedIDs, baseGround: origGround, units: units, timestamp: ts)
         }
-        for i in updated.conduits.indices {
-            updated.conduits[i].inOffset = 0
-            updated.conduits[i].outOffset = 0
+
+        if designed && policy == .updateOriginalAndInterpolate {
+            updated.elevationMetadata.derivedDataStatus = .stale
+            updated.elevationMetadata.derivedDataTimestamp = ts
+            return SWMMPostDesignElevationResult(
+                model: updated,
+                designResult: nil,
+                wasBlocked: false,
+                message: "Updated raw ground on original nodes from \(sourceName) while preserving graded inverts and interpolated MH-* nodes. Derived data marked stale."
+            )
         }
-        OSMNetworkBuilder.orientSWMMConduitsDownhill(&updated)
 
         if designed && policy == .resetAndRedesign {
             let redesigned = NetworkAutoDesigner().autoDesignSWMM(model: updated, standard: standard)
+            var finalModel = redesigned.model
+            finalModel.elevationMetadata.derivedDataStatus = .recomputed
+            finalModel.elevationMetadata.derivedDataTimestamp = ElevationTimestamp.nowISO8601()
             return SWMMPostDesignElevationResult(
-                model: redesigned.model,
+                model: finalModel,
                 designResult: redesigned,
                 wasBlocked: false,
-                message: "Updated elevations from \(sourceName) and re-ran \(standard.shortName) Auto-Design."
+                message: "Updated elevations from \(sourceName) and re-ran \(standard.shortName) Auto-Design (recomputed)."
             )
         }
 
@@ -409,14 +1154,16 @@ public struct ElevationService: Sendable {
             model: updated,
             designResult: nil,
             wasBlocked: false,
-            message: "Updated SWMM terrain elevations from \(sourceName) (\(String(format: "%.1f", cover)) \(updated.options.flowUnits.isSI ? "m" : "ft") cover) & oriented downhill."
+            message: "Updated SWMM ground elevations from \(sourceName) without modifying inverts, rims, or depths."
         )
     }
 
-    private static func interpolateInsertedNodesGroundRaw(
+    public static func interpolateInsertedNodesGroundRaw(
         _ model: inout SWMMModel,
         insertedIDs: Set<String>,
-        baseGround: [String: Double]
+        baseGround: [String: Double],
+        units: String = "m",
+        timestamp: String = ElevationTimestamp.nowISO8601()
     ) {
         guard !insertedIDs.isEmpty else { return }
         var adj: [String: [(neighbor: String, length: Double)]] = [:]
@@ -469,15 +1216,29 @@ public struct ElevationService: Sendable {
         }
 
         for i in model.junctions.indices {
-            if let g = interpGround[model.junctions[i].id] {
+            let id = model.junctions[i].id
+            if let g = interpGround[id] {
                 model.junctions[i].groundRaw = g
+                let existingRaw = model.elevationProvenance[id]?.rawFetchedValue
+                model.elevationProvenance[id] = ElevationProvenance(
+                    value: g,
+                    rawFetchedValue: existingRaw,
+                    origin: .derived,
+                    sourceName: model.elevationMetadata.sourceName == "Unknown" ? nil : model.elevationMetadata.sourceName,
+                    sourceResolutionMeters: model.elevationMetadata.sourceResolutionMeters > 0 ? model.elevationMetadata.sourceResolutionMeters : nil,
+                    verticalReference: model.elevationMetadata.verticalReference,
+                    units: units,
+                    timestamp: timestamp
+                )
             }
         }
     }
-    // MARK: - E3: EPANET Post-Design Elevation Guard (Preserve Reservoir HGL, Elevated Tanks & PRV/Booster Vaults)
+
+    // MARK: - EPANET Post-Design Guard & Legacy-Compatible Static Helper
 
     public static func isDesignedEPANETModel(_ model: NetworkModel, hasDesignResult: Bool = false) -> Bool {
         if hasDesignResult { return true }
+        if model.elevationMetadata.derivedDataStatus != .none { return true }
         if model.valves.contains(where: { $0.description.lowercased().contains("auto-placed") || $0.id.hasPrefix("PRV-") }) { return true }
         if model.pumps.contains(where: { $0.description.lowercased().contains("auto-placed") || $0.id.hasPrefix("PMP-BOOST-") }) { return true }
         if model.tanks.contains(where: { $0.description.lowercased().contains("auto-placed") || $0.id.hasPrefix("T-HILL-") }) { return true }
@@ -490,9 +1251,8 @@ public struct ElevationService: Sendable {
             || j.description.lowercased().contains("auto-placed")
     }
 
-    /// Applies fetched DEM ground elevations to an EPANET model safely under the chosen post-design policy (E3).
-    /// Never collapses Reservoir totalHead to bare ground (which would zero out system pressure), never drops
-    /// elevated water towers to ground, and never overwrites calibrated PRV/Booster vault elevations with DEM noise.
+    /// Applies fetched DEM ground elevations to an EPANET model strictly obeying T1–T5:
+    /// Never writes reservoir totalHead, never writes tank elevation or levels, never overwrites manual/derived junctions.
     public static func applyFetchedEPANETElevations(
         to current: NetworkModel,
         fetchedGroundByNode: [String: Double],
@@ -512,62 +1272,69 @@ public struct ElevationService: Sendable {
             )
         }
 
-        let isSI = current.hydraulics.flowUnits.isSI
-        let lenScale = isSI ? 1.0 : 3.280839895
-        let defaultHeadOffset = 35.0 * lenScale // 35 m (~115 ft) default supply head above ground when reservoir had no head
-
+        let ts = ElevationTimestamp.nowISO8601()
+        let units = current.hydraulics.flowUnits.isSI ? "m" : "ft"
+        let desc = ElevationSourceDescriptor.descriptor(matchingName: sourceName)
         var updated = current
         var updatedJunctions = 0
 
-        // 1. Update regular demand/street junctions from DEM; skip auto-placed PRV/booster vault junctions
         for i in updated.junctions.indices {
             let j = updated.junctions[i]
             if isAutoVaultJunction(j) { continue }
-            if let g = fetchedGroundByNode[j.id] {
-                updated.junctions[i].elevation = (g * 100.0).rounded() / 100.0
+            let cat = ElevationSemanticsTable.epanetJunctionCategory(nodeID: j.id, in: updated)
+            let existingOrigin = updated.elevationProvenance[j.id]?.origin
+            guard ElevationSemanticsTable.canFetchWrite(element: cat, field: .groundElevation, existingOrigin: existingOrigin) else {
+                continue
+            }
+            if let g = fetchedGroundByNode[j.id], case .success = ElevationValidation.validate(rawMeters: g, source: desc ?? .openMeteoGLO90) {
+                let rounded = (g * 100.0).rounded() / 100.0
+                updated.junctions[i].elevation = rounded
+                updated.elevationProvenance[j.id] = ElevationProvenance(
+                    value: rounded,
+                    rawFetchedValue: rounded,
+                    origin: .fetched,
+                    sourceName: sourceName,
+                    sourceResolutionMeters: resolutionMeters,
+                    verticalReference: desc?.verticalReference,
+                    units: units,
+                    timestamp: ts
+                )
                 updatedJunctions += 1
             }
         }
 
-        // 2. Tanks: preserve elevated tower height (if tank already sits above ground, keep its elevated base!)
-        for i in updated.tanks.indices {
-            let t = updated.tanks[i]
-            if t.description.lowercased().contains("auto-placed") || t.id.hasPrefix("T-HILL-") { continue }
-            if let g = fetchedGroundByNode[t.id] {
-                if t.elevation <= 0.01 || t.elevation < g {
-                    updated.tanks[i].elevation = (g * 100.0).rounded() / 100.0
-                }
-            }
-        }
+        // T1: Tanks and Reservoirs are NEVER written by a fetch.
 
-        // 3. Reservoirs: NEVER overwrite totalHead with bare ground elevation!
-        //    Keep existing HGL if it sits above the new ground; otherwise lift to ground + 35 m.
-        let maxJunctionGround = updated.junctions.filter { !isAutoVaultJunction($0) }.map(\.elevation).max() ?? 0.0
-        for i in updated.reservoirs.indices {
-            let r = updated.reservoirs[i]
-            if let g = fetchedGroundByNode[r.id] {
-                let minSafeHGL = ((max(g, maxJunctionGround) + defaultHeadOffset) * 100.0).rounded() / 100.0
-                if policy == .resetAndRedesign || r.totalHead <= g + 1.0 * lenScale {
-                    updated.reservoirs[i].totalHead = max(r.totalHead, minSafeHGL)
-                }
-            }
-        }
+        updated.elevationMetadata.sourceName = sourceName
+        updated.elevationMetadata.sourceResolutionMeters = resolutionMeters
+        updated.elevationMetadata.verticalReference = desc?.verticalReference
+        updated.elevationMetadata.isSurfaceModel = desc?.isSurfaceModel
+        updated.elevationMetadata.elevationUnits = units
+        updated.elevationMetadata.lastFetchTimestamp = ts
 
         if designed && policy == .resetAndRedesign {
             let redesigned = NetworkAutoDesigner().autoDesignEPANET(model: updated, standard: standard)
+            var finalModel = redesigned.model
+            finalModel.elevationMetadata.derivedDataStatus = .recomputed
+            finalModel.elevationMetadata.derivedDataTimestamp = ElevationTimestamp.nowISO8601()
             return EPANETPostDesignElevationResult(
-                model: redesigned.model,
+                model: finalModel,
                 designResult: redesigned,
                 wasBlocked: false,
-                message: "Updated junction ground elevations from \(sourceName) and re-ran \(standard.shortName) Water Auto-Design."
+                message: "Updated junction ground elevations from \(sourceName) and re-ran \(standard.shortName) Water Auto-Design (recomputed)."
             )
+        }
+
+        if designed && updatedJunctions > 0 {
+            updated.elevationMetadata.derivedDataStatus = .stale
+            updated.elevationMetadata.derivedDataTimestamp = ts
         }
 
         return EPANETPostDesignElevationResult(
             model: updated,
             designResult: nil,
             wasBlocked: false,
-            message: "Updated elevations for \(updatedJunctions) junction(s) from \(sourceName) while preserving reservoir HGL, elevated tanks & PRV/booster vaults."
+            message: "Updated elevations for \(updatedJunctions) junction(s) from \(sourceName) while preserving reservoir HGL, tanks & PRV/booster vaults."
         )
     }
 }
