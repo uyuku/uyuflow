@@ -1742,7 +1742,7 @@ struct AboutEPANETSheet: View {
                 .foregroundStyle(.blue)
             Text("uyuflow")
                 .font(.title2).bold()
-            Text("Version 1.0.0 • Native Apple Silicon")
+            Text("Version 2.1.0 • Native Apple Silicon")
                 .font(.subheadline).foregroundStyle(.secondary)
             Text("Native macOS hydraulic modeling powered by OpenWaterAnalytics EPANET 2.3 and SWMM 5.2.4, with SwiftUI, Apple MapKit, Swift Charts, KML/KMZ import & export, and multi-core PDA pipe-criticality analysis.")
                 .font(.caption)
