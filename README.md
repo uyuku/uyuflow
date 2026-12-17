@@ -1,181 +1,198 @@
-<div align="center">
-  <img src="Resources/icon.png" alt="uyuflow icon" width="128" height="128" />
-  <h1>uyuflow</h1>
-  <p><strong>Native macOS Desktop App for Water Supply (EPANET 2.3) &amp; Sewer / Stormwater (SWMM 5.2.4) Modeling</strong></p>
-  <p>
-    <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20Apple%20Silicon-0A84FF?style=flat-square" alt="macOS 14+ Apple Silicon" />
-    <img src="https://img.shields.io/badge/EPANET-2.3-00B4D8?style=flat-square" alt="EPANET 2.3" />
-    <img src="https://img.shields.io/badge/SWMM-5.2.4-2EC4B6?style=flat-square" alt="SWMM 5.2.4" />
-    <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square" alt="Swift 6" />
-    <img src="https://img.shields.io/badge/self--tests-605%20passing-34C759?style=flat-square" alt="605 Self-Tests Passing" />
-    <img src="https://img.shields.io/badge/license-MIT-5856D6?style=flat-square" alt="MIT License" />
-  </p>
-  <p>
-    <a href="#visual-tour">Visual Tour</a> •
-    <a href="#capabilities">Capabilities</a> •
-    <a href="#architecture">Architecture</a> •
-    <a href="#project-status-tested-vs-beta">Tested vs. Beta</a> •
-    <a href="#install">Install</a> •
-    <a href="#build-from-source">Build</a> •
-    <a href="docs/USER_MANUAL.md">User Manual</a>
-  </p>
-</div>
+<p align="center">
+  <img src="Resources/icon.png" width="128" height="128" alt="uyuflow — Native macOS EPANET 2.3 and SWMM 5.2.4 desktop app.">
+</p>
 
-**uyuflow** is a self-contained native macOS desktop application for pressurized water distribution and gravity sewer / stormwater network modeling. Both **OWA-EPANET 2.3** and **OWA-SWMM 5.2.4** are compiled directly into the app in C with zero external runtime dependencies — no terminal, no localhost server, no Wine, and no Python environment required.
+# Open-source native macOS desktop app for EPANET 2.3 and SWMM 5.2.4
 
-<div align="center">
-  <a href="Resources/screenshot.jpg">
-    <img src="Resources/screenshot.jpg" alt="uyuflow main workspace on macOS" width="920" />
-  </a>
-  <br />
-  <sub><em>Dual-engine native macOS workspace with live hydraulic color ramps, Apple Maps underlays, property inspector, and Swift Charts reporting.</em></sub>
-</div>
+**uyuflow is a free, self-contained hydraulic modeling app for macOS.** Model pressurized water distribution networks and gravity sewer or stormwater systems in one native window. Both **OWA-EPANET 2.3** and **OWA-SWMM 5.2.4** are compiled directly into the app in C — no Wine, no virtual machine, no Python environment, and no localhost server.
 
-> [!TIP]
-> **New to uyuflow?** Read the illustrated **[User Manual (`docs/USER_MANUAL.md`)](docs/USER_MANUAL.md)**, or launch the app and open **`uyuflow_EPANET_Showcase.inp`** / **`uyuflow_SWMM_Showcase.inp`** from `File → Open Sample Network` to explore full-feature pressurized water and 1D/2D sewer models immediately.
+**[Download uyuflow](#download)** · [Quick start](#quick-start) · [Compare with EPA EPANET &amp; SWMM](#uyuflow-vs-epa-epanet-and-swmm) · [Inside uyuflow](#inside-uyuflow) · [How verified is it?](#how-verified-is-it) · [FAQ](#frequently-asked-questions)
 
----
+[User Manual](docs/USER_MANUAL.md) · [Releases](../../releases) · [Report an issue](../../issues) · [Build from source](#build-from-source) · [License](LICENSE)
 
-## Visual Tour
+<p align="center">
+  <a href="Resources/screenshot.jpg"><img src="Resources/screenshot.jpg" width="840" alt="uyuflow running a 49-period EPANET 2.3 fire-flow simulation on a 101-junction municipal water network with live pressure and velocity legends and inspector results."></a>
+</p>
 
-Click any diagram to open it full-size.
+**A 101-junction municipal water network running a 49-period Extended Period Simulation in EPANET 2.3.** Pressure and velocity legends update live as you scrub through time, and clicking any node shows its computed demand, total head, and pressure in the inspector.
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/images/01_workspace_annotated.png">
-        <img src="docs/images/01_workspace_annotated.png" alt="Annotated uyuflow workspace" width="100%" />
-      </a>
-      <br />
-      <strong>1. Annotated Dual-Mode Workspace</strong><br />
-      <sub>60 FPS Schematic CAD canvas &amp; 120 FPS native Apple Maps underlay, multi-node group drag, dynamic 5-band legends, simulation clock, and live Inspector with material presets.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/images/02_automap_workflow.png">
-        <img src="docs/images/02_automap_workflow.png" alt="Auto-Build Network from Apple Maps workflow" width="100%" />
-      </a>
-      <br />
-      <strong>2. Auto-Map from Apple Maps (<code>⇧⌘M</code>, Beta)</strong><br />
-      <sub>Select any rectangle, circle, or polygon to extract OSM streets &amp; classified buildings, fetch DEM terrain elevations, and generate a ready-to-simulate EPANET or SWMM model.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/images/03_engineering_qa_pipeline.png">
-        <img src="docs/images/03_engineering_qa_pipeline.png" alt="Municipal QA and Hydraulic Analysis Pipeline" width="100%" />
-      </a>
-      <br />
-      <strong>3. Municipal QA &amp; Analysis Pipeline (<code>⇧⌘K</code>)</strong><br />
-      <sub>Pre-simulation Network Review, embedded C solver execution, Fire-Flow compliance &amp; bottleneck auto-sizing, multi-core PDA pipe criticality, and upstream/downstream tracing.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/images/04_dxf_cad_layers.png">
-        <img src="docs/images/04_dxf_cad_layers.png" alt="AutoCAD DXF R2000 21-layer anatomy" width="100%" />
-      </a>
-      <br />
-      <strong>4. AutoCAD DXF R2000 &amp; BOQ Export (<code>⇧⌘D</code>)</strong><br />
-      <sub>True-meter 1:1 <code>AC1015</code> CAD drawings with 21 municipal layers: UTM grid, title block, scale bar, service laterals, fire hydrants, N-1 isolation valves, and tender-ready BOQ CSV.</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <a href="../../releases"><img alt="macOS 14+ Apple Silicon" src="https://img.shields.io/badge/platform-macOS%2014%2B%20Apple%20Silicon-0A84FF?style=flat-square"></a>
+  <img alt="EPANET 2.3" src="https://img.shields.io/badge/EPANET-2.3-00B4D8?style=flat-square">
+  <img alt="SWMM 5.2.4" src="https://img.shields.io/badge/SWMM-5.2.4-2EC4B6?style=flat-square">
+  <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-34C759?style=flat-square"></a>
+</p>
 
----
+## Download
 
-## Capabilities
+[Latest release](../../releases) · [Build from source](#build-from-source)
 
-| Domain | Key Features |
-|---|---|
-| **Dual Hydraulic Engines** | Embedded **OWA-EPANET 2.3** (DDA &amp; PDA, EPS, water quality, friction factor / reaction rate / age tables) and **OWA-SWMM 5.2.4** (Dynamic &amp; Kinematic Wave, subcatchments, pollutants, orifices, weirs, pumps, storage, **OpenSWMM 2D surface flood mesh**). Auto-detects engine when opening `.inp` or Windows EPANET `.net` binaries. |
-| **Maps, CRS &amp; Editing** | Native **Apple Maps** underlays (`Standard`, `Hybrid`, `Satellite`) with built-in geodetic transforms (**WGS 84**, **UTM 1–60 N/S**, **ITRF96 / TUREF TM**, **Web Mercator**, **Local Anchor**). Multi-node region selection &amp; synchronized group drag, vertex editing, and one-click link reversal. |
-| **Elevation Hardening** | Data-driven element-semantics table protects non-ground elevations (reservoir head, tanks, pump/valve end nodes, SWMM inverts/outfalls). Per-value provenance (`manual`, `imported`, `fetched`, `derived`, `designed`, `unknown`), interactive diff/preview/undo sheet on `Get Altitudes`, per-source no-data sentinel filtering, and DEM spacing warnings. |
-| **SWMM Lift Station Decision Support** | Offers an explicit, engineer-confirmed **Lift Station** option beside *raise depth cap*, *reroute*, and *accept deep trench* for basins and infeasible reaches on both Schematic and Apple Maps. Zero-prefill T2 input form with optional selectable material &amp; 7-point manufacturer `PUMP3` curve catalogs, sourced standard-rule audit (`nil` / `"no source"` surfaces as explicit questions), engineer-only cost comparison, and confirmed generation of Storage + `PUMP` + `FORCE_MAIN`. |
-| **Engineering Diagnostics &amp; Auto-Design** | **Network Review (`⇧⌘K`)**, **Fire-Flow Checker** with one-click bottleneck sizing, **PDA Pipe Criticality &amp; Todini Resilience**, **Isolated-Sector Classifier** &amp; closed-valve bleed quick-fix, and **Multi-Standard Auto-Design (`⌥⌘D`, Beta)** supporting **İLBANK**, **AWWA / Ten States**, **EN 805 / EN 752**, and **WHO**. |
-| **Charts, Profiles &amp; Exports** | **Swift Charts** Time Series, Dijkstra Shortest-Path HGL Profiles, **SWMM Multi-Track Profiles**, System Flow Balance, Energy Reports, searchable Status Reports (`⌘F`), **AutoCAD DXF R2000 + BOQ**, **GeoPackage (`.gpkg`)**, **KML / KMZ**, **GeoJSON**, **WNTR `.py`**, and **8-File AI Export `.zip`** bundles. |
+| Desktop | Download | First launch |
+| --- | --- | --- |
+| macOS · Apple Silicon (macOS 14+) | [**Mac installer (.dmg)**](../../releases) | Open `uyuflow.dmg` and drag **uyuflow.app** into **Applications**. |
 
----
+**First-launch Gatekeeper note.** Releases are currently ad-hoc signed. If macOS warns on first launch, right-click **uyuflow.app** → **Open**, or clear the quarantine flag once:
 
-## Architecture
-
-```mermaid
-flowchart LR
-    IN["Inputs &amp; Maps<br/>EPANET .inp / .net • SWMM .inp<br/>KML / KMZ • GeoPackage .gpkg<br/>Apple Maps + OSM + DEM"]
-    GUARD["Elevation &amp; Provenance Guard<br/>Element Semantics • Diff Preview<br/>Legacy Unknown-Origin Protection"]
-    ENG["Embedded C Hydraulic Engines<br/>OWA-EPANET 2.3 (DDA / PDA / WQ)<br/>OWA-SWMM 5.2.4 + 2D Flood Mesh"]
-    QA["Diagnostics &amp; Decision Support<br/>Network Review • Fire-Flow • Tracing<br/>PDA Criticality • Lift Stations • Auto-Design"]
-    OUT["Visuals &amp; Deliverables<br/>Apple Maps &amp; Schematic • Swift Charts<br/>DXF R2000 + BOQ • GIS • 8-File AI .zip"]
-
-    IN --> GUARD --> ENG --> QA --> OUT
+```sh
+xattr -cr /Applications/uyuflow.app
 ```
 
----
+**Try it offline with zero setup.** Launch uyuflow and open **`uyuflow_EPANET_Showcase.inp`** or **`uyuflow_SWMM_Showcase.inp`** from **File → Open Sample Network**, then press <kbd>⌘</kbd> + <kbd>R</kbd> to run. No account, no API key, and no internet connection are required for simulation, editing, charts, or CAD/GIS export.
 
-## Project Status: Tested vs. Beta
+**Opening existing models.** Drop any EPANET `.inp`, Windows EPANET 2.0/2.2 binary `.net`, SWMM `.inp`, Google Earth `.kml`/`.kmz`, or GeoPackage `.gpkg` file onto the app. uyuflow detects whether the model belongs to EPANET 2.3 or SWMM 5.2.4 automatically.
 
-Core simulation, file I/O, elevation safety, lift-station hydraulics, GIS/CAD export, and diagnostics are backed by a **605-check** automated regression suite (`EPANETSelfTest`), while automated layout/design generators remain **Beta** preliminary engineering aids.
+## Quick start
 
-| Area | Status | What Is Verified / Current Limitations |
-|---|---|---|
-| **EPANET 2.3 &amp; SWMM 5.2.4 Simulation Engines** | **Tested** | Verified across `Net1`–`Net4`, Windows `.net` binaries, Showcase models, `.inp` round-trips, `cwd='/'` Finder launches, and `DYNWAVE` / `EPS` / 2D surface mesh runs (`605/605` checks passing). |
-| **Elevation Subsystem Hardening (`Get Altitudes`)** | **Tested** | Element-semantics table, per-value provenance, diff/preview/undo, legacy unknown-origin protection, pump/valve end-node protection, per-source sentinel filtering, and DEM resolution warnings. |
-| **SWMM Optional Lift Station Support** | **Tested** | Verified on hand-computed operating-point intersection, 7-point manufacturer `PUMP3` curve ordering, Showcase &amp; 120-node SWMM networks (0 warnings), sourced standard-rule audit, and engineer-only unit-cost comparison. Never auto-applied without confirmation. |
-| **Network Review, Tracing, Fire-Flow &amp; PDA Resilience** | **Tested** | Topology &amp; Error 220 checks, isolated-sector bleed quick-fix, SWMM slope/cover/depth &amp; warning cross-checks, Dijkstra HGL &amp; multi-track profiles, and N-1 pipe criticality sweeps. |
-| **GIS / CAD / AI Export (DXF, `.gpkg`, KML/KMZ, `.zip`)** | **Tested** | Validated PKZIP integrity, 8-file EPANET &amp; SWMM AI bundles, 21-layer DXF R2000 drawings, GeoPackage import/export, and geodetic CRS transforms. |
-| **EPANET Water Auto-Design (`⌥⌘D`)** | **Beta** | Preliminary sizing for mains, PRVs, booster pumps, and hilltop tanks (US/SI unit-safe, idempotent). Requires engineer review for custom pump curves, pressure zones, water age, and fire contingencies. |
-| **SWMM Sewer Auto-Design (`⌥⌘D`)** | **Beta** | Terrain-first routing, monotone ground fitting, `MH-*` spacing, depth-capped grading, and drop manholes. Explicitly surfaces infeasible reaches, raw-terrain basins, and ground-fit deviations for engineer review. |
-| **Auto-Map OSM Extraction &amp; DEM Altitudes (`⇧⌘M`)** | **Beta** | Depends on public OSM completeness and DEM resolution (free Open-Meteo GLO-90 is ~90 m; optional Google Maps Elevation API via your own key). Suitable for preliminary layout, not final survey-grade sewer slopes. |
-| **BOQ Unit-Cost Estimates** | **Beta** | Uses indicative default USD unit-cost curves for relative design comparison only; substitute local project unit rates before budgeting. |
+| What you want to do | Where to start |
+| --- | --- |
+| Simulate an existing EPANET or SWMM model | Open `.inp` or Windows `.net` (<kbd>⌘</kbd> + <kbd>O</kbd>), run **Network Review** (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>K</kbd>), then press <kbd>⌘</kbd> + <kbd>R</kbd>. |
+| Build a starter network from a real neighborhood | Open **Auto-Map** (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>M</kbd>), draw a box, circle, or polygon on Apple Maps, and pull OSM roads, buildings, and DEM elevations. |
+| Run a preliminary sizing or sewer grading pass | Open **Auto-Design** (<kbd>⌥</kbd><kbd>⌘</kbd><kbd>D</kbd>), pick **İLBANK**, **AWWA / Ten States**, **EN 805 / EN 752**, or **WHO**, and review the flagged findings. |
+| Evaluate a lift station for a deep or basin sewer reach | Click any flagged basin or infeasible reach in **Schematic**, **Apple Maps**, or **Network Review**, then choose **Lift Station…** to enter pump inputs and compare costs. |
+| Deliver drawings, GIS layers, or an AI review pack | Export **AutoCAD DXF R2000 + BOQ** (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd>), **KML / KMZ**, **GeoPackage (`.gpkg`)**, **GeoJSON**, **WNTR `.py`**, or the **8-File AI `.zip`** bundle. |
 
-> [!CAUTION]
-> **Engineering Notice:** Auto-Design, Auto-Map, and AI Export are preliminary design and diagnostic assistants — not a substitute for a licensed engineer. Always verify survey elevations, peaking factors, local municipal standards, hydraulic results, and constructability before permitting or construction.
+1. **Open or draw a network.** Switch between the 60 FPS **Schematic** canvas and native **Apple Maps** (Standard, Hybrid, Satellite) at any time. Select multiple nodes with the region tool to drag them together.
+2. **Check topology before solving.** Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>K</kbd> for **Network Review** — it catches orphan nodes, disconnected subnetworks, EPANET Error 220 valve loops, isolated sectors, adverse/steep sewer slopes, and cover/depth violations before you run.
+3. **Run and inspect.** Press <kbd>⌘</kbd> + <kbd>R</kbd> to solve in C. Scrub the simulation clock, inspect full node/link tables (including friction factor, reaction rate, and water age), plot **Swift Charts** time series and Dijkstra HGL or SWMM multi-track profiles, or run **Fire-Flow** and **PDA Pipe Criticality** sweeps.
 
----
+> [!IMPORTANT]
+> **Preliminary design tools are assistants, not a stamp.** Auto-Design (`⌥⌘D`) and Auto-Map (`⇧⌘M`) are currently **Beta**. Always verify survey-grade elevations, peaking factors, municipal standards, hydraulic results, and constructability before permitting or construction.
 
-## Install
+## uyuflow vs. EPA EPANET and SWMM
 
-1. Download **`uyuflow.dmg`** from [Releases](../../releases).
-2. Open the `.dmg` and drag **`uyuflow.app`** into **Applications**.
-3. If macOS Gatekeeper warns on first launch (ad-hoc signed), right-click **`uyuflow.app`** → **Open**, or run:
-   ```sh
-   xattr -cr /Applications/uyuflow.app
-   ```
+Both use the same underlying open-source C solvers (**OWA-EPANET 2.3** and **OWA-SWMM 5.2.4**), so hydraulic numbers match on identical inputs. The difference is the native macOS workflow, GIS/CAD integration, and built-in engineering checks around the solvers.
+
+| | uyuflow | Classic EPA EPANET / SWMM GUI |
+| --- | --- | --- |
+| Platform | Native macOS 14+ (Swift 6 + Apple Silicon) | Windows desktop (requires Wine or a VM on Mac) |
+| Engines | EPANET 2.3 and SWMM 5.2.4 in one app (+ OpenSWMM 2D surface flood mesh) | Separate Windows applications |
+| Maps &amp; CRS | Native Apple Maps underlays with WGS 84, UTM 1–60 N/S, ITRF96/TUREF TM, Web Mercator | Static backdrop bitmap images |
+| Elevation safety | Element-semantics guard, per-value provenance, diff/preview/undo before writing | Manual editing or external scripts |
+| QA &amp; resilience | Built-in Network Review, Fire-Flow checker, multi-core PDA criticality, Todini index, tracing | External tools or Python scripts |
+| Exports | AutoCAD DXF R2000 (21 layers) + BOQ, KML/KMZ, GeoPackage `.gpkg`, GeoJSON, WNTR `.py`, 8-file AI `.zip` | `.inp`, `.net`, text reports, and basic exports |
+| Access | Free under the [MIT license](LICENSE) | Public domain / open source |
+
+## Inside uyuflow
+
+Click any screenshot to open it full-size.
+
+<table>
+<tr>
+  <td width="50%"><a href="docs/screenshots/swmm_workspace.png"><img src="docs/screenshots/swmm_workspace.png" alt="SWMM 5.2.4 1D/2D sewer workspace with subcatchments, flood mesh, and raw-terrain basin alert"></a></td>
+  <td width="50%"><a href="docs/screenshots/elevation_diff.png"><img src="docs/screenshots/elevation_diff.png" alt="Get Altitudes elevation preview and diff guarding reservoir, tank, pump/valve nodes, and legacy unknown origins"></a></td>
+</tr>
+<tr>
+  <td align="center">SWMM 5.2.4 workspace: subcatchments, 2D flood mesh, and basin alert</td>
+  <td align="center">Get Altitudes: elevation preview &amp; diff with protected nodes</td>
+</tr>
+<tr>
+  <td><a href="docs/screenshots/lift_station.png"><img src="docs/screenshots/lift_station.png" alt="SWMM Lift Station decision support with sourced Ten States rules and zero-prefill engineer inputs"></a></td>
+  <td><a href="docs/screenshots/network_review.png"><img src="docs/screenshots/network_review.png" alt="Network Review pre-simulation and post-run diagnostics with one-click Locate and Lift Station actions"></a></td>
+</tr>
+<tr>
+  <td align="center">SWMM Lift Station: sourced Ten States rules &amp; zero-prefill inputs</td>
+  <td align="center">Network Review (<code>⇧⌘K</code>): diagnostics, Locate, and Lift Station</td>
+</tr>
+</table>
 
 <details>
-<summary><strong>Quick Keyboard Shortcuts</strong></summary>
+<summary>See keyboard shortcuts</summary>
 
 | Shortcut | Action |
-|---|---|
-| `⌘N` / `⌘O` / `⌘S` | New Project (EPANET / SWMM) / Open `.inp` or `.net` / Save |
-| `⌘R` | Run Hydraulic Simulation |
-| `⇧⌘K` | Network Review &amp; Pre-Simulation Diagnostics |
-| `⇧⌘M` | Auto-Build Network from Apple Maps (OSM + DEM) |
-| `⌥⌘D` | Multi-Standard Auto-Design Assistant |
-| `⇧⌘D` | Export AutoCAD DXF R2000 &amp; BOQ |
-| `⌘F` | Find Node/Link or Search Status Report |
-| `⌘+` / `⌘-` / `⌘0` | Zoom In / Zoom Out / Fit Full Extent |
+| --- | --- |
+| <kbd>⌘</kbd> + <kbd>N</kbd> / <kbd>⌘</kbd> + <kbd>O</kbd> / <kbd>⌘</kbd> + <kbd>S</kbd> | New project (EPANET or SWMM) / Open `.inp` or `.net` / Save |
+| <kbd>⌘</kbd> + <kbd>R</kbd> | Run hydraulic simulation |
+| <kbd>⇧</kbd> + <kbd>⌘</kbd> + <kbd>K</kbd> | Network Review &amp; pre-simulation diagnostics |
+| <kbd>⇧</kbd> + <kbd>⌘</kbd> + <kbd>M</kbd> | Auto-Build network from Apple Maps (OSM + DEM) |
+| <kbd>⌥</kbd> + <kbd>⌘</kbd> + <kbd>D</kbd> | Multi-standard Auto-Design assistant (Beta) |
+| <kbd>⇧</kbd> + <kbd>⌘</kbd> + <kbd>D</kbd> | Export AutoCAD DXF R2000 &amp; BOQ |
+| <kbd>⌘</kbd> + <kbd>F</kbd> | Find node/link or search Status Report |
+| <kbd>⌘</kbd> + <kbd>+</kbd> / <kbd>⌘</kbd> + <kbd>-</kbd> / <kbd>⌘</kbd> + <kbd>0</kbd> | Zoom in / Zoom out / Fit full extent |
 
 </details>
 
----
+## How verified is it?
 
-## Build from Source
+Core simulation, file I/O, elevation safety, lift-station hydraulics, GIS/CAD export, and diagnostics are tested by an automated **605-check regression suite** (`swift run -c release EPANETSelfTest`, currently **605/605 passing**). Automated design and map-extraction workflows are marked **Beta**.
 
-Requires macOS 14+ with Command Line Tools (`Swift 6+`). Full Xcode is not required.
+| Area | Status | What is verified / current limits |
+| --- | --- | --- |
+| **EPANET 2.3 &amp; SWMM 5.2.4 engines** | Tested | Verified on `Net1`–`Net4`, Windows `.net` binaries, Showcase models, `.inp` round-trips, `cwd='/'` Finder launches, EPS, DYNWAVE, and OpenSWMM 2D surface flood mesh runs. |
+| **Elevation hardening (`Get Altitudes`)** | Tested | Data-driven element-semantics table blocks writes to reservoir heads, tanks, pump/valve end nodes, and SWMM inverts/outfalls. Tracks per-value provenance (`manual`, `imported`, `fetched`, `derived`, `designed`, `unknown`), shows a diff/preview/undo table, filters per-source no-data sentinels, and warns when node spacing is finer than DEM resolution. |
+| **SWMM optional lift stations** | Tested | Never auto-applied. Verified on a hand-computed system/pump curve intersection (`Q = 30.0000 L/s`), 7-point manufacturer `PUMP3` ascending-head export, `uyuflow_SWMM_Showcase.inp`, and a 120-node SWMM network with **0 SWMM warnings**. Cost comparison runs only with engineer-entered unit costs. |
+| **Network Review, Fire-Flow &amp; PDA resilience** | Tested | Topology &amp; Error 220 checks, isolated-sector classifier &amp; closed-valve bleed quick-fix, SWMM slope/cover/depth &amp; warning cross-checks, Dijkstra HGL &amp; multi-track profiles, and multi-core N-1 pipe criticality sweeps. |
+| **CAD, GIS &amp; AI export** | Tested | Validated PKZIP integrity, 8-file EPANET &amp; SWMM AI bundles, 21-layer DXF R2000 drawings, GeoPackage (`.gpkg`) import/export, KML/KMZ, and geodetic CRS transforms. |
+| **EPANET Auto-Design (`⌥⌘D`)** | **Beta** | Preliminary sizing for mains, PRVs, booster pumps, and hilltop tanks (US/SI unit-safe, idempotent). Needs engineer review for custom pump curves, pressure zones, water age, and fire contingencies. |
+| **SWMM Auto-Design (`⌥⌘D`)** | **Beta** | Terrain-first routing, monotone ground fitting, `MH-*` spacing, depth-capped grading, and drop manholes. Flags infeasible reaches, raw-terrain basins, and ground-fit deviations explicitly instead of hiding them. |
+| **Auto-Map OSM + DEM (`⇧⌘M`)** | **Beta** | Depends on public OSM completeness and DEM resolution (free Open-Meteo Copernicus GLO-90 is ~90 m; optional Google Maps Elevation API uses your own key). Suitable for preliminary layout, not final survey-grade sewer slopes. |
+| **BOQ unit-cost estimates** | **Beta** | Uses indicative USD curves for relative comparison only; substitute local project unit rates before budgeting. |
 
-```bash
-# Run the 605-check verification suite
+## Standards and engineering guards
+
+uyuflow lets you switch between four selectable standards — **İLBANK**, **AWWA / Ten States**, **EN 805 / EN 752**, and **WHO** — without hiding where numbers come from.
+
+For SWMM lift stations, every rule in `DesignStandard.liftStationRules` carries an explicit document, edition, and clause reference in code. Any limit without a verifiable primary source is left `nil` (`no source`) and surfaced to the engineer as an explicit question rather than silently invented:
+
+| Standard | Min. force-main velocity | Max. force-main velocity | Min. installed pumps | Standby pumps | Cited primary source |
+| --- | --- | --- | --- | --- | --- |
+| **AWWA / Ten States** | `0.61 m/s` (`2.0 ft/s`) | `no source` (asks engineer) | `2` | `1` | Ten States Standards (2014 Ed.), Ch. 40 §49.1 &amp; §42.31 |
+| **EN 805 / EN 752** | `0.70 m/s` | `no source` (asks engineer) | `no source` (asks engineer) | `no source` (asks engineer) | EN 16932-2 (2018 Ed., superseding EN 1671) |
+| **İLBANK** | `no source` (asks engineer) | `no source` (asks engineer) | `no source` (asks engineer) | `no source` (asks engineer) | No verified force-main clause on file |
+| **WHO** | `no source` (asks engineer) | `no source` (asks engineer) | `no source` (asks engineer) | `no source` (asks engineer) | No verified force-main clause on file |
+
+<details>
+<summary>How elevation protection and lift-station confirmation work</summary>
+
+- **Elevation provenance &amp; legacy files.** Nodes loaded from legacy `.inp` files without provenance metadata receive origin `unknown`. They appear in the `Get Altitudes` diff table unselected by default and are never overwritten by **Apply All** without explicit confirmation. Junctions directly connected to pumps or valves are also protected by default.
+- **Zero-prefill lift-station form with optional reference catalogs.** Opening **Lift Station…** starts with blank engineer inputs (design flow, force main, wet-well geometry, start/stop depths, pump curve, and unit costs). Optional selectable catalogs for common pipe materials and 7-point manufacturer-style `PUMP3` curves are available in the UI, but nothing is prefilled or applied until you check the confirmation box and click **Apply Lift Station (Confirmed)**.
+- **SWMM `PUMP3` ordering.** SWMM 5.2 requires `[CURVES]` `PUMP3` X-values (head) in strictly increasing order. uyuflow rejects duplicate head values and converts manufacturer curves into strictly ascending head order on export.
+
+</details>
+
+## Frequently asked questions
+
+### Do I need Python, Wine, or an API key?
+
+No. Both OWA-EPANET 2.3 and OWA-SWMM 5.2.4 run natively in C inside the app. You only need an internet connection if you use **Apple Maps**, **Auto-Map** (OpenStreetMap), or **Get Altitudes** (Open-Meteo DEM is free with no key; Google Maps Elevation API is optional if you bring your own key).
+
+### Do the hydraulic results match Windows EPA EPANET and SWMM?
+
+Yes. uyuflow embeds the upstream **OWA-EPANET 2.3** and **OWA-SWMM 5.2.4** C engines directly rather than re-implementing the solvers. For identical `.inp` inputs, node heads, pressures, flows, and conduit depths match the upstream engines.
+
+### Will `Get Altitudes` overwrite my manual elevations or graded sewer inverts?
+
+No. `Get Altitudes` checks a data-driven element-semantics table and per-value provenance before changing anything. Reservoir heads, tank elevations, pump/valve end nodes, SWMM inverts/outfalls, manual edits, and `unknown`-origin legacy nodes are protected by default, and every change goes through a diff preview with Undo.
+
+### Does uyuflow add lift stations automatically during Auto-Design?
+
+No. When SWMM Auto-Design hits a raw-terrain basin or an infeasible depth-cap reach, it flags the reach and offers **Lift Station…** beside *raise depth cap*, *reroute*, and *accept deep trench*. Nothing is added to the model until all required engineer inputs are filled and you explicitly confirm.
+
+### Can I open Windows `.net` files or export to AutoCAD and QGIS?
+
+Yes. uyuflow opens Windows EPANET 2.0/2.2 binary `.net` files directly, imports and exports **GeoPackage (`.gpkg`)**, **KML / KMZ**, and **GeoJSON** for QGIS and Google Earth, and exports 1:1 true-meter **AutoCAD DXF R2000** drawings across 21 municipal layers with a tender-ready BOQ CSV.
+
+## Build from source
+
+Requires **macOS 14+** with Xcode Command Line Tools (**Swift 6+**). Full Xcode is not required.
+
+```sh
+git clone https://github.com/uyuku/uyuflow.git
+cd uyuflow
 swift run -c release EPANETSelfTest
-
-# Build and install /Applications/uyuflow.app (and dist/uyuflow.app)
 ./Scripts/build_app.sh
-
-# Package installer image at dist/uyuflow.dmg
-./Scripts/build_dmg.sh
 ```
 
----
+| Command | Purpose |
+| --- | --- |
+| `swift run -c release EPANETSelfTest` | Run the 605-check offline regression suite (EPANET 2.3, SWMM 5.2.4, `.net`, CRS, KML/KMZ, `.gpkg`, 2D mesh, DXF, elevation hardening, lift stations, Auto-Design, AI export). |
+| `./Scripts/build_app.sh` | Build the release binary and assemble `dist/uyuflow.app` (and install to `/Applications/uyuflow.app`). |
+| `./Scripts/build_dmg.sh` | Package the drag-and-drop installer image at `dist/uyuflow.dmg`. |
 
-## Licenses & Upstream Engines
+## License
 
-- **uyuflow** (`Sources/EPANETCore`, `Sources/EPANETMac`): MIT License — Necdet Omer BARUT.
+uyuflow is an independent open-source project under the [MIT license](LICENSE) — Necdet Omer BARUT.
+
+Upstream hydraulic engines compiled into the app keep their original licenses:
 - **OWA-EPANET 2.3** (`Sources/CEPANET`): MIT License — Open Water Analytics (`OpenWaterAnalytics/EPANET`).
 - **OWA-SWMM 5.2.4** (`Sources/CSWMM`): Public Domain / CC0 — U.S. EPA &amp; Open Water Analytics (`OpenWaterAnalytics/Stormwater-Management-Model`).
