@@ -858,7 +858,9 @@ public enum SWMMLiftStationEngine {
             SWMMGravityAlternativeOption(
                 kind: .acceptDeepTrench,
                 label: "Accept deep trench",
-                description: String(format: "Excavate deep trench past %.2f m terrain rise toward %@.", basin.depthBelowLowestNeighbor, basin.lowestNeighborID)
+                description: basin.lowestNeighborID.isEmpty
+                    ? "Excavate deep trench to drain basin by gravity."
+                    : String(format: "Excavate deep trench past %.2f m terrain rise toward %@.", basin.depthBelowLowestNeighbor, basin.lowestNeighborID)
             ),
             SWMMGravityAlternativeOption(
                 kind: .liftStation,
