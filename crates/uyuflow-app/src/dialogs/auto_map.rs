@@ -574,15 +574,15 @@ impl DialogView for AutoMap {
         let label = if self.result.is_some() { "Create network" } else { "Generate" };
         let action = Dialog::new(self.name(), Icon::ROUTE_PLANNING, [1040.0, 720.0]).accept(label, ready).show(ctx, |ui| {
             let (width, height) = (ui.available_width(), ui.clip_rect().height() - 14.0);
-            let side = 370.0f32.min(width * 0.5);
+            let side = 390.0f32.min(width * 0.46);
             ui.horizontal_top(|ui| {
                 let column = |w: f32| (vec2(w, height), Layout::top_down(Align::Min));
-                let (size, layout) = column(width - side - 14.0);
+                let (size, layout) = column((width - side - 14.0).max(200.0));
                 ui.allocate_ui_with_layout(size, layout, |ui| self.map(ui, s, height));
                 let (size, layout) = column(side);
                 ui.allocate_ui_with_layout(size, layout, |ui| {
                     egui::ScrollArea::vertical().id_salt("options").auto_shrink([false, false]).max_height(height).show(ui, |ui| {
-                        ui.set_max_width(side - 12.0);
+                        ui.set_max_width((side - 18.0).max(160.0));
                         if let Some(e) = &problem {
                             message(ui, Severity::Caution, e.as_str());
                         }

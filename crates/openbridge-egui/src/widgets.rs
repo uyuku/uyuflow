@@ -461,21 +461,29 @@ impl<'a> Dialog<'a> {
             .stroke(Stroke::new(1.0, p.border_outline))
             .corner_radius(8)
             .shadow(ctx.global_style().visuals.window_shadow);
-        let at = if self.beside { screen.right_center() - vec2(size.x / 2.0, 0.0) } else { screen.center() };
+        let top_left = if self.beside {
+            egui::pos2(
+                (screen.right() - size.x).max(screen.left()),
+                (screen.center().y - size.y * 0.5).max(screen.top()),
+            )
+        } else {
+            egui::pos2(
+                (screen.center().x - size.x * 0.5).max(screen.left()),
+                (screen.center().y - size.y * 0.5).max(screen.top()),
+            )
+        };
         let window = egui::Window::new(self.title)
             .id(Id::unique(("dialog", self.title)))
             .title_bar(false)
             .frame(frame)
             .collapsible(false)
-            .resizable(true)
-            .default_size(size)
-            .min_size(vec2(280.0, 160.0))
-            .max_size(screen.size())
+            .movable(false)
+            .resizable(false)
+            .fixed_size(size)
+            .fixed_pos(top_left)
             .constrain_to(screen)
-            .pivot(Align2::CENTER_CENTER)
-            .default_pos(at)
             .show(ctx, |ui| {
-                ui.set_min_size(vec2(size.x.min(ui.available_width()), 0.0));
+                ui.set_min_size(vec2(ui.available_width(), 0.0));
                 egui::Panel::top("header")
                     .frame(Frame::new().inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 }))
                     .show(ui, |ui| {
