@@ -106,7 +106,11 @@ impl SystemMenu {
     /// Shows names, marks and availability as they are now. An open dialog blocks the menus.
     pub fn sync(&mut self, s: &State, blocked: bool) {
         for e in &mut self.entries {
-            let (text, enabled, on) = (e.command.menu_text(s), !blocked && e.command.is_enabled(s), e.command.is_on(s));
+            let (text, enabled, on) = (
+                e.command.menu_text(s),
+                (e.command == Command::Quit || !blocked) && e.command.is_enabled(s),
+                e.command.is_on(s),
+            );
             if text != e.text {
                 match &e.entry {
                     Entry::Plain(i) => i.set_text(&text),

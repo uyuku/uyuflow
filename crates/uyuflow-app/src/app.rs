@@ -70,6 +70,7 @@ impl App {
         for c in menu.chosen() {
             match c {
                 // A key can still arrive for an entry that was just switched off.
+                Choice::Do(Command::Quit) => self.state.send(Command::Quit),
                 Choice::Do(c) if self.dialogs.is_empty() && c.is_enabled(&self.state) => self.state.send(c),
                 Choice::Open(path) if self.dialogs.is_empty() => self.state.leave_for(Next::OpenPath(path)),
                 _ => {}
@@ -109,6 +110,7 @@ impl App {
                 (true, Command::Escape | Command::ZoomIn | Command::ZoomOut | Command::ZoomFit) if picking => {
                     self.state.send(c);
                 }
+                (true, Command::Quit) => self.state.send(Command::Quit),
                 (true, Command::Escape) => _ = self.dialogs.pop(),
                 (false, _) if c.is_enabled(&self.state) => self.state.send(c),
                 _ => {}

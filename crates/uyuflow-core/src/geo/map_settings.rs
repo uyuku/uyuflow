@@ -63,8 +63,12 @@ pub const OSM_ATTRIBUTION: &str = "© OpenStreetMap contributors";
 pub const OSM_COPYRIGHT_URL: &str = "https://www.openstreetmap.org/copyright";
 
 /// Public Overpass servers, tried in this order.
-pub const PUBLIC_OVERPASS: [&str; 2] =
-    ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
+pub const PUBLIC_OVERPASS: [&str; 4] = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.openstreetmap.fr/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+];
 pub const PUBLIC_OVERPASS_NOTE: &str = "The public servers are run by volunteers for occasional, small requests. For regular or commercial use, \
      enter the address of your own or a paid server.";
 
