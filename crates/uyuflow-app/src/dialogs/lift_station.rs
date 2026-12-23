@@ -850,7 +850,7 @@ impl DialogView for LiftStation {
                         tabs(ui, &mut self.tab, &list);
                         let room = ui.available_height();
                         ScrollArea::vertical().id_salt(("ls-form", self.tab as u8)).auto_shrink([false, false]).max_height(room).show(ui, |ui| {
-                            ui.set_max_width(side - 14.0);
+                            ui.set_max_width((side - 18.0).max(160.0));
                             match self.tab {
                                 Tab::Pipe => self.pipe_tab(ui, s, &m, &o.2),
                                 Tab::Pumps => self.pumps_tab(ui, &m, &o.2),
@@ -860,7 +860,7 @@ impl DialogView for LiftStation {
                         });
                     });
                     ui.add_space(8.0);
-                    ui.allocate_ui_with_layout(vec2(width - side - 24.0, height), top, |ui| self.results(ui, s, &o.2));
+                    ui.allocate_ui_with_layout(vec2((width - side - 24.0).max(180.0), height), top, |ui| self.results(ui, s, &o.2));
                 });
             },
             |ui| {

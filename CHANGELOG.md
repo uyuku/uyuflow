@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.1 – macOS & UI interaction fixes
+
+- Prevented modal dialogs from being accidentally dragged off-screen when interacting with maps, tabs, or form controls (`movable(false)` + clamped `fixed_pos`/`fixed_size`).
+- Fixed right-edge text clipping in `message()` alert boxes, `property()` rows, `choice()` dropdowns, and `Auto-Map` / `Lift Station` side panels.
+- Added a translucent modal backdrop scrim behind centered dialogs so background clicks/scrolls do not leak through to the canvas.
+- Replaced hardcoded `Ctrl+` shortcut labels (`Ctrl+3`, `Ctrl+Z`, `Ctrl+V`) with `⌘` on macOS.
+- Added quick-access toolbar buttons (`Basemap`, `Auto-Map`, `Altitudes`, `Auto-Design`, `Fire Flow`) on wide windows (`>= 980 px`).
+
 ## 3.0.0 – one Rust application for Windows, macOS and Linux
 
 The macOS application written in Swift is replaced by this one. The Swift sources were used as a

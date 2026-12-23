@@ -61,7 +61,13 @@ fn right_side(ui: &mut Ui, s: &mut State) {
             s.send(Run);
         }
     }
-    for c in [Review, Redo, Undo, Save, Open] {
+    let wide = ui.ctx().content_rect().width() >= 980.0;
+    let actions: &[crate::command::Command] = if wide {
+        &[FireFlow, AutoDesign, Altitudes, AutoMap, ToggleBasemap, Review, Redo, Undo, Save, Open]
+    } else {
+        &[Review, Redo, Undo, Save, Open]
+    };
+    for &c in actions {
         let tip = match c.keys(ui.ctx()) {
             Some(k) => format!("{} ({k})", c.menu_text(s).trim_end_matches('…')),
             None => c.menu_text(s),

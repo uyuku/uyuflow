@@ -64,7 +64,8 @@ pub fn take_paste(ctx: &Context) -> Option<String> {
 }
 
 pub fn paste_button(ui: &mut Ui, what: &str) {
-    if ui.add(Button::flat("Paste").icon(Icon::CLIPBOARD)).on_hover_text(format!("Replaces the table with {what} copied from a spreadsheet (Ctrl+V)")).clicked() {
+    let paste_key = if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" };
+    if ui.add(Button::flat("Paste").icon(Icon::CLIPBOARD)).on_hover_text(format!("Replaces the table with {what} copied from a spreadsheet ({paste_key})")).clicked() {
         ui.data_mut(|d| d.insert_temp(waiting(), true));
         ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
     }

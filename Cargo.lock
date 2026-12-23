@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "cepanet-sys"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "cc",
 ]
@@ -775,7 +775,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "cswmm-sys"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "cc",
 ]
@@ -2635,7 +2635,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openbridge-egui"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "egui",
  "egui_extras",
@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "uyuflow-app"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64",
  "eframe",
@@ -4204,7 +4204,7 @@ dependencies = [
 
 [[package]]
 name = "uyuflow-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64",
  "cepanet-sys",

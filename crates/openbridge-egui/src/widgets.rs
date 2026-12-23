@@ -209,7 +209,7 @@ pub fn choice<T: PartialEq + Clone>(
     name: impl Fn(&T) -> String,
 ) -> bool {
     let before = value.clone();
-    let width = ui.available_width().min(280.0);
+    let width = (ui.available_width() - 4.0).clamp(60.0, 280.0);
     egui::ComboBox::from_id_salt(id).selected_text(name(value)).width(width).truncate().height(360.0).show_ui(ui, |ui| {
         for o in options {
             let text = name(&o);
@@ -311,8 +311,11 @@ pub fn message(ui: &mut Ui, severity: Severity, text: impl Into<WidgetText>) -> 
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.add(severity.icon().image(m.icon, color));
-                ui.add(egui::Label::new(text).wrap().selectable(true));
-                ui.allocate_space(vec2(ui.available_width(), 0.0));
+                let text_w = (ui.available_width() - 2.0).max(40.0);
+                ui.allocate_ui(vec2(text_w, 0.0), |ui| {
+                    ui.set_max_width(text_w);
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                });
             });
         })
         .response
@@ -388,7 +391,13 @@ pub fn property<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
         let shown = child.add(egui::Label::new(RichText::new(label).color(p.element_neutral)).truncate());
         shown.union(r);
-        add(ui)
+        let rest = (ui.available_width() - 2.0).max(40.0);
+        ui.allocate_ui(vec2(rest, height), |ui| {
+            ui.set_max_width(rest);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+            add(ui)
+        })
+        .inner
     })
     .inner
 }
@@ -461,6 +470,18 @@ impl<'a> Dialog<'a> {
             .stroke(Stroke::new(1.0, p.border_outline))
             .corner_radius(8)
             .shadow(ctx.global_style().visuals.window_shadow);
+        if !self.beside {
+            let mut scrim = ctx.content_rect();
+            scrim.min.y = ctx.content_rect().top() + m.top_bar;
+            egui::Area::new(Id::unique(("dialog-scrim", self.title)))
+                .order(egui::Order::Middle)
+                .fixed_pos(scrim.min)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(scrim.size(), Sense::click_and_drag());
+                    ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(75));
+                });
+        }
         let top_left = if self.beside {
             egui::pos2(
                 (screen.right() - size.x).max(screen.left()),
@@ -519,6 +540,9 @@ impl<'a> Dialog<'a> {
                 });
             });
         if let Some(w) = window {
+            if !self.beside {
+                ctx.move_to_top(w.response.layer_id);
+            }
             let drawn = (ctx.cumulative_pass_nr(), w.response.rect);
             ctx.data_mut(|d| d.insert_temp(Id::unique("dialog-rect"), drawn));
         }

@@ -253,7 +253,8 @@ impl DialogView for Review {
                     if !self.changes.is_empty() {
                         let more = if self.changes.len() > 4 { format!(" and {} more", self.changes.len() - 4) } else { String::new() };
                         let first: Vec<&str> = self.changes.iter().take(4).map(String::as_str).collect();
-                        message(ui, Severity::Ok, format!("{}{more}. Undo with Ctrl+Z.", first.join(" ")));
+                        let undo_key = if cfg!(target_os = "macos") { "⌘Z" } else { "Ctrl+Z" };
+                        message(ui, Severity::Ok, format!("{}{more}. Undo with {undo_key}.", first.join(" ")));
                     }
                     if stale {
                         message(ui, Severity::Caution, "The network or its results have changed since this check.");

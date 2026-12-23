@@ -31,7 +31,8 @@ impl Bottom {
                 ];
                 tabs(ui, &mut s.bottom_tab, &options);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(Button::icon_only(Icon::CLOSE, "Close results panel (Ctrl+3)")).clicked() {
+                    let close_tip = if cfg!(target_os = "macos") { "Close results panel (⌘3)" } else { "Close results panel (Ctrl+3)" };
+                    if ui.add(Button::icon_only(Icon::CLOSE, close_tip)).clicked() {
                         s.show_bottom = false;
                     }
                 });
