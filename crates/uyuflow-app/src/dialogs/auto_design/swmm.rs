@@ -459,7 +459,7 @@ impl DialogView for SewerDesign {
                 let taken: BTreeSet<usize> = self.chosen.iter().flat_map(|c| p.systems[*c].changes.iter().copied()).collect();
                 let lines = taken.iter().map(|i| line(&p.changes[*i])).collect();
                 s.doc.apply_design(Model::Swmm(Arc::new(new)), lines);
-                let undo_key = if cfg!(target_os = "macos") { "⌘Z" } else { "Ctrl+Z" };
+                let undo_key = if cfg!(target_os = "macos") { "Cmd+Z" } else { "Ctrl+Z" };
                 s.toast(Severity::Ok, format!("{} changes applied. {undo_key} takes them back.", taken.len()));
                 s.send(Command::Run);
                 return false;

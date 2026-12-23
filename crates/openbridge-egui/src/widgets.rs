@@ -473,14 +473,8 @@ impl<'a> Dialog<'a> {
         if !self.beside {
             let mut scrim = ctx.content_rect();
             scrim.min.y = ctx.content_rect().top() + m.top_bar;
-            egui::Area::new(Id::unique(("dialog-scrim", self.title)))
-                .order(egui::Order::Middle)
-                .fixed_pos(scrim.min)
-                .interactable(true)
-                .show(ctx, |ui| {
-                    let (r, _) = ui.allocate_exact_size(scrim.size(), Sense::click_and_drag());
-                    ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(75));
-                });
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Background, Id::unique(("dialog-scrim", self.title))))
+                .rect_filled(scrim, 0.0, Color32::from_black_alpha(60));
         }
         let top_left = if self.beside {
             egui::pos2(

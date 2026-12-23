@@ -61,16 +61,17 @@ fn right_side(ui: &mut Ui, s: &mut State) {
             s.send(Run);
         }
     }
-    let wide = ui.ctx().content_rect().width() >= 980.0;
-    let actions: &[crate::command::Command] = if wide {
+    let wide_mac = s.window_bar == WindowBar::Mac && ui.ctx().content_rect().width() >= 1150.0;
+    let actions: &[crate::command::Command] = if wide_mac {
         &[FireFlow, AutoDesign, Altitudes, AutoMap, ToggleBasemap, Review, Redo, Undo, Save, Open]
     } else {
         &[Review, Redo, Undo, Save, Open]
     };
     for &c in actions {
+        let base = if c == ToggleBasemap { "Toggle street map".to_owned() } else { c.menu_text(s) };
         let tip = match c.keys(ui.ctx()) {
-            Some(k) => format!("{} ({k})", c.menu_text(s).trim_end_matches('…')),
-            None => c.menu_text(s),
+            Some(k) => format!("{} ({k})", base.trim_end_matches('…')),
+            None => base,
         };
         if ui.add_enabled(c.is_enabled(s), Button::icon_only(c.icon(), tip)).clicked() {
             s.send(c);

@@ -197,6 +197,8 @@ fn the_map_is_exported_as_drawn() {
 #[test]
 fn the_window_is_closed_from_its_own_bar() {
     let mut w = sample("Net1", Scheme::Night, false);
+    w.state_mut().state.window_bar = crate::window_bar::WindowBar::Own;
+    w.run_steps(2);
     shot(&mut w, "window-buttons");
     w.get_by_label("Close window").hover();
     w.run_steps(2);
@@ -295,6 +297,8 @@ fn the_overview_map_leads_to_another_place() {
 #[test]
 fn menus_are_as_wide_as_their_content() {
     let mut w = sample("EPANET showcase", Scheme::Day, false);
+    w.state_mut().state.window_bar = crate::window_bar::WindowBar::Own;
+    w.run_steps(2);
     let entries = [("File", "Save as"), ("Edit", "Select all"), ("View", "Zoom in"), ("Network", "Curves"), ("Analysis", "Run"), ("Help", "About")];
     for (menu, entry) in entries {
         w.get_by_label(menu).click();

@@ -431,7 +431,7 @@ impl DialogView for WaterDesign {
                     Ok(new) => {
                         let log = self.chosen.iter().map(|i| &p.changes[*i]).map(|c| super::log(&c.element.label(), c.property, &c.old, &c.new, &c.reason));
                         s.doc.apply_design(Model::Epanet(Arc::new(new)), log.collect());
-                        let undo_key = if cfg!(target_os = "macos") { "⌘Z" } else { "Ctrl+Z" };
+                        let undo_key = if cfg!(target_os = "macos") { "Cmd+Z" } else { "Ctrl+Z" };
                         s.toast(Severity::Ok, format!("{} changes applied. {undo_key} takes them back.", self.chosen.len()));
                         s.send(Command::Run);
                         return false;
