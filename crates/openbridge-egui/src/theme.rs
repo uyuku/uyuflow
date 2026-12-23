@@ -166,7 +166,7 @@ pub struct Metrics {
 impl Density {
     pub const fn metrics(self) -> Metrics {
         match self {
-            Self::Compact => Metrics { control: 28.0, icon: 20.0, row: 26.0, top_bar: 44.0 },
+            Self::Compact => Metrics { control: 28.0, icon: 20.0, row: 26.0, top_bar: 38.0 },
             Self::Touch => Metrics { control: 40.0, icon: 24.0, row: 40.0, top_bar: 56.0 },
         }
     }

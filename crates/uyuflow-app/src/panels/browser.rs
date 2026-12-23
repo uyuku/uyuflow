@@ -25,8 +25,8 @@ pub struct Browser {
 
 pub fn tool_rail(ui: &mut Ui, s: &mut State) {
     let (p, m) = (palette(ui.ctx()), metrics_of(ui.ctx()));
-    let frame = Frame::new().fill(p.container_background).inner_margin(Margin::symmetric(4, 6));
-    egui::Panel::left("tools").exact_size(m.control + 9.0).resizable(false).frame(frame).show(ui, |ui| {
+    let frame = Frame::new().fill(p.container_background).inner_margin(Margin::symmetric(6, 8));
+    egui::Panel::left("tools").exact_size(m.control + 13.0).resizable(false).frame(frame).show(ui, |ui| {
         ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let fixed = [
