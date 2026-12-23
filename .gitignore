@@ -1,6 +1,2 @@
-.DS_Store
-.build/
-.swiftpm/
-dist/
-*.xcuserdata
-*.xcworkspace
+/target
+/dist

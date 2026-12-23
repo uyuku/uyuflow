@@ -1,0 +1,42 @@
+[package]
+name = "uyuflow-app"
+description = "uyuflow: water supply and drainage network modelling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "uyuflow"
+path = "src/main.rs"
+
+[dependencies]
+openbridge-egui.workspace = true
+uyuflow-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+image.workspace = true
+time.workspace = true
+resvg.workspace = true
+base64.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+
+[dev-dependencies]
+egui_kittest.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

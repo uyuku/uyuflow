@@ -1,4 +1,0 @@
-module CSWMM {
-    header "swmm5.h"
-    export *
-}

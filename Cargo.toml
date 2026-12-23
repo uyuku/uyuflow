@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cepanet-sys",
+    "crates/cswmm-sys",
+    "crates/uyuflow-core",
+    "crates/openbridge-egui",
+    "crates/uyuflow-app",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Necdet Omer BARUT"]
+repository = "https://github.com/uyuku/uyuflow"
+
+[workspace.dependencies]
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }
+cepanet-sys = { path = "crates/cepanet-sys" }
+cswmm-sys = { path = "crates/cswmm-sys" }
+uyuflow-core = { path = "crates/uyuflow-core" }
+openbridge-egui = { path = "crates/openbridge-egui" }
+
+eframe = "0.38"
+egui = "0.38"
+egui_extras = { version = "0.38", features = ["svg"] }
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+rfd = "0.18"
+resvg = { version = "0.50", default-features = false, features = ["text", "raster-images", "system-fonts"] }
+
+cc = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+base64 = "0.23"
+rayon = "1"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+quick-xml = "0.43"
+ureq = "3.6"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }
+
+[workspace.lints.clippy]
+# `!(x > 0.0)` also catches NaN, which is why it is written so.
+neg_cmp_op_on_partial_ord = "allow"
+# Style only.
+large_enum_variant = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+wrong_self_convention = "allow"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

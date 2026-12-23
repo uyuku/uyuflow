@@ -1,0 +1,16 @@
+[package]
+name = "openbridge-egui"
+description = "OpenBridge design system for egui: palettes, typography, icons and components"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT AND Apache-2.0 AND OFL-1.1"
+publish = false
+
+[dependencies]
+egui.workspace = true
+egui_extras.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

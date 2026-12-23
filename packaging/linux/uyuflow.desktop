@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=uyuflow
+Comment=Water supply and drainage network modelling
+Comment[tr]=İçme suyu ve kanalizasyon şebekesi modelleme
+Exec=uyuflow %f
+Icon=uyuflow
+Terminal=false
+Categories=Science;Engineering;
+StartupWMClass=uyuflow

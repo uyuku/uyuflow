@@ -1,0 +1,14 @@
+[package]
+name = "cswmm-sys"
+description = "Raw FFI bindings to the bundled, unmodified OWA-SWMM 5.2.4 engine"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+publish = false
+links = "uyu_swmm"
+
+[build-dependencies]
+cc.workspace = true
+
+[lints]
+workspace = true
