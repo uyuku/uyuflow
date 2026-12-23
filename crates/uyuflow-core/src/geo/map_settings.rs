@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].url, "https://maps.example/GİZLİ-1/api/interpreter");
         assert!(r[0].headers.is_empty() && r[0].secrets == ["GİZLİ-1"]);
-        assert_eq!(MapSettings::default().overpass_requests("q", Duration::ZERO).len(), 2);
+        assert_eq!(MapSettings::default().overpass_requests("q", Duration::ZERO).len(), PUBLIC_OVERPASS.len());
     }
 
     #[test]
